@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { MobilePageShell } from '@/components/ui/mobile-page-shell';
 import {
   Activity,
+  AlertCircle,
   CheckCircle2,
   XCircle,
   ShieldCheck,
@@ -38,6 +39,7 @@ interface TelemetryStatus {
 
 export default function TelemetryPage() {
   const [status, setStatus] = useState<TelemetryStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [signozUrl, setSignozUrl] = useState('http://localhost:3301');
@@ -45,22 +47,15 @@ export default function TelemetryPage() {
 
   const fetchStatus = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await apiClient.get<TelemetryStatus>('/api/admin/diagnostics/telemetry/status');
       setStatus((res as any)?.data ?? res);
-    } catch {
-      // Fallback state if server has temporary connectivity issue
-      setStatus({
-        telemetry_enabled: true,
-        trace_exporter_active: true,
-        metric_exporter_active: true,
-        log_exporter_active: true,
-        service_name: 'fastapi-bookings',
-        environment: 'development',
-        last_export_status: 'ok',
-        last_export_timestamp: new Date().toISOString(),
-      });
-      toast.error('Could not refresh telemetry status, displaying cached state');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load telemetry status';
+      setStatus(null);
+      setError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
@@ -134,6 +129,22 @@ export default function TelemetryPage() {
         </div>
       }
     >
+
+      {error && (
+        <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-semibold text-destructive">Telemetry status unavailable</p>
+              <p className="text-xs text-muted-foreground mt-0.5">{error}</p>
+            </div>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => void fetchStatus()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+            Retry
+          </Button>
+        </div>
+      )}
 
       {/* Privacy & Security Guarantee Banner */}
       <div className="rounded-xl border border-primary/20 bg-primary/5 p-4 shadow-sm">
@@ -316,16 +327,16 @@ export default function TelemetryPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 text-sm">
             <div>
               <span className="text-xs text-muted-foreground block">Service Name</span>
-              <code className="font-semibold text-foreground">{status?.service_name || 'fastapi-bookings'}</code>
+              <code className="font-semibold text-foreground">{status?.service_name ?? 'Unavailable'}</code>
             </div>
             <div>
               <span className="text-xs text-muted-foreground block">Environment</span>
-              <span className="font-semibold capitalize text-foreground">{status?.environment || 'development'}</span>
+              <span className="font-semibold capitalize text-foreground">{status?.environment ?? 'Unavailable'}</span>
             </div>
             <div>
               <span className="text-xs text-muted-foreground block">Telemetry SDK</span>
               <span className="font-semibold text-foreground">
-                {status?.telemetry_enabled ? 'Enabled' : 'Disabled (OTEL_SDK_DISABLED=1)'}
+                {status ? (status.telemetry_enabled ? 'Enabled' : 'Disabled (OTEL_SDK_DISABLED=1)') : 'Unavailable'}
               </span>
             </div>
             <div>

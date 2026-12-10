@@ -124,7 +124,7 @@ To eliminate model confusion, hallucinated navigations, and token bloat during r
 
 #### xAI Grok Voice Transport (`xai_grok_voice`) & WebSocket Relay
 - Provides low-latency conversational audio streaming powered by `grok-voice-think-fast-2.0`.
-- **Token & Discovery Endpoint**: `GET /api/admin/business-assistant/realtime/xai-token` returns the agent ID, authenticated connection URL, API key, and local relay URL (`/api/admin/business-assistant/voice/realtime/xai-ws`).
+- **Discovery & Relay Auth**: `GET /api/admin/business-assistant/realtime/xai-token` (and `GET /api/admin/business-assistant/voice/realtime/xai-token`) returns the agent ID, target URL, and local relay URL (`/api/admin/business-assistant/voice/realtime/xai-ws`) without exposing raw `XAI_API_KEY`. Short-lived (2-minute) HS256 relay JWTs (`purpose="xai_ws_relay"`) are minted by `POST /api/admin/business-assistant/voice/conversations/{id}/session` and verified by `WS /api/admin/business-assistant/voice/realtime/xai-ws` before dialing upstream xAI with the server-held `XAI_API_KEY`.
 - **WebSocket Audio Pipeline**: Frontend hook `useXAIGrokVoice` converts microphone audio to 16-bit PCM at 24kHz, streaming over WebSocket.
 - **Tool Parsing & Execution**: Upstream tool calls are parsed via `parseRealtimeToolCalls`, executing UI RPC actions via `executeRpcAction` and backend tools via `POST /conversations/{id}/realtime/tools`.
 - **Graceful Fallback**: Missing xAI credentials degrade cleanly to Direct WebRTC or text chat with descriptive diagnostic notifications.

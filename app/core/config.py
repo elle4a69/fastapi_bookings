@@ -353,6 +353,12 @@ class Settings(BaseSettings):
                 raise ValueError("SQLite database is not allowed in production environment")
             if self.GRAPH_KNOWLEDGE_ENABLED and self.NEO4J_PASSWORD == "bookings_dev_neo4j_password":
                 raise ValueError("NEO4J_PASSWORD must not be 'bookings_dev_neo4j_password' in production environment when GRAPH_KNOWLEDGE_ENABLED is True")
+            if self.FLEXPRICE_WEBHOOK_SECRET in ("", "test-flexprice-webhook-secret"):
+                raise ValueError("FLEXPRICE_WEBHOOK_SECRET must not be empty or 'test-flexprice-webhook-secret' in production environment")
+            if self.FLEXPRICE_API_KEY in ("", "test-flexprice-api-key"):
+                raise ValueError("FLEXPRICE_API_KEY must not be empty or 'test-flexprice-api-key' in production environment")
+            if self.CODEX_CONTROL_CENTRE_TOKEN in ("", "local_secret"):
+                raise ValueError("CODEX_CONTROL_CENTRE_TOKEN must not be empty or 'local_secret' in production environment")
         return self
 
     model_config = SettingsConfigDict(

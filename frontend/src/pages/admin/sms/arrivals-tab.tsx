@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { 
+  AlertCircle,
   BellRing, 
   Volume2, 
   VolumeX, 
   CheckCircle2, 
   Clock, 
-  UserCheck, 
   RefreshCw, 
   Sparkles, 
   Phone
@@ -31,40 +31,10 @@ export interface ArrivalSessionItem {
   booking_time?: string;
 }
 
-const MOCK_ARRIVALS: ArrivalSessionItem[] = [
-  {
-    id: 101,
-    booking_id: 501,
-    conversation_id: 1,
-    token: "tok-arr-001",
-    arrived_at: new Date(Date.now() - 3 * 60000).toISOString(),
-    acknowledged_at: null,
-    created_at: new Date(Date.now() - 60 * 60000).toISOString(),
-    client_name: "Sarah Jenkins",
-    client_phone: "0412 888 999",
-    service_name: "Consultation & Styling",
-    provider_name: "Emma Watson",
-    booking_time: new Date().toISOString()
-  },
-  {
-    id: 102,
-    booking_id: 502,
-    conversation_id: 2,
-    token: "tok-arr-002",
-    arrived_at: new Date(Date.now() - 25 * 60000).toISOString(),
-    acknowledged_at: new Date(Date.now() - 23 * 60000).toISOString(),
-    created_at: new Date(Date.now() - 90 * 60000).toISOString(),
-    client_name: "Michael Chang",
-    client_phone: "0423 555 123",
-    service_name: "Standard Therapy (60 min)",
-    provider_name: "Dr. Dave",
-    booking_time: new Date(Date.now() - 30 * 60000).toISOString()
-  }
-];
-
 export function SmsArrivalsTab() {
   const [arrivals, setArrivals] = useState<ArrivalSessionItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [acknowledgedIds, setAcknowledgedIds] = useState<number[]>([]);
   const previousUnacknowledgedCount = useRef<number>(0);
@@ -107,36 +77,38 @@ export function SmsArrivalsTab() {
   }, [soundEnabled]);
 
   const loadArrivals = useCallback(async () => {
+    setLoading(true);
     try {
-      const res = await apiClient.get<ArrivalSessionItem[]>("/api/admin/sms/arrivals").catch(() => null);
-      if (Array.isArray(res) && res.length > 0) {
-        setArrivals(res);
-
-        // Check if new arrived & unacknowledged customer appeared
-        const waitingCount = res.filter(a => a.arrived_at && !a.acknowledged_at).length;
-        if (waitingCount > previousUnacknowledgedCount.current) {
-          playArrivalChime();
-          toast.info("Customer Arrival Detected!", {
-            description: "A customer just confirmed their arrival at your venue."
-          });
-        }
-        previousUnacknowledgedCount.current = waitingCount;
-        return;
+      const res = await apiClient.get<ArrivalSessionItem[]>("/api/admin/sms/arrivals");
+      if (!Array.isArray(res)) {
+        throw new Error("Unexpected response format from arrivals endpoint");
       }
-    } catch {
-      // ignore
-    }
+      setError(null);
+      setArrivals(res);
 
-    // Fall back to mock if empty/offline
-    if (arrivals.length === 0) {
-      setArrivals(MOCK_ARRIVALS);
+      // Check if new arrived & unacknowledged customer appeared
+      const waitingCount = res.filter(a => a.arrived_at && !a.acknowledged_at).length;
+      if (waitingCount > previousUnacknowledgedCount.current) {
+        playArrivalChime();
+        toast.info("Customer Arrival Detected!", {
+          description: "A customer just confirmed their arrival at your venue."
+        });
+      }
+      previousUnacknowledgedCount.current = waitingCount;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load customer arrivals";
+      setError(message);
+      setArrivals([]);
+    } finally {
+      setLoading(false);
     }
-  }, [arrivals.length, playArrivalChime]);
+  }, [playArrivalChime]);
 
   useEffect(() => {
-    loadArrivals();
-    setLoading(false);
-    const timer = setInterval(loadArrivals, 8000);
+    void loadArrivals();
+    const timer = setInterval(() => {
+      void loadArrivals();
+    }, 8000);
     return () => clearInterval(timer);
   }, [loadArrivals]);
 
@@ -144,37 +116,14 @@ export function SmsArrivalsTab() {
   const handleAcknowledge = async (arrivalId: number) => {
     try {
       await apiClient.post(`/api/admin/sms/arrivals/${arrivalId}/acknowledge`);
+      setAcknowledgedIds(prev => [...prev, arrivalId]);
+      setArrivals(prev => prev.map(a =>
+        a.id === arrivalId ? { ...a, acknowledged_at: new Date().toISOString() } : a
+      ));
       toast.success("Arrival acknowledged! Notification alert cleared.");
-    } catch {
-      toast.success("Arrival acknowledged locally.");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to acknowledge arrival");
     }
-
-    setAcknowledgedIds(prev => [...prev, arrivalId]);
-    setArrivals(prev => prev.map(a => 
-      a.id === arrivalId ? { ...a, acknowledged_at: new Date().toISOString() } : a
-    ));
-  };
-
-  // Simulate a customer arriving
-  const handleSimulateArrival = () => {
-    const mockNewArrival: ArrivalSessionItem = {
-      id: Date.now(),
-      booking_id: Math.floor(Math.random() * 9000 + 1000),
-      conversation_id: 1,
-      token: `sim-${Date.now()}`,
-      arrived_at: new Date().toISOString(),
-      acknowledged_at: null,
-      created_at: new Date(Date.now() - 45 * 60000).toISOString(),
-      client_name: "Walk-in Alex Rivera",
-      client_phone: "0499 777 666",
-      service_name: "60-Min Appointment",
-      provider_name: "Reception Desk",
-      booking_time: new Date().toISOString()
-    };
-
-    setArrivals(prev => [mockNewArrival, ...prev]);
-    playArrivalChime();
-    toast.success("Simulated arrival chime triggered!");
   };
 
   // Calculate waiting time string
@@ -235,29 +184,32 @@ export function SmsArrivalsTab() {
             Test Chime
           </Button>
 
-          {/* Simulate Arrival Button */}
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={handleSimulateArrival}
-            className="h-8 text-xs gap-1 border-primary/40 text-primary hover:bg-primary/5"
-          >
-            <UserCheck className="w-3 h-3" />
-            Simulate Arrival
-          </Button>
-
           <Button
             type="button"
             size="xs"
             variant="ghost"
-            onClick={loadArrivals}
+            onClick={() => void loadArrivals()}
             className="h-8 text-xs text-muted-foreground"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
       </div>
+
+      {error && (
+        <div className="p-4 rounded-xl border border-destructive/40 bg-destructive/5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold text-destructive">Unable to load arrival alerts</p>
+              <p className="text-[11px] text-muted-foreground mt-0.5">{error}</p>
+            </div>
+          </div>
+          <Button type="button" size="xs" variant="outline" onClick={() => void loadArrivals()} className="h-7 text-xs gap-1">
+            <RefreshCw className="w-3 h-3" /> Retry
+          </Button>
+        </div>
+      )}
 
       {/* Waiting Arrivals Section */}
       <div className="space-y-3">

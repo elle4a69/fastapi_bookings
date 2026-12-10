@@ -107,17 +107,22 @@ test('clears the retired mock admin token', { concurrency: false }, async () => 
   assert.equal(storage.getItem('token'), null);
 });
 
-test('uses the local authentication bypass only on localhost', { concurrency: false }, async () => {
+test('fails closed on localhost without explicit dev bypass opt-in and prefers real stored tokens', { concurrency: false }, async () => {
   installBrowser('localhost', '/', 'ordinary-token');
   const localApi = await loadApi();
-  assert.equal(localApi.getAdminAccessToken(), 'local-development-bypass');
+  assert.equal(localApi.getAdminAccessToken(), 'ordinary-token');
+  assert.equal(localApi.getAuthenticatedAdminHeaders().get('X-Tenant'), null);
+
+  installBrowser('localhost', '/');
+  const unauthenticatedLocalApi = await loadApi();
+  assert.equal(unauthenticatedLocalApi.getAdminAccessToken(), null);
 
   installBrowser('tenant.localhost', '/', 'ordinary-token');
   const tenantApi = await loadApi();
   assert.equal(tenantApi.getAdminAccessToken(), 'ordinary-token');
 });
 
-test('quick tunnels use the existing demo tenant with a real stored token, not local bypass', { concurrency: false }, async () => {
+test('quick tunnels fail closed without hardcoded demo tenant fallback or local bypass', { concurrency: false }, async () => {
   const environment = (globalThis as unknown as {
     process: { env: Record<string, string | undefined> };
   }).process.env;
@@ -130,7 +135,7 @@ test('quick tunnels use the existing demo tenant with a real stored token, not l
     const headers = api.getAuthenticatedAdminHeaders();
 
     assert.equal(api.getActiveTenantFromHost(), null);
-    assert.equal(headers.get('X-Tenant'), 'simplydemo');
+    assert.equal(headers.get('X-Tenant'), null);
     assert.equal(headers.get('X-Token'), 'ordinary-token');
     assert.equal(api.getAdminAccessToken(), 'ordinary-token');
 
@@ -138,7 +143,7 @@ test('quick tunnels use the existing demo tenant with a real stored token, not l
     const unauthenticatedApi = await loadApi();
     const unauthenticatedHeaders = unauthenticatedApi.getAuthenticatedAdminHeaders();
 
-    assert.equal(unauthenticatedHeaders.get('X-Tenant'), 'simplydemo');
+    assert.equal(unauthenticatedHeaders.get('X-Tenant'), null);
     assert.equal(unauthenticatedHeaders.get('X-Token'), null);
     assert.equal(unauthenticatedApi.getAdminAccessToken(), null);
   } finally {

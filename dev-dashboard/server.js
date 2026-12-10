@@ -7,7 +7,6 @@ import { spawn, exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import net from 'net';
 import axios from 'axios';
-import cors from 'cors';
 import { fileURLToPath } from 'url';
 
 const execAsync = promisify(exec);
@@ -15,7 +14,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const HOST = '127.0.0.1';
 const PORT = 2310;
+const LOOPBACK_HOST_REGEX = /^(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const LOOPBACK_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MODULES_CONFIG_PATH = path.join(__dirname, 'project-modules.json');
 const LOGS_DIR = path.join(__dirname, 'logs');
 const STATE_FILE = path.join(__dirname, 'pids.json');
@@ -29,7 +32,33 @@ let trackedPids = {};
 const activeLogStreams = new Map(); // name -> writeStream
 
 const app = express();
-app.use(cors());
+app.use('/api', (req, res, next) => {
+  const host = req.headers.host || '';
+  if (!LOOPBACK_HOST_REGEX.test(host)) {
+    return res.status(403).json({ ok: false, error: 'Forbidden: loopback Host header required' });
+  }
+
+  const origin = req.headers.origin;
+  if (origin) {
+    if (LOOPBACK_ORIGIN_REGEX.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    } else if (MUTATING_METHODS.has(req.method.toUpperCase())) {
+      return res.status(403).json({ ok: false, error: 'Forbidden: loopback Origin required for mutating requests' });
+    }
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (origin && !LOOPBACK_ORIGIN_REGEX.test(origin)) {
+      return res.status(403).json({ ok: false, error: 'Forbidden: non-loopback CORS preflight origin' });
+    }
+    return res.sendStatus(204);
+  }
+
+  return next();
+});
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -413,10 +442,39 @@ async function getFullStatus() {
 }
 
 // Spawn process using hidden PowerShell -EncodedCommand wrapper
+function isAllowedModuleName(name) {
+  loadConfig();
+  return typeof name === 'string' && (modulesConfig.modules || []).some(m => m.name === name);
+}
+
+function resolveSafeLogPath(name) {
+  const logFile = path.resolve(LOGS_DIR, `${name}.log`);
+  const safeRoot = path.resolve(LOGS_DIR) + path.sep;
+  if (!logFile.startsWith(safeRoot)) {
+    return null;
+  }
+  return logFile;
+}
+
 async function startModuleProcess(name) {
   loadConfig();
   const mod = modulesConfig.modules.find(m => m.name === name);
   if (!mod) return { ok: false, error: 'Module not found' };
+
+  const extraEnv = {};
+  if (mod.port) {
+    extraEnv.PORT = String(mod.port);
+  }
+  if (mod.auth_token_env) {
+    const token = (process.env[mod.auth_token_env] || '').trim();
+    if (!token) {
+      return {
+        ok: false,
+        error: `Missing required environment variable ${mod.auth_token_env} for module "${name}"`
+      };
+    }
+    extraEnv.NGROK_AUTHTOKEN = token;
+  }
 
   // Kill existing processes on the port and clear tracked PID tree first
   if (mod.port) await clearPort(mod.port);
@@ -433,7 +491,10 @@ async function startModuleProcess(name) {
     return { ok: false, error: `Working directory not found: ${cwd}` };
   }
 
-  const logFile = path.join(LOGS_DIR, `${name}.log`);
+  const logFile = resolveSafeLogPath(name);
+  if (!logFile) {
+    return { ok: false, error: 'Invalid log file path' };
+  }
   fs.appendFileSync(logFile, `\n--- Started ${new Date().toISOString()} | cmd="${mod.command}" | cwd="${cwd}" ---\n`);
 
   const logStream = fs.createWriteStream(logFile, { flags: 'a' });
@@ -461,7 +522,7 @@ async function startModuleProcess(name) {
     detached: false,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: buildSpawnEnv({ PORT: mod.port ? String(mod.port) : undefined })
+    env: buildSpawnEnv(extraEnv)
   });
 
   child.stdout.pipe(logStream, { end: false });
@@ -528,28 +589,52 @@ app.get('/api/status', async (req, res) => {
 });
 
 app.post('/api/modules/:name/start', async (req, res) => {
-  const result = await startModuleProcess(req.params.name);
+  const { name } = req.params;
+  if (!isAllowedModuleName(name)) {
+    return res.status(404).json({ ok: false, error: 'Unknown module name' });
+  }
+  const result = await startModuleProcess(name);
   await broadcastStatus();
+  if (!result.ok) {
+    return res.status(400).json(result);
+  }
   res.json(result);
 });
 
 app.post('/api/modules/:name/stop', async (req, res) => {
-  const result = await stopModuleProcess(req.params.name);
+  const { name } = req.params;
+  if (!isAllowedModuleName(name)) {
+    return res.status(404).json({ ok: false, error: 'Unknown module name' });
+  }
+  const result = await stopModuleProcess(name);
   await broadcastStatus();
   res.json(result);
 });
 
 app.post('/api/modules/:name/restart', async (req, res) => {
-  await stopModuleProcess(req.params.name);
+  const { name } = req.params;
+  if (!isAllowedModuleName(name)) {
+    return res.status(404).json({ ok: false, error: 'Unknown module name' });
+  }
+  await stopModuleProcess(name);
   await sleep(1000);
-  const result = await startModuleProcess(req.params.name);
+  const result = await startModuleProcess(name);
   await broadcastStatus();
+  if (!result.ok) {
+    return res.status(400).json(result);
+  }
   res.json(result);
 });
 
 app.get('/api/modules/:name/logs', (req, res) => {
-  const name = req.params.name;
-  const logFile = path.join(LOGS_DIR, `${name}.log`);
+  const { name } = req.params;
+  if (!isAllowedModuleName(name)) {
+    return res.status(404).json({ ok: false, error: 'Unknown module name' });
+  }
+  const logFile = resolveSafeLogPath(name);
+  if (!logFile) {
+    return res.status(400).json({ ok: false, error: 'Invalid log file path' });
+  }
   const lines = tailFile(logFile, Number(req.query.lines || 150));
   res.json({ ok: true, name, lines });
 });
@@ -614,7 +699,14 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 const clients = new Set();
-wss.on('connection', async (ws) => {
+wss.on('connection', async (ws, req) => {
+  const host = req?.headers?.host || '';
+  const origin = req?.headers?.origin;
+  if (!LOOPBACK_HOST_REGEX.test(host) || (origin && !LOOPBACK_ORIGIN_REGEX.test(origin))) {
+    ws.close(1008, 'Forbidden: loopback origin and host required');
+    return;
+  }
+
   clients.add(ws);
   try {
     const status = await getFullStatus();
@@ -651,9 +743,9 @@ async function broadcastStatus() {
 // Background status polling
 setInterval(broadcastStatus, 3500);
 
-server.listen(PORT, () => {
+server.listen(PORT, HOST, () => {
   console.log(`==================================================`);
   console.log(` Bookings App Dev Dashboard active on:`);
-  console.log(` http://localhost:${PORT}`);
+  console.log(` http://${HOST}:${PORT}`);
   console.log(`==================================================`);
 });

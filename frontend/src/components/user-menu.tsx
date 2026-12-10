@@ -52,9 +52,11 @@ export function UserMenu({ compact = false, className }: UserMenuProps) {
   }
 
   const roleLabel =
-    role === 'owner' ? 'Owner / Admin' :
+    role === 'owner' || role === 'admin' ? 'Owner / Admin' :
     role === 'manager' ? 'Manager' :
-    role === 'provider' ? 'Technician / Provider' : role
+    role === 'provider' ? 'Technician / Provider' :
+    role === 'platform_owner' ? 'Platform Owner' :
+    role ?? 'Signed Out'
 
   const initials = (user?.first_name && user?.last_name)
     ? `${user.first_name[0]}${user.last_name[0]}`.toUpperCase()
@@ -69,7 +71,7 @@ export function UserMenu({ compact = false, className }: UserMenuProps) {
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          aria-label={user?.login ? `${displayName} (${roleLabel})` : "User profile menu"}
+          aria-label={user?.login ? `${displayName}${role ? ` (${roleLabel})` : ''}` : "User profile menu"}
           className={cn(
             "flex min-w-0 items-center gap-2 rounded-lg p-1.5 text-left outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring",
             compact ? "max-w-48" : "w-full",
@@ -92,7 +94,9 @@ export function UserMenu({ compact = false, className }: UserMenuProps) {
         <DropdownMenuLabel>
           <span className="block text-sm text-foreground">{displayName}</span>
           {user?.email && <span className="block text-xs text-muted-foreground truncate">{user.email}</span>}
-          <span className="font-normal text-xs text-muted-foreground capitalize">{roleLabel} workspace</span>
+          <span className="font-normal text-xs text-muted-foreground capitalize">
+            {role ? `${roleLabel} workspace` : 'Signed Out'}
+          </span>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>

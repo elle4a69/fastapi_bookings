@@ -53,7 +53,7 @@ graph TD
 
 #### Authentication, Identity, Platform Billing & Governance
 - [__init__.py](file:///F:/Projects/fastapi_bookings/app/api/routers/__init__.py): Aggregate router exports and registration helper.
-- [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login, credential verification, JWT token issuance, and invitation acceptance.
+- [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login (`POST /api/admin/auth` rejects deactivated accounts with `403 Forbidden`), credential verification, JWT token issuance, and invitation acceptance.
 - [identity.py](file:///F:/Projects/fastapi_bookings/app/api/routers/identity.py): Logto identity exchange (`POST /api/identity/exchange`), Logto link alias (`POST /api/identity/logto/link`), caller identity mapping (`GET /api/identity/me`), organization directory (`GET /api/identity/organizations`), and webhook intake (`POST /api/identity/webhook`).
 - [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router gated by `require_platform_owner` (`POST /api/tenants`, suspend/reactivate, owner invitations, IDOR-safe inspection, and `CHATWOOT_AUTO_PROVISION` hook).
 - [tenant_modules.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenant_modules.py): Tenant modules and authoritative entitlements router (`GET /api/admin/tenant/modules`, module toggling, platform-owner tier updates).
@@ -61,7 +61,7 @@ graph TD
 - [flexprice_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/flexprice_webhooks.py): Flexprice billing webhook receiver (`POST /api/webhooks/flexprice`) with HMAC-SHA256 verification, SHA-256 payload digest audit trail, and idempotent deduplication.
 - [platform_health.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_health.py): Platform deep readiness probe (`GET /api/platform/health/readiness` and `/health/ready`) with PostgreSQL, Redis, Logto, and Flexprice checks and fail-closed HTTP 503 semantics.
 - [audit.py](file:///F:/Projects/fastapi_bookings/app/api/routers/audit.py): Tenant-scoped administrative audit log inspection routes.
-- [general_systems.py](file:///F:/Projects/fastapi_bookings/app/api/routers/general_systems.py): Plugin state toggles, GDPR consent routes, and platform owner Chatwoot governance links.
+- [general_systems.py](file:///F:/Projects/fastapi_bookings/app/api/routers/general_systems.py): Tenant-scoped plugin state toggles (`GET/POST/PUT /api/admin/plugin-states` resolved via `get_current_tenant` for platform-owner safety), GDPR consent routes, and platform owner Chatwoot governance links.
 - [system.py](file:///F:/Projects/fastapi_bookings/app/api/routers/system.py): System administration, live dependency latency health endpoint (`GET /api/admin/system/health`), and cleanup routes.
 - [diagnostics.py](file:///F:/Projects/fastapi_bookings/app/api/routers/diagnostics.py): System diagnostics, granular readiness, telemetry status, and projection metrics routes.
 - [operator_controls.py](file:///F:/Projects/fastapi_bookings/app/api/routers/operator_controls.py): Admin and operator controls for voice assistant settings, model/voice allowlists, concurrency caps, and health checks.
@@ -134,8 +134,8 @@ graph TD
 - [chatwoot_agentbot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/chatwoot_agentbot.py): Chatwoot AgentBot webhook integration with mirror-bound inbox de-confliction.
 - [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio 10-tier policy management, style examples, simulation sandbox, dataset importer, and evaluation suite.
 - [assistant_studio_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio_curator.py): Assistant Studio curator proposal review and knowledge governance routes.
-- [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI relay, knowledge rules, website proposals, diagnostics, and CCC ticket bridge.
-- [voice.py](file:///F:/Projects/fastapi_bookings/app/api/routers/voice.py): Authenticated, tenant-scoped HTTP and WebSocket boundary for direct realtime voice engines.
+- [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI discovery (`GET /realtime/xai-token` never returns raw `XAI_API_KEY`), knowledge rules, website proposals, diagnostics, and CCC ticket bridge.
+- [voice.py](file:///F:/Projects/fastapi_bookings/app/api/routers/voice.py): Authenticated, tenant-scoped HTTP and WebSocket boundary for direct realtime voice engines (`GET /transport` and `GET /realtime/xai-token` require `get_current_tenant` + `get_current_staff` and never expose `XAI_API_KEY`; `POST /conversations/{id}/session` mints 2-minute HS256 `purpose="xai_ws_relay"` JWTs; `WS /realtime/xai-ws` verifies the relay JWT, active tenant, and active user before dialing xAI, closing with `1008` on failure).
 - [ui_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_agent.py): UI Agent DOM automation and stream planning router.
 - [deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py): Shared FastAPI dependency injection module (`get_current_tenant`, `get_current_user`, `require_role`, `require_platform_owner`, `get_current_tenant_user`, `get_current_client`).
 
@@ -224,6 +224,10 @@ Clients pass their JWT access token via the `X-Token` header:
     - Requirement creation and deletion (`/api/admin/resources/requirements`) joins `Service` to enforce `Service.tenant_id == tenant.id`.
 13. **Checkout Package Scoping & Diagnostics Scoping (IDOR-06, IDOR-07)**:
     - Total calculations (`POST /api/public/checkout/total`) verify `ServicePackage.tenant_id == tenant_id`, and admin diagnostics (`GET /api/admin/system/diagnostics`) scopes entity counts to `current_admin.tenant_id`.
+14. **Voice Relay Token Isolation, Account Deactivation & Plugin State Scoping**:
+    - `voice.py` requires `get_current_tenant` and `get_current_staff` on `GET /transport` and `GET /realtime/xai-token`, omits `XAI_API_KEY` from all HTTP responses (matching `business_assistant.py`'s `GET /realtime/xai-token`), mints short-lived (2-minute) HS256 JWTs scoped with `purpose="xai_ws_relay"`, and verifies the relay JWT, active tenant, and active user on `WS /realtime/xai-ws` (closing with `WS_1008_POLICY_VIOLATION` on any failure).
+    - `auth.py` (`POST /api/admin/auth`) rejects deactivated users (`is_active=False`) with `403 Forbidden`, and `deps.py` rejects deactivated users with `401 Unauthorized` across HS256, Logto, and platform-owner paths (excluding inactive platform owners from `LOCAL_AUTH_BYPASS`).
+    - `general_systems.py` scopes `GET/POST/PUT /api/admin/plugin-states` by resolved `tenant.id` from `get_current_tenant` rather than `current_user.tenant_id`, ensuring cross-tenant platform owners (`tenant_id=None`) operate safely within the resolved tenant boundary.
 
 ---
 
@@ -276,6 +280,9 @@ pytest tests/test_chatwoot_provisioning.py tests/test_sms_chatwoot.py tests/test
 
 # 9. Test SaaS Control Plane & Operational Hardening (WP0-WP5)
 pytest tests/test_wp0_security_contract.py tests/test_wp1_logto_identity_contract.py tests/test_wp2_flexprice_billing_contract.py tests/test_wp3_entitlements_contract.py tests/test_wp4_ux_api_contract.py tests/test_wp5_operational_hardening.py -v
+
+# 10. Test Voice Relay Auth, Deactivated Account Gates & Production Secret Guards
+pytest tests/test_voice_transport_toggle.py tests/test_auth_deactivated_and_config.py -v
 ```
 
 ---

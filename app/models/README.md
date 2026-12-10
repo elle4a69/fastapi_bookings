@@ -114,7 +114,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: 57 versioned revisions in `alembic/versions/` currently terminating at two diverging heads branched from `10251fbf7103`: `d4b8f2a6c901` (`d4b8f2a6c901_add_platform_owner_authority.py`) and `d5e6f7a8b9c0` (`d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py`), pending a merge revision (see `alembic/README.md`).
+- **Alembic Migrations**: 58 versioned revisions in `alembic/versions/` terminating at a single unified head `14ce58b60482` (`14ce58b60482_merge_platform_owner_and_wp3_heads.py`, merging `d4b8f2a6c901` and `d5e6f7a8b9c0` — see `alembic/README.md`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

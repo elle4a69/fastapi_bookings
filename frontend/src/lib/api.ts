@@ -17,8 +17,7 @@ interface ApiClientOptions extends RequestInit {
 /**
  * Resolve the tenant solely from the hostname serving this application.
  * Only tenant.localhost and tenant.<base-domain> are tenant contexts.
- * Cloud platform routing names are not tenant slugs; quick tunnels use the
- * existing development tenant fallback without enabling local auth bypass.
+ * Cloud platform routing names and quick tunnels are not tenant slugs.
  */
 export function getActiveTenantFromHost(): string | null {
   if (typeof window === 'undefined') {
@@ -52,24 +51,31 @@ export function getAdminAccessToken(): string | null {
     return null;
   }
 
-  // If currently on /login, or if user explicitly signed out, do not auto-bypass so login screen displays
-  if (window.location.pathname === '/login' || localStorage.getItem('disable_local_auth_bypass') === 'true') {
-    return null;
-  }
-
-  // The backend only accepts this token when LOCAL_AUTH_BYPASS=true. This is
-  // intentionally restricted to browser sessions served from localhost.
-  if (isLocalDevelopmentHost()) {
-    return LOCAL_AUTH_BYPASS_TOKEN;
-  }
-
   const token = localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY)?.trim();
   if (token === 'mock-admin-token') {
     localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
     return null;
   }
 
-  return token || null;
+  if (token) {
+    return token;
+  }
+
+  // If currently on /login, or if user explicitly signed out, do not auto-bypass so login screen displays
+  if (window.location.pathname === '/login' || localStorage.getItem('disable_local_auth_bypass') === 'true') {
+    return null;
+  }
+
+  // Only allow the local development bypass token when explicitly opted in via Vite dev env on localhost.
+  if (
+    import.meta.env?.DEV === true &&
+    import.meta.env?.VITE_ENABLE_LOCAL_AUTH_BYPASS === 'true' &&
+    isLocalDevelopmentHost()
+  ) {
+    return LOCAL_AUTH_BYPASS_TOKEN;
+  }
+
+  return null;
 }
 
 export function setAdminAccessToken(token: string): void {
@@ -140,13 +146,10 @@ export class ApiError extends Error {
 export function getAuthenticatedAdminHeaders(contentType = 'application/json'): Headers {
   const token = getAdminAccessToken();
   let tenant = getActiveTenantFromHost();
-  if (!tenant && typeof window !== 'undefined') {
-    const isTest = typeof (globalThis as any).process !== 'undefined' && Boolean((globalThis as any).process?.env?.NODE_ENV === 'test');
-    if (!isTest) {
-      const h = window.location.hostname.toLowerCase();
-      if (h === 'localhost' || h === '127.0.0.1' || h.includes('trycloudflare.com')) {
-        tenant = 'simplydemo';
-      }
+  if (!tenant && import.meta.env?.DEV === true && isLocalDevelopmentHost()) {
+    const devTenant = import.meta.env?.VITE_DEV_TENANT?.trim() || null;
+    if (devTenant) {
+      tenant = devTenant;
     }
   }
 

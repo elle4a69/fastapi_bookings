@@ -234,6 +234,9 @@ async def get_current_user(
         else:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found in this tenant")
 
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account is deactivated")
+
     return user
 
 
@@ -250,6 +253,10 @@ def require_role(allowed_roles: list[str]):
         effective_roles = {r.lower() for r in allowed_roles}
         if "owner" in effective_roles:
             effective_roles.add("admin")
+            effective_roles.add("platform_owner")
+
+        if getattr(current_user, "is_platform_owner", False) and ("owner" in effective_roles or "admin" in effective_roles):
+            effective_roles.add(user_role)
 
         if user_role not in effective_roles:
             raise HTTPException(
@@ -297,9 +304,10 @@ async def get_current_platform_owner(
         user = (
             db.query(User)
             .filter(
+                User.is_active.is_(True),
                 (User.is_platform_owner.is_(True))
                 | (User.is_superuser.is_(True))
-                | (User.role == "platform_owner")
+                | (User.role == "platform_owner"),
             )
             .order_by(User.id)
             .first()
@@ -323,6 +331,8 @@ async def get_current_platform_owner(
             user = identity_service.get_user_by_external_identity(db, provider="logto", external_subject_id=sub)
             if not user:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="External identity not linked")
+            if not user.is_active:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account is deactivated")
             is_platform = (
                 bool(getattr(user, "is_platform_owner", False))
                 or bool(getattr(user, "is_superuser", False))
@@ -350,6 +360,8 @@ async def get_current_platform_owner(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account is deactivated")
 
     is_platform = (
         bool(getattr(user, "is_platform_owner", False))

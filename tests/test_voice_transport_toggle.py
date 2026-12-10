@@ -23,7 +23,8 @@ from app.core.config import settings
 from app.core.operator_controls import (
     get_operator_controls_service,
 )
-from app.core.security import create_access_token
+from app.core.security import create_access_token, decode_access_token
+from starlette.websockets import WebSocketDisconnect
 from app.models.tenant import Tenant
 from app.models.user import User
 
@@ -220,5 +221,114 @@ def test_voice_transport_xai_grok_voice_and_token_endpoint(client: TestClient, d
         assert sess_data["transport"] == "xai_grok_voice"
         assert "wss://api.x.ai" in sess_data["livekit_url"]
         assert sess_data["endpoint"] == "/api/admin/business-assistant/voice/realtime/xai-ws"
+        assert sess_data["expires_in"] == 120
+        assert sess_data["token"] != "xai-test-key-12345"
+        assert "xai-test-key-12345" not in sess_resp.text
+
+
+def test_voice_endpoints_require_authentication_and_never_leak_xai_api_key(client: TestClient, db_session):
+    """Unauthenticated voice HTTP endpoints return 401 and authenticated responses never expose XAI_API_KEY."""
+    tenant, owner = _create_tenant_and_user(db_session, "auth-leak")
+    headers = _auth_headers(tenant, owner)
+    conv_id = _create_conversation(client, headers, "conv-auth-leak")
+
+    # 1. Unauthenticated requests with valid tenant header must fail closed with 401
+    unauth_headers = {"X-Tenant": tenant.subdomain}
+    assert client.get("/api/admin/business-assistant/voice/transport", headers=unauth_headers).status_code == 401
+    assert client.get("/api/admin/business-assistant/voice/realtime/xai-token", headers=unauth_headers).status_code == 401
+    assert client.get("/api/admin/business-assistant/realtime/xai-token", headers=unauth_headers).status_code == 401
+
+    # 2. Authenticated responses must never leak XAI_API_KEY
+    secret_key = "xai-super-secret-production-key-9999"
+    with patch.object(settings, "XAI_API_KEY", secret_key):
+        resp_ba = client.get("/api/admin/business-assistant/realtime/xai-token", headers=headers)
+        assert resp_ba.status_code == 200
+        assert "api_key" not in resp_ba.json()
+        assert secret_key not in resp_ba.text
+
+        resp_voice = client.get("/api/admin/business-assistant/voice/realtime/xai-token", headers=headers)
+        assert resp_voice.status_code == 200
+        assert "api_key" not in resp_voice.json()
+        assert secret_key not in resp_voice.text
+
+        patch_resp = client.patch(
+            "/api/admin/business-assistant/voice/transport",
+            headers=headers,
+            json={"transport": "xai_grok_voice"},
+        )
+        assert patch_resp.status_code == 200
+
+        sess_resp = client.post(
+            f"/api/admin/business-assistant/voice/conversations/{conv_id}/session",
+            headers=headers,
+            json={},
+        )
+        assert sess_resp.status_code == 201
+        sess_data = sess_resp.json()
+        assert secret_key not in sess_resp.text
+        assert sess_data["expires_in"] == 120
+        relay_token = sess_data["token"]
+        assert relay_token
+
+        # 3. Relay JWT must decode ONLY with expected_purpose="xai_ws_relay"
+        assert decode_access_token(relay_token) is None
+        decoded = decode_access_token(relay_token, expected_purpose="xai_ws_relay")
+        assert decoded is not None
+        assert decoded["sub"] == str(owner.id)
+        assert decoded["tenant_id"] == tenant.id
+        assert decoded["conversation_id"] == conv_id
+        assert decoded["purpose"] == "xai_ws_relay"
+
+        # 4. Relay JWT must be rejected on standard REST auth endpoints
+        replay_headers = {"X-Tenant": tenant.subdomain, "X-Token": relay_token}
+        assert client.get("/api/admin/auth/me", headers=replay_headers).status_code == 401
+        assert client.get("/api/admin/business-assistant/voice/transport", headers=replay_headers).status_code == 401
+
+
+def test_xai_websocket_relay_rejects_unauthenticated_and_invalid_tokens(client: TestClient, db_session):
+    """WS /realtime/xai-ws closes with 1008 when token is missing, wrong purpose, mismatched, or user deactivated."""
+    tenant, owner = _create_tenant_and_user(db_session, "ws-auth")
+
+    # 1. Missing token
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/api/admin/business-assistant/voice/realtime/xai-ws"):
+            pass
+    assert exc_info.value.code == 1008
+
+    # 2. Standard REST access token (missing purpose="xai_ws_relay")
+    standard_token = create_access_token({"sub": str(owner.id), "tenant_id": tenant.id})
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(
+            f"/api/admin/business-assistant/voice/realtime/xai-ws?token={standard_token}"
+        ):
+            pass
+    assert exc_info.value.code == 1008
+
+    # 3. Mismatched conversation_id
+    relay_token = create_access_token(
+        {
+            "sub": str(owner.id),
+            "tenant_id": tenant.id,
+            "conversation_id": 101,
+            "session_id": "xai_test_mismatch",
+            "purpose": "xai_ws_relay",
+        }
+    )
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(
+            f"/api/admin/business-assistant/voice/realtime/xai-ws?conversation_id=202&token={relay_token}"
+        ):
+            pass
+    assert exc_info.value.code == 1008
+
+    # 4. Deactivated user with valid relay token
+    owner.is_active = False
+    db_session.commit()
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(
+            f"/api/admin/business-assistant/voice/realtime/xai-ws?conversation_id=101&token={relay_token}"
+        ):
+            pass
+    assert exc_info.value.code == 1008
 
 

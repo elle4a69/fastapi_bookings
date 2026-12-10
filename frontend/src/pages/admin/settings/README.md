@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Scope
 
-The `frontend/src/pages/admin/settings/` directory implements the tenant administration settings views for FastAPI Bookings: business identity and solo-provider/location configuration, modular feature/plan tier management, outbound webhook endpoint administration, and a legacy plugins catalog page.
+The `frontend/src/pages/admin/settings/` directory implements the tenant administration settings views for FastAPI Bookings: business identity and solo-provider/location configuration, modular feature/plan tier management, outbound webhook endpoint administration, and persisted plugin state toggles.
 
 These pages manage tenant-level operational settings through authenticated `/api/admin/*` endpoints and React contexts (`useTenantModules`), while delegating shared UI primitives to `@/components/ui/*` and API transport to `@/lib/api`.
 
@@ -13,7 +13,7 @@ These pages manage tenant-level operational settings through authenticated `/api
 | `business.tsx` | `BusinessSettings` | 1508 | Manages tenant business profile, primary studio location (with `AddressAutocomplete`, `POPULAR_TIMEZONES`, client-hidden toggle), solo-provider profile/in-call/out-call travel settings, client-side WebP thumbnail compression (`createImageThumbnail`, max 400px / 120 KB), and registers `BusinessSettingsAdapter` with `formAdapterRegistry` for Business Assistant form integration. |
 | `modules.tsx` | `TenantModulesPage` | 550 | Displays the tenant's subscription tier (`starter`, `growth`, `unlimited`), add-on quota progress bar, category-filtered module cards (deduplicating aliases `providers`/`packages`/`relationships_matrix`), module toggles (`toggleModule`), and plan tier upgrades (`updateTier`) via `useTenantModules()`. |
 | `webhooks.tsx` | `WebhooksSettings` | 310 | Master-detail editor for tenant outbound webhook endpoints (`GET/POST/PUT/DELETE /api/admin/webhooks`), supporting event subscriptions (`AVAILABLE_EVENTS`), active/inactive toggles, and write-only signing secret entry (>= 32 characters). |
-| `plugins.tsx` | `PluginsSettings` | 129 | Renders a 5-item third-party integration card grid (`stripe`, `simplybook`, `sso`, `mailchimp`, `invoices`) with active/inactive switches and a disabled/unwired `Configure` button. Currently backed by an in-memory hardcoded catalog (see Section 6). |
+| `plugins.tsx` | `PluginsSettings` | 242 | Manages tenant-scoped persisted plugin state toggles via `GET/POST /api/admin/plugin-states` and `PUT /api/admin/plugin-states/{name}`, supporting live listing, registering/upserting plugin states, optimistic toggling with rollback + error toast on failure, and explicit load-error retry. |
 
 ## 3. Setup, Configuration & Dependencies
 
@@ -29,6 +29,7 @@ These pages manage tenant-level operational settings through authenticated `/api
   - `GET/POST/PUT /api/admin/locations`, `PUT /api/admin/locations/{id}`
   - `GET /api/admin/tenant/modules`, `POST /api/admin/tenant/modules/toggle`, `PUT /api/admin/tenant/modules/tier` (via `TenantModulesContext`)
   - `GET/POST /api/admin/webhooks`, `PUT/DELETE /api/admin/webhooks/{id}`
+  - `GET/POST /api/admin/plugin-states`, `PUT /api/admin/plugin-states/{name}`
 
 ## 4. Core Workflows & Contracts
 
@@ -40,7 +41,9 @@ These pages manage tenant-level operational settings through authenticated `/api
    - Checks `available_addons <= 0` on non-`unlimited` tiers and opens the upgrade dialog before calling `toggleModule()`.
 3. **Webhook Lifecycle (`webhooks.tsx`)**:
    - Supports creating local unsaved drafts (`id = "new_<timestamp>"`), validating 32-character minimum secrets on create or rotation, and saving via `POST /api/admin/webhooks` or `PUT /api/admin/webhooks/{id}`.
-   - Subscribes endpoints to `booking.created`, `booking.confirmed`, `booking.cancelled`, `booking.completed`, `booking.rescheduled`, `booking.no_show`, and `client.created`.
+4. **Plugin State Management (`plugins.tsx`)**:
+   - Loads persisted tenant plugin states from `GET /api/admin/plugin-states` and displays an explicit error banner with Retry if the request fails.
+   - Allows registering or updating a plugin state via `POST /api/admin/plugin-states` (`{ name, is_enabled }`) and toggling existing entries via `PUT /api/admin/plugin-states/{name}` (`{ is_enabled }`), reverting local state and surfacing `toast.error` if the server rejects the mutation.
 
 ## 5. Data Safety & Isolation
 
@@ -50,7 +53,6 @@ These pages manage tenant-level operational settings through authenticated `/api
 
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
-- **Hardcoded Mock Catalog in `plugins.tsx:29-54`**: `PluginsSettings` initializes state from `MOCK_PLUGINS` in memory without calling any backend API; `togglePlugin()` mutates only local React state and shows a success toast without persistence, and the `Configure` button has no `onClick` handler. Backend plugin persistence endpoints are not wired to this page, which conflicts with the repository's zero-mock rule until replaced by a real `/api/admin/plugins` integration or removed.
 - **Single-Event Payload Serialization in `webhooks.tsx:87`**: Although the UI renders multi-select checkboxes (`AVAILABLE_EVENTS`) and tracks `events: string[]`, `handleSave()` sends only `event: webhook.events[0] || "booking.created"` (a single event string) to `/api/admin/webhooks`, silently dropping any second or subsequent selected events.
 - **Swallowed Initial Load Errors in `business.tsx:455-457`**: Initial `GET` requests for `/api/admin/business-profile`, `/api/admin/providers`, and `/api/admin/locations` attach `.catch(() => null)`, which can mask backend failures as empty forms instead of surfacing an explicit load error banner.
 

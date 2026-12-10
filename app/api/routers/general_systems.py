@@ -33,9 +33,13 @@ public_router = APIRouter(tags=["public-gdpr"])
 # ─── Plugin States ────────────────────────────────────────────────────────────
 
 @router.get("/api/admin/plugin-states", response_model=PluginStateListResponse)
-def list_plugin_states(db: Session = Depends(get_db), current_user=Depends(get_current_admin)) -> dict:
+def list_plugin_states(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
+) -> dict:
     """Return all plugin state toggles."""
-    states = db.query(PluginState).filter(PluginState.tenant_id == current_user.tenant_id).order_by(PluginState.name.asc()).all()
+    states = db.query(PluginState).filter(PluginState.tenant_id == tenant.id).order_by(PluginState.name.asc()).all()
     return {"ok": True, "data": states}
 
 
@@ -44,18 +48,19 @@ def upsert_plugin_state(
     state_in: PluginStateCreate,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
 ) -> dict:
     """Create or update a plugin state toggle."""
     existing = db.query(PluginState).filter(
         PluginState.name == state_in.name,
-        PluginState.tenant_id == current_user.tenant_id
+        PluginState.tenant_id == tenant.id,
     ).first()
     if existing:
         existing.is_enabled = state_in.is_enabled
         db.commit()
         db.refresh(existing)
         return {"ok": True, "data": existing}
-    state = PluginState(**state_in.model_dump(), tenant_id=current_user.tenant_id)
+    state = PluginState(**state_in.model_dump(), tenant_id=tenant.id)
     db.add(state)
     db.commit()
     db.refresh(state)
@@ -68,11 +73,12 @@ def toggle_plugin_state(
     update: PluginStateUpdate,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
 ) -> dict:
     """Toggle a plugin on or off by name."""
     state = db.query(PluginState).filter(
         PluginState.name == name,
-        PluginState.tenant_id == current_user.tenant_id
+        PluginState.tenant_id == tenant.id,
     ).first()
     if not state:
         raise HTTPException(status_code=404, detail="Plugin state not found")

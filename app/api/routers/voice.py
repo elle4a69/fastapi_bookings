@@ -8,17 +8,19 @@ LiveKit is permanently decommissioned.
 """
 
 import asyncio
+from datetime import timedelta
 from typing import List, Literal, Optional
 import uuid
 
 import aiohttp
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from app.api.deps import DatabaseId, get_current_owner, get_current_staff, get_current_tenant, get_db
 from app.core.config import settings
+from app.core.security import create_access_token, decode_access_token
 from app.core.operator_controls import (
     ConcurrencyLimitExceeded,
     InvalidTransportError,
@@ -96,13 +98,11 @@ class VoiceSessionResponse(BaseModel):
 class XAIRealtimeTokenResponse(BaseModel):
     agent_id: str
     url: str
-    api_key: str
     relay_url: str
 
 
-@router.get("/transport", response_model=VoiceTransportRead)
-def get_voice_transport() -> VoiceTransportRead:
-    """Return the authoritative server transport selector and available options."""
+def _build_voice_transport_read(tenant: Tenant) -> VoiceTransportRead:
+    """Build authoritative server transport configuration for a tenant."""
     operator_controls = get_operator_controls_service()
     settings_data = operator_controls.get_settings()
     current_transport = settings_data.transport
@@ -122,9 +122,19 @@ def get_voice_transport() -> VoiceTransportRead:
     )
 
 
+@router.get("/transport", response_model=VoiceTransportRead)
+def get_voice_transport(
+    tenant: Tenant = Depends(get_current_tenant),
+    user: User = Depends(get_current_staff),
+) -> VoiceTransportRead:
+    """Return the authoritative server transport selector and available options."""
+    return _build_voice_transport_read(tenant)
+
+
 @router.patch("/transport", response_model=VoiceTransportRead)
 def update_voice_transport(
     payload: VoiceTransportUpdate,
+    tenant: Tenant = Depends(get_current_tenant),
     user: User = Depends(get_current_owner),
 ) -> VoiceTransportRead:
     """Update active voice transport mode dynamically."""
@@ -145,23 +155,83 @@ def update_voice_transport(
             detail={"error_code": "INVALID_TRANSPORT", "message": str(exc)},
         ) from exc
 
-    return get_voice_transport()
+    return _build_voice_transport_read(tenant)
 
 
 @router.get("/realtime/xai-token", response_model=XAIRealtimeTokenResponse)
-def get_xai_realtime_token() -> XAIRealtimeTokenResponse:
-    """Return xAI Realtime token and WebSocket connection endpoints."""
+def get_xai_realtime_token(
+    tenant: Tenant = Depends(get_current_tenant),
+    user: User = Depends(get_current_staff),
+) -> XAIRealtimeTokenResponse:
+    """Return xAI Realtime agent ID and WebSocket relay connection endpoints."""
     return XAIRealtimeTokenResponse(
         agent_id=settings.XAI_REALTIME_AGENT_ID,
         url=f"{settings.XAI_REALTIME_URL}?agent_id={settings.XAI_REALTIME_AGENT_ID}",
-        api_key=settings.XAI_API_KEY,
         relay_url="/api/admin/business-assistant/voice/realtime/xai-ws",
     )
 
 
 @router.websocket("/realtime/xai-ws")
-async def websocket_xai_relay(websocket: WebSocket, conversation_id: Optional[int] = None):
-    """Secure browser connection relay to xAI Realtime WebSocket API."""
+async def websocket_xai_relay(
+    websocket: WebSocket,
+    conversation_id: Optional[int] = None,
+    token: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Secure authenticated browser connection relay to xAI Realtime WebSocket API."""
+    raw_token = token
+    if not raw_token:
+        auth_header = websocket.headers.get("authorization")
+        if isinstance(auth_header, str) and auth_header:
+            parts = auth_header.split()
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                raw_token = parts[1]
+
+    if not raw_token:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    payload = decode_access_token(raw_token, expected_purpose="xai_ws_relay")
+    if not payload or "sub" not in payload or "tenant_id" not in payload:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    try:
+        user_id = int(payload["sub"])
+        tenant_id = int(payload["tenant_id"])
+    except (TypeError, ValueError):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    if conversation_id is not None:
+        token_conv_id = payload.get("conversation_id")
+        try:
+            if token_conv_id is None or int(token_conv_id) != conversation_id:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+        except (TypeError, ValueError):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant or getattr(tenant, "status", "active") != "active":
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    user = db.query(User).filter(User.id == user_id, User.is_active.is_(True)).first()
+    if not user:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    is_platform = (
+        bool(getattr(user, "is_platform_owner", False))
+        or bool(getattr(user, "is_superuser", False))
+        or (getattr(user, "role", "") or "").lower() == "platform_owner"
+    )
+    if user.tenant_id != tenant.id and not is_platform:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await websocket.accept()
     if not settings.XAI_API_KEY:
         await websocket.send_json({
@@ -312,13 +382,24 @@ def create_voice_session(
                 },
             ) from exc
 
+        relay_token = create_access_token(
+            {
+                "sub": str(user.id),
+                "tenant_id": tenant.id,
+                "conversation_id": conversation_id,
+                "session_id": xai_sess_id,
+                "purpose": "xai_ws_relay",
+            },
+            expires_delta=timedelta(minutes=2),
+        )
+
         return VoiceSessionResponse(
             transport="xai_grok_voice",
             session_id=xai_sess_id,
             livekit_url=f"{settings.XAI_REALTIME_URL}?agent_id={settings.XAI_REALTIME_AGENT_ID}",
-            token=settings.XAI_API_KEY,
+            token=relay_token,
             agent_name=settings.XAI_REALTIME_AGENT_ID,
-            expires_in=600,
+            expires_in=120,
             endpoint="/api/admin/business-assistant/voice/realtime/xai-ws",
         )
 

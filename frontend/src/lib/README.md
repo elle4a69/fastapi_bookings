@@ -13,7 +13,8 @@ booking mutations, or Cloudflare configuration.
 - `api.ts`: same-origin HTTP requests, tenant headers, token handling, and safe
   session/error navigation.
 - `api.test.ts`: regression tests for hostname classification, header selection,
-  local-only bypass, logout, and error handling.
+  fail-closed local auth bypass, fail-closed quick-tunnel tenant handling,
+  logout, and error handling.
 - `telemetry.ts`: privacy-safe frontend telemetry forwarder posting structural
   error metadata and Web Vitals to `/api/public/diagnostics/telemetry` while
   stripping query strings, hashes, and PII.
@@ -28,17 +29,33 @@ booking mutations, or Cloudflare configuration.
 
 Use the existing frontend Node/TypeScript toolchain and `package.json` commands.
 API traffic is same-origin; the existing Vite development proxy forwards `/api`
-to the configured backend. This fix introduces no environment variables,
-dependencies, credentials or tunnel configuration changes.
+to the configured backend. Optional local-development environment variables
+(declared in `frontend/.env.example`, read via optional chaining on
+`import.meta.env` so Node's native test runner does not crash):
+
+- `VITE_ENABLE_LOCAL_AUTH_BYPASS`: set to `true` only when explicitly opting
+  into the `local-development-bypass` token in Vite `DEV` mode on
+  `localhost`/`127.0.0.1` (defaults to fail-closed).
+- `VITE_DEV_TENANT`: optional local-development-only tenant slug fallback used
+  by `getAuthenticatedAdminHeaders()` only when `import.meta.env?.DEV === true`
+  on `localhost`/`127.0.0.1`.
 
 ## Core Workflows & Contracts
 
 Tenant-style hosts such as `tenant.localhost` and `tenant.example.com` retain
-their existing tenant-label interpretation. Cloud Run and exact
-`*.trycloudflare.com` routing hostnames are not interpreted as tenant slugs.
-Quick tunnels therefore reach the already-existing `simplydemo` development
-fallback used by the login page and admin request headers, instead of requesting
-a tenant named after Cloudflare's random hostname.
+their existing tenant-label interpretation. Cloud Run (`*.run.app`) and exact
+`*.trycloudflare.com` routing hostnames are not interpreted as tenant slugs and
+do not receive a hardcoded `simplydemo` fallback; `getActiveTenantFromHost()`
+and `getAuthenticatedAdminHeaders()` fail closed (`X-Tenant` omitted) unless a
+permitted tenant hostname is used or `VITE_DEV_TENANT` is configured in Vite
+`DEV` mode on `localhost`/`127.0.0.1`.
+
+`getAdminAccessToken()` returns a real stored `localStorage` token first
+(clearing the retired `mock-admin-token` if present) and otherwise fails closed
+(`null`) unless all of the following hold: not on `/login`,
+`disable_local_auth_bypass !== 'true'`, `import.meta.env?.DEV === true`,
+`import.meta.env?.VITE_ENABLE_LOCAL_AUTH_BYPASS === 'true'`, and the host is
+`localhost` or `127.0.0.1`.
 
 The suffix comparison uses a domain boundary, not a substring: a host such as
 `tenant.trycloudflare.com.example.com` retains its normal tenant interpretation.
@@ -47,18 +64,22 @@ Case and a trailing DNS dot are normalised by the existing resolver.
 ## Data Safety & Isolation
 
 A tenant selector is not authentication or authorisation. Backend token,
-tenant-membership and role checks remain authoritative and unchanged. Quick
-tunnels do not receive the localhost development bypass: absent a stored token,
-admin requests remain unauthenticated. Do not log tokens or request credentials.
+tenant-membership and role checks remain authoritative and unchanged. Both
+`getAdminAccessToken()` and `getAuthenticatedAdminHeaders()` fail closed by
+default: localhost sessions do not auto-bypass authentication without explicit
+`DEV` + `VITE_ENABLE_LOCAL_AUTH_BYPASS=true` opt-in, and quick tunnels
+(`*.trycloudflare.com`) receive neither the local auth bypass nor a hardcoded
+`simplydemo` tenant header. Do not log tokens or request credentials.
 
 ## Known Issues, Edge Cases & Outstanding Work
 
-- The existing quick-tunnel development fallback targets `simplydemo`; this is
-  not a general multi-business tenant chooser or production custom-domain map.
+- `VITE_DEV_TENANT` is strictly a local-development fallback on `localhost` /
+  `127.0.0.1` in Vite `DEV` mode; production and preview deployments must use a
+  real tenant subdomain (e.g., `tenant.<base-domain>`).
 - Google sign-in still requires the exact public origin registered on the
   existing OAuth client. Temporary tunnel URLs can change on restart.
-- This change does not modify backend forwarded-host handling, OAuth settings,
-  passwords, account creation or any unrelated authentication code.
+- `api.ts` uses optional chaining on `import.meta.env` so `node --test` (where
+  `import.meta.env` is `undefined`) executes cleanly in fail-closed mode.
 
 ## Verification & Testing Commands
 
@@ -76,7 +97,8 @@ From the repository root:
 .\.venv\Scripts\python.exe scripts/verify_living_docs.py --path frontend/src/lib/README.md
 ```
 
-Runtime checks use the existing tunnel and backend: confirm the served resolver
-excludes the quick-tunnel hostname, the login page displays `simplydemo`, and
-an anonymous `/api/admin/auth/me` request with that tenant remains HTTP 401.
-Do not use real account credentials or create business records for this check.
+Runtime checks confirm `getActiveTenantFromHost()` returns `null` for
+`*.trycloudflare.com` and bare `localhost`, `getAuthenticatedAdminHeaders()`
+omits `X-Tenant` when no valid tenant host or `DEV` `VITE_DEV_TENANT` is set,
+and an anonymous `/api/admin/auth/me` request remains HTTP 401. Do not use real
+account credentials or create business records for this check.

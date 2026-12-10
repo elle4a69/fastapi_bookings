@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import { 
+  AlertCircle,
+  RefreshCw,
   Star,
   LayoutGrid,
   List as ListIcon
 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../../components/ui/card";
 import { Switch } from "../../components/ui/switch";
@@ -28,14 +31,16 @@ interface Review {
 export default function ReviewsPage() {
   const [reviews, setReviews] = useState<Review[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
 
   useEffect(() => {
-    fetchReviews();
+    void fetchReviews();
   }, []);
 
   const fetchReviews = async () => {
     setIsLoading(true);
+    setError(null);
     try {
       const response: any = await apiClient.get('/api/admin/management-reviews');
       // Handle standard response format { data: [...] } or direct array
@@ -46,31 +51,11 @@ export default function ReviewsPage() {
       } else {
         setReviews([]);
       }
-    } catch (error) {
-      console.error("Failed to fetch reviews:", error);
-      // Fallback mock data for visual development if API is not present yet
-      setReviews([
-        {
-          id: 1,
-          rating: 5,
-          client_name: "Alice Smith",
-          service_info: "Swedish Massage",
-          provider_info: "Sarah Jenkins",
-          comments: "Absolutely wonderful experience! Highly recommended.",
-          is_approved: true,
-          created_at: new Date().toISOString()
-        },
-        {
-          id: 2,
-          rating: 3,
-          client_name: "Bob Jones",
-          service_info: "Deep Tissue",
-          provider_info: "David Ross",
-          comments: "It was okay, but a bit too much pressure for my liking.",
-          is_approved: false,
-          created_at: new Date(Date.now() - 86400000).toISOString()
-        }
-      ]);
+    } catch (err) {
+      console.error("Failed to fetch reviews:", err);
+      const message = err instanceof Error ? err.message : "Failed to load client reviews";
+      setReviews([]);
+      setError(message);
     } finally {
       setIsLoading(false);
     }
@@ -85,10 +70,11 @@ export default function ReviewsPage() {
         state: newStatus ? "approved" : "rejected"
       });
       
-    } catch (error) {
-      console.error("Failed to update review:", error);
+    } catch (err) {
+      console.error("Failed to update review:", err);
       // Revert optimistic update
       setReviews(prev => prev.map(r => r.id === review.id ? { ...r, is_approved: !newStatus } : r));
+      toast.error(err instanceof Error ? err.message : "Failed to update review approval status");
     }
   };
 
@@ -149,6 +135,16 @@ export default function ReviewsPage() {
               </CardContent>
             </Card>
           ))}
+        </div>
+      ) : error ? (
+        <div className="flex flex-col items-center justify-center p-12 text-center border rounded-xl bg-destructive/5 border-destructive/40 mt-4 h-[320px] gap-3">
+          <AlertCircle className="w-10 h-10 text-destructive" />
+          <h3 className="text-lg font-semibold text-destructive">Failed to load client reviews</h3>
+          <p className="text-sm text-muted-foreground max-w-md">{error}</p>
+          <Button variant="outline" size="sm" onClick={() => void fetchReviews()} className="mt-2 gap-1.5">
+            <RefreshCw className="w-4 h-4" />
+            Retry
+          </Button>
         </div>
       ) : reviews.length === 0 ? (
         <div className="flex flex-col items-center justify-center p-12 text-center border rounded-xl bg-slate-900/30 border-slate-800 mt-4 h-[400px]">

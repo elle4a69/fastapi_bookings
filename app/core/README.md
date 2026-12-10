@@ -18,11 +18,11 @@ The `app/core/` package encapsulates cross-cutting concerns for the application:
 ```
 app/core/
 ├── capability_validator.py   # Tenant → Provider → Service hierarchy & booking service-mode validators
-├── config.py                 # Global Settings (DATABASE_URL, REDIS_URL, SECRET_KEY, CHATWOOT_BASE_URL, MAPBOX_ACCESS_TOKEN, …)
+├── config.py                 # Global Settings & fail-closed production secret validators (SECRET_KEY, FLEXPRICE_*, CODEX_CONTROL_CENTRE_TOKEN, …)
 ├── operator_controls.py      # Voice assistant operator controls, settings schemas, and session concurrency limits
 ├── pagination.py             # Shared pagination helpers and response envelope utilities
 ├── redis.py                  # Sync & Async Redis connection pools, 'fb:' key formatting, ping healthcheck & fallback
-├── security.py               # Passlib Argon2/Bcrypt hashing, JWT encode/decode routines
+├── security.py               # Passlib/Bcrypt hashing and HS256 JWT encode/decode with expected_purpose isolation
 ├── state_machine.py          # BookingStatus state machine (pending → confirmed → completed / cancelled)
 └── telemetry.py              # OpenTelemetry TracerProvider, MeterProvider, and privacy span processor
 ```
@@ -210,6 +210,8 @@ The health endpoint never crashes — each probe is wrapped in `try/except`. If 
 - **Low-Cardinality Attributes Only**: Spans record structural data like HTTP method, route template, status code, and tenant hash.
 - **Hashed Identifiers in Caches**: OTP cache keys hash phone numbers (`fb:otp:{tenant_id}:{sha256(phone)}`) so cleartext customer numbers are never stored in cache keys.
 - **Mapbox Token Isolation**: The geocoding API token is server-side only; coordinates are what the API returns, not the token.
+- **JWT Purpose Isolation (`security.py`)**: `decode_access_token(token, expected_purpose=None)` fails closed (`None`) whenever `payload.get("purpose") != expected_purpose`, preventing single-purpose tokens (such as 2-minute `purpose="xai_ws_relay"` WebSocket relay JWTs) from being replayed on standard REST authentication endpoints.
+- **Production Default-Secret Fail-Closed Guards (`config.py`)**: In `APP_ENV in ("production", "prod")`, `Settings.validate_production_security` raises `ValueError` at startup if `FLEXPRICE_WEBHOOK_SECRET` (`""` / `"test-flexprice-webhook-secret"`), `FLEXPRICE_API_KEY` (`""` / `"test-flexprice-api-key"`), or `CODEX_CONTROL_CENTRE_TOKEN` (`""` / `"local_secret"`) retain empty or development default values (in addition to `LOCAL_AUTH_BYPASS`, `SECRET_KEY`, `PUBLIC_API_KEY`, SQLite, and `NEO4J_PASSWORD`).
 
 ---
 
@@ -236,5 +238,5 @@ python -m pytest tests/test_telemetry_privacy.py -v
 python -m pytest tests/test_telemetry_redaction.py -v
 
 # 4. Run Phase 5 governance, tenant resolution, and security isolation suite
-python -m pytest tests/test_tenant_resolution.py tests/test_security_isolation_remediation.py -v
+python -m pytest tests/test_tenant_resolution.py tests/test_security_isolation_remediation.py tests/test_auth_deactivated_and_config.py -v
 ```

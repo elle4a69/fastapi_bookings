@@ -32,10 +32,10 @@ alembic/
 ├── env.py                # Alembic runtime environment, dynamic connection configuration, empty DB bootstrap
 ├── script.py.mako        # Migration template script
 ├── README.md             # This living architectural documentation
-└── versions/             # 57 migration revisions ledger (grouped by domain/phase below)
+└── versions/             # 58 migration revisions ledger (grouped by domain/phase below)
 ```
 
-### Complete Migration Inventory (`alembic/versions/` — 57 Revisions)
+### Complete Migration Inventory (`alembic/versions/` — 58 Revisions)
 
 - **Core Schema, Tenancy, Soft-Delete & Catalog Assets (13 revisions)**:
   - `872af49ef6c4_initial_schema.py`
@@ -94,13 +94,14 @@ alembic/
   - `y0z1a2b3c4d5_add_media_items_table.py`
   - `z1a2b3c4d5e6_add_onboarding_workflow_tables.py`
   - `a1b2c3d4e5f7_add_business_assistant_diagnostics.py`
-  - `10251fbf7103_create_support_ticket_tables.py` *(common branch ancestor of current dual heads)*
-- **Platform Governance, Logto Identity & Flexprice Billing (WP0–WP3, 5 revisions)**:
-  - `d4b8f2a6c901_add_platform_owner_authority.py` *(Head 1 — parent: `10251fbf7103`)*
+  - `10251fbf7103_create_support_ticket_tables.py` *(branch ancestor reconciled by merge revision `14ce58b60482`)*
+- **Platform Governance, Logto Identity & Flexprice Billing (WP0–WP3, 6 revisions)**:
+  - `d4b8f2a6c901_add_platform_owner_authority.py` *(parent: `10251fbf7103`; idempotent `users.is_platform_owner` + `ix_users_platform_owner_active`)*
   - `a2b3c4d5e6f8_wp0_platform_ownership_and_tenant_lifecycle.py` *(parent: `10251fbf7103`)*
   - `b3c4d5e6f7a9_wp1_logto_identity_foundation.py`
   - `c4d5e6f7a8b9_wp2_flexprice_billing_and_projections.py`
-  - `d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py` *(Head 2 — parent: `c4d5e6f7a8b9`)*
+  - `d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py` *(parent: `c4d5e6f7a8b9`)*
+  - `14ce58b60482_merge_platform_owner_and_wp3_heads.py` *(Single unified `head` merging `d4b8f2a6c901` and `d5e6f7a8b9c0`)*
 
 ### Empty Database Bootstrap Pattern (`alembic/env.py:59-72`):
 Because the repository adopted Alembic after initial core domain tables were already created in legacy FastBook, the oldest revision (`872af49ef6c4`) is an incremental delta rather than a zero-baseline script. To allow clean local and CI environments to bootstrap reliably:
@@ -157,11 +158,9 @@ All migrations must implement both `upgrade()` and `downgrade()` functions. When
 
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
-1. **Diverging Migration Heads (Outstanding — Pending Merge Revision)**:
-   - The revision graph currently has **2 active heads**, both branched from `10251fbf7103` (`10251fbf7103_create_support_ticket_tables.py`):
-     - **Head 1 (`d4b8f2a6c901`)**: `d4b8f2a6c901_add_platform_owner_authority.py` (adds `users.is_platform_owner` and `ix_users_platform_owner_active`).
-     - **Head 2 (`d5e6f7a8b9c0`)**: `d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py` (at the tip of `10251fbf7103` → `a2b3c4d5e6f8` → `b3c4d5e6f7a9` → `c4d5e6f7a8b9` → `d5e6f7a8b9c0`).
-   - Because `alembic upgrade head` fails on multiple heads, operators must run `alembic upgrade heads` until a dedicated merge revision reconciles `d4b8f2a6c901` and `d5e6f7a8b9c0` (and coordinates the overlapping `users.is_platform_owner` column definition between `d4b8f2a6c901` and `a2b3c4d5e6f8`).
+1. **Unified Migration Head (Reconciled in `14ce58b60482`)**:
+   - The previously diverging branches from `10251fbf7103` (`d4b8f2a6c901_add_platform_owner_authority.py` and `d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py`) are reconciled into a single unified head: `14ce58b60482` (`14ce58b60482_merge_platform_owner_and_wp3_heads.py`).
+   - `d4b8f2a6c901` uses `sa.inspect(op.get_bind())` guards for `users.is_platform_owner` and `ix_users_platform_owner_active` (and preserves `is_platform_owner` during downgrade when `is_superuser` from `a2b3c4d5e6f8` is present), so standard `alembic upgrade head` executes cleanly on both fresh and pre-existing databases.
 2. **Reconciled Domain Models (Completed in `m3n4p5q6r7s8`)**:
    - Domain tables `tenant_websites` ([app/models/tenant_website.py](file:///f:/Projects/fastapi_bookings/app/models/tenant_website.py#L96)), `client_disputes` ([app/models/client_dispute.py](file:///f:/Projects/fastapi_bookings/app/models/client_dispute.py#L30)), `sms_quick_tools` ([app/models/sms_quick_tool.py](file:///f:/Projects/fastapi_bookings/app/models/sms_quick_tool.py#L13)), and `gdpr_consents` ([app/models/general_systems.py](file:///f:/Projects/fastapi_bookings/app/models/general_systems.py#L35)) were reconciled into the migration ledger via revision `m3n4p5q6r7s8_reconcile_missing_domain_tables.py` using idempotent `inspect(op.get_bind()).get_table_names()` guards.
 3. **pgvector Extension & HNSW Indexing (Reconciled)**:

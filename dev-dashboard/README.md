@@ -31,7 +31,7 @@ dev-dashboard/
 ├── pids.json               # Persisted process ID state for tracked local processes
 ├── project-modules.json    # Declarative definition of local ecosystem services
 ├── server.js               # Node.js Express + WebSocket orchestration server
-├── package.json            # Node.js dependencies (express, ws, axios, cors)
+├── package.json            # Node.js dependencies (express, ws, axios)
 └── README.md               # Living module documentation
 ```
 
@@ -48,7 +48,7 @@ dev-dashboard/
 | `/api/docker/containers/:name/:action` | `POST` | Executes `start`, `stop`, or `restart` on container `:name` safely. |
 | `/api/docker/containers/:name/logs` | `GET` | Tails container logs (`docker logs --tail <n> <name>`). |
 | `/api/anti-gravity/state` | `GET` | Queries Anti-Gravity SQLite database for projects, tasks, and worker logs. |
-| `ws://localhost:2310/` | `WS` | Real-time WebSocket connection broadcasting status updates every 3.5 seconds. |
+| `ws://127.0.0.1:2310/` | `WS` | Real-time WebSocket connection broadcasting status updates every 3.5 seconds (loopback Host/Origin enforced). |
 
 ---
 
@@ -67,10 +67,20 @@ cd F:\Projects\fastapi_bookings\dev-dashboard
 # Install dependencies
 npm install
 
-# Start the dashboard server on port 2310
+# Start the dashboard server bound strictly to loopback (127.0.0.1:2310)
 node server.js
 ```
-The dashboard will be available at: `http://localhost:2310`
+The dashboard will be available at: `http://127.0.0.1:2310` (or `http://localhost:2310`).
+
+### Environment Variables (Ngrok Tunnels)
+Ngrok tunnel modules defined in `project-modules.json` never embed plaintext `--authtoken` flags. Each tunnel module specifies an `auth_token_env` key that `server.js` reads at spawn time and passes to the child process as `NGROK_AUTHTOKEN` (failing closed with HTTP `400` if unset or empty):
+
+| Module | Required Environment Variable |
+| :--- | :--- |
+| `ngrok-ai-backend-tunnel` | `NGROK_AUTHTOKEN_AI_BACKEND` |
+| `ngrok-frontend-tunnel` | `NGROK_AUTHTOKEN_FRONTEND` |
+| `ngrok-locanto-tunnel` | `NGROK_AUTHTOKEN_LOCANTO` |
+| `ngrok-devdash-tunnel` | `NGROK_AUTHTOKEN_DEVDASH` |
 
 ---
 
@@ -99,6 +109,9 @@ The dashboard will be available at: `http://localhost:2310`
 
 ## 5. Data Safety & Isolation
 
+- **Loopback-Only Binding & Host/Origin Enforcement**: `server.js` binds exclusively to `127.0.0.1:2310`. Native Express middleware on `/api/*` validates `Host` against `/^(localhost|127\.0\.0\.1)(:\d+)?$/i` (returning `403` otherwise to block DNS rebinding and ngrok-proxied remote control), restricts `Access-Control-Allow-Origin` to loopback origins matching `/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i`, and rejects mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a non-loopback `Origin` with `403`. WebSocket connections enforce the same loopback `Host` and optional `Origin` checks, closing disallowed clients with status code `1008`.
+- **Module Allowlist & Log Path Containment**: All `/api/modules/:name/*` routes (`start`, `stop`, `restart`, `logs`) validate `:name` against the configured allowlist in `project-modules.json` (returning `404` on unknown modules) and verify `path.resolve(logFile).startsWith(path.resolve(LOGS_DIR) + path.sep)` to prevent path traversal.
+- **Secret-Free Tunnel Configuration**: Ngrok authtokens are never stored in `project-modules.json`, command-line arguments, or log headers; they are read from `NGROK_AUTHTOKEN_*` environment variables and injected into child process `env.NGROK_AUTHTOKEN`, failing closed if missing.
 - **Command Injection Protection**: Container names are strictly validated against `/^[a-zA-Z0-9_.-]+$/`. Commands are passed as structured arguments directly to `execFile('docker', [action, name])`, preventing any shell interpolation or injection vectors.
 - **Action Whitelisting**: Only explicitly approved lifecycle verbs (`start`, `stop`, `restart`) can be invoked on containers.
 - **Fail-Safe Caching**: Docker queries use a 2.5-second TTL cache to prevent Docker daemon CPU starvation from concurrent client requests or polling loops. If Docker is unreachable, cached data or a graceful empty list is returned without throwing 500 crashes.

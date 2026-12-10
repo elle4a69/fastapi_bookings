@@ -63,12 +63,15 @@ npm install
 ```
 
 ### Environment Configuration
-The frontend uses Vite environment variables defined in `.env` or `.env.local`:
+The frontend uses Vite environment variables defined in `.env` or `.env.local` (see `frontend/.env.example`):
 ```dotenv
-VITE_API_BASE_URL=http://localhost:8000
-VITE_ENABLE_ANALYTICS=false
-VITE_MAPBOX_TOKEN=pk.eyJ1I...
+VITE_GOOGLE_CLIENT_ID=
+VITE_ENABLE_LOCAL_AUTH_BYPASS=false
+VITE_DEV_TENANT=
 ```
+- `VITE_GOOGLE_CLIENT_ID`: Google OAuth client ID for admin Google Sign-In.
+- `VITE_ENABLE_LOCAL_AUTH_BYPASS`: Must be explicitly set to `true` (only honored when `import.meta.env?.DEV === true` on `localhost`/`127.0.0.1` and no real stored token is present) to emit the local development bypass token. Defaults to fail-closed.
+- `VITE_DEV_TENANT`: Optional local-development-only tenant slug fallback on `localhost`/`127.0.0.1` in Vite `DEV` mode. Quick tunnels (`*.trycloudflare.com`) and production hosts never receive a hardcoded fallback tenant.
 
 ### Development Server & Proxy (`vite.config.ts`)
 - **Canonical Vite Dev Port**: `7070` (`strictPort: true`, `host: true`, `allowedHosts: true`).
@@ -133,8 +136,8 @@ The Knowledge Curator UI (`knowledge-curator-tab.tsx`) provides 4 dedicated inte
 
 ## 5. Data Safety & Isolation
 
-- **Zero-Mock Rule Compliance (Rule 3)**: In strict adherence to AGENTS.md Rule 3, no fake states, synthetic delays, or mock data exist in production UI code. Every action connects directly to real backend API endpoints.
-- **Tenant Scope Enforcement**: All API requests transmit the authenticated tenant context via JWT bearer tokens and `X-Tenant` headers. Route guards prevent cross-tenant access.
+- **Zero-Mock & Fail-Closed Compliance (Rule 3)**: In strict adherence to AGENTS.md Rule 3, no fake states, synthetic delays, or silent mock fallbacks exist in production UI code. Every action connects directly to real backend API endpoints and fails closed with explicit error banners/toasts on network or API failures.
+- **Tenant Scope & Auth Fail-Closed Enforcement**: All API requests transmit the authenticated tenant context via stored tokens (`X-Token`) and host-derived `X-Tenant` headers. `AuthContext` initializes `user = null` and `role = null` until `/api/admin/auth/me` succeeds, and `getAdminAccessToken()` fails closed unless a real stored token exists or local dev bypass is explicitly opted in via `VITE_ENABLE_LOCAL_AUTH_BYPASS=true` in Vite `DEV` mode on localhost.
 - **Client Storage Sanitization**: Auth tokens stored in `localStorage` or session cookies are cleared on logout, 401 unauthorized responses, or tenant switching.
 - **PII Leakage Prevention**: Customer input fields (phone numbers, addresses) are validated client-side and sanitized before rendering in public views.
 

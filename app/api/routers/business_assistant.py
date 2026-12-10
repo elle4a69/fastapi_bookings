@@ -472,11 +472,10 @@ def get_xai_token(
     tenant: Tenant = Depends(get_current_tenant),
     user: User = Depends(get_current_owner),
 ):
-    """Return xAI Realtime token, agent ID, and WebSocket connection endpoints."""
+    """Return xAI Realtime agent ID and WebSocket relay connection endpoints."""
     return {
         "agent_id": settings.XAI_REALTIME_AGENT_ID,
         "url": f"{settings.XAI_REALTIME_URL}?agent_id={settings.XAI_REALTIME_AGENT_ID}",
-        "api_key": settings.XAI_API_KEY,
         "relay_url": "/api/admin/business-assistant/voice/realtime/xai-ws",
     }
 

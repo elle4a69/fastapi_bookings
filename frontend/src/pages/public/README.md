@@ -26,7 +26,7 @@ frontend/src/pages/
 │   ├── signup-page.tsx             # Animated 3-step public onboarding wizard & cryptographic invitation claim
 │   ├── website-page.tsx            # Public single-page website renderer with embedded booking & chat invitation
 │   ├── booking-page.tsx            # Dedicated public booking engine
-│   ├── upload-page.tsx             # Public client intake attachment uploader
+│   ├── upload-page.tsx             # Fail-closed public upload unavailable notice (pending server-backed upload API)
 │   └── README.md                   # Living documentation
 ├── directory/
 │   └── umbrella-directory-page.tsx # Geo-radius marketplace search & interactive map
@@ -102,7 +102,7 @@ frontend/src/pages/
 
 - **Live Subdomain DNS Propagation**: Custom branded domains require wildcard reverse-proxy CNAME propagation before custom DNS routing resolves.
 - **Browser Location Denial Fallback**: When visitors deny browser geolocation in the directory, the interface gracefully degrades to suburb/postcode input.
-- **Single-Use Invitation Expiry**: Expired tokens (>7 days) display a helpful expired notification rather than a generic 400 error.
+- **Public Upload Portal Fail-Closed Notice (`upload-page.tsx`)**: Renders an explicit "Public Upload Portal Unavailable" notice without client-side `localStorage` persistence or simulated upload success, directing guests to contact staff until server-backed guest upload links are implemented.
 
 ---
 

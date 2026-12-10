@@ -76,7 +76,7 @@ flowchart TD
 ### Backend Stack
 - **Framework**: FastAPI (ASGI asynchronous application) serving on port `8000` (`http://localhost:8000`).
 - **ORM & Database**: SQLAlchemy with declarative models and connection pooling.
-- **Migrations**: Alembic with full versioned migration history (`57` revisions in `alembic/versions/`; currently holding two diverging heads `d4b8f2a6c901` and `d5e6f7a8b9c0` branched from `10251fbf7103`, pending a merge revision — see Section 6).
+- **Migrations**: Alembic with full versioned migration history (`58` revisions in `alembic/versions/`, terminating at a single unified head `14ce58b60482` via `14ce58b60482_merge_platform_owner_and_wp3_heads.py` — see `alembic/README.md`).
 - **Telemetry & Observability**: OpenTelemetry instrumentation with low-cardinality structural attributes, correlation IDs (`X-Request-ID`), and SigNoz OTLP exporter.
 
 ### Frontend Stack (`frontend/`)
@@ -116,9 +116,9 @@ flowchart TD
    docker compose up -d db redis fastapi-bookings-neo4j
    ```
 
-3. **Apply Database Migrations** (use `heads` while dual heads are pending merge):
+3. **Apply Database Migrations**:
    ```bash
-   alembic upgrade heads
+   alembic upgrade head
    ```
 
 4. **Start Backend Development Server** (port `8000`):
@@ -252,7 +252,7 @@ All development and automated agent operations must strictly adhere to [`AGENTS.
 fastapi_bookings/
 ├── alembic/                      # Database migrations
 │   ├── env.py                    # Alembic configuration & migration harness
-│   └── versions/                 # 57 migration revisions (Dual heads: d4b8f2a6c901 & d5e6f7a8b9c0)
+│   └── versions/                 # 58 migration revisions (Single unified head: 14ce58b60482)
 ├── app/
 │   ├── api/
 │   │   ├── deps.py               # Authentication, tenant scoping, and session dependencies
@@ -328,11 +328,8 @@ FastAPI Bookings exposes comprehensive health and readiness probes designed for 
 
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
-1. **Diverging Alembic Migration Heads (Pending Merge)**:
-   - `alembic/versions/` currently contains **57 revisions** with **two active heads** branched from `10251fbf7103` (`10251fbf7103_create_support_ticket_tables.py`):
-     - `d4b8f2a6c901` (`d4b8f2a6c901_add_platform_owner_authority.py`)
-     - `d5e6f7a8b9c0` (`d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py`, chained through `a2b3c4d5e6f8` → `b3c4d5e6f7a9` → `c4d5e6f7a8b9` → `d5e6f7a8b9c0`)
-   - Until a dedicated merge migration reconciles these branches into a single linear head, run `alembic upgrade heads` rather than `alembic upgrade head`.
+1. **Unified Alembic Migration Head (`14ce58b60482`)**:
+   - `alembic/versions/` contains **58 revisions** terminating at a single unified head `14ce58b60482` (`14ce58b60482_merge_platform_owner_and_wp3_heads.py`), merging the previously diverging branches `d4b8f2a6c901` and `d5e6f7a8b9c0`. Standard `alembic upgrade head` is supported directly.
 2. **External Observability Collector**:
    - SigNoz OTLP collector (`:4318`) is not started by default in `docker-compose.yml`; set `OTEL_SDK_DISABLED=true` in local or test environments where no collector is running.
 3. **Frontend Dev Port Alignment**:

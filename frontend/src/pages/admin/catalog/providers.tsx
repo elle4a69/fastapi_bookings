@@ -68,15 +68,6 @@ interface Provider {
   locations?: string[];
 }
 
-const MOCK_SERVICES = [
-  { id: 'srv-1', name: 'Haircut' },
-  { id: 'srv-2', name: 'Highlights' },
-  { id: 'srv-3', name: 'Outcall Companionship' },
-  { id: 'srv-4', name: 'Incall Booking' },
-  { id: 'srv-5', name: 'Blow Dry' },
-  { id: 'srv-6', name: 'Coloring' }
-];
-
 const COLOR_SWATCHES = [
   '#34bbf1', '#ff9295', '#fac94e', '#56dc86', '#c6a5e2', 
   '#b2ca3f', '#b07393', '#b09873', '#bb6a6a', '#71909f', 
@@ -347,15 +338,17 @@ export default function ProvidersPage() {
   const fetchServicesAndLocations = useCallback(async () => {
     try {
       const [servicesData, locationsData] = await Promise.all([
-        apiClient.get<any[]>('/api/admin/services').catch(() => []),
-        apiClient.get<any[]>('/api/admin/locations').catch(() => [])
+        apiClient.get<any[]>('/api/admin/services'),
+        apiClient.get<any[]>('/api/admin/locations')
       ]);
       const srvList = Array.isArray(servicesData) ? servicesData : (servicesData as any).data || (servicesData as any).items || [];
-      setServices(srvList.length > 0 ? srvList : MOCK_SERVICES);
+      setServices(srvList);
       setLocations(Array.isArray(locationsData) ? locationsData : (locationsData as any).data || (locationsData as any).items || []);
-    } catch {
-      console.error('Failed to load services and locations');
-      setServices(MOCK_SERVICES);
+    } catch (err) {
+      console.error('Failed to load services and locations', err);
+      setServices([]);
+      setLocations([]);
+      toast.error(err instanceof Error ? err.message : 'Failed to load services and locations');
     }
   }, []);
 
@@ -374,37 +367,17 @@ export default function ProvidersPage() {
       locations: initialProps?.locations || [],
     };
     
-    let createdProvider: Provider | null = null;
+    let createdProvider: Provider;
     try {
       const res = await apiClient.post<any>('/api/admin/providers', defaultData);
       const dataObj = res?.data || res;
-      if (dataObj && dataObj.id) {
-        createdProvider = {
-          ...defaultData,
-          ...dataObj,
-          id: String(dataObj.id),
-          weekly_schedule: {
-            monday: { is_working: true, start_time: '09:00', end_time: '17:00' },
-            tuesday: { is_working: true, start_time: '09:00', end_time: '17:00' },
-            wednesday: { is_working: true, start_time: '09:00', end_time: '17:00' },
-            thursday: { is_working: true, start_time: '09:00', end_time: '17:00' },
-            friday: { is_working: true, start_time: '09:00', end_time: '17:00' },
-            saturday: { is_working: false, start_time: '09:00', end_time: '17:00' },
-            sunday: { is_working: false, start_time: '09:00', end_time: '17:00' },
-          },
-          special_days: [],
-          services: [],
-          locations: initialProps?.locations || []
-        };
+      if (!dataObj || !dataObj.id) {
+        throw new Error('Backend did not return a valid provider ID');
       }
-    } catch {
-      console.warn("Backend create notice, using local provider");
-    }
- 
-    if (!createdProvider) {
       createdProvider = {
-        id: `prov-${Date.now()}`,
         ...defaultData,
+        ...dataObj,
+        id: String(dataObj.id),
         weekly_schedule: {
           monday: { is_working: true, start_time: '09:00', end_time: '17:00' },
           tuesday: { is_working: true, start_time: '09:00', end_time: '17:00' },
@@ -418,9 +391,12 @@ export default function ProvidersPage() {
         services: [],
         locations: initialProps?.locations || []
       };
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to create provider');
+      return null;
     }
- 
-    setProviders(prev => [...prev, createdProvider!]);
+
+    setProviders(prev => [...prev, createdProvider]);
     setSelectedProvider(createdProvider);
     toast.success('Provider created successfully');
 

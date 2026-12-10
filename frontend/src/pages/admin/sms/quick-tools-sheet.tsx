@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { 
+  AlertCircle,
   Calendar, 
   Sparkles, 
   Clock, 
@@ -34,14 +35,6 @@ export interface QuickToolMacro {
   content: string;
 }
 
-const DEFAULT_MACROS: QuickToolMacro[] = [
-  { id: 1, slot_index: 0, label: "Pricing", content: "Our standard pricing starts at $80/hr. Full package details are available upon request." },
-  { id: 2, slot_index: 1, label: "Location", content: "We are located at 123 Main Street. On-site parking is available at the rear entrance." },
-  { id: 3, slot_index: 2, label: "Hours", content: "We are open Monday to Saturday from 9:00 AM to 6:00 PM. Closed on Sundays." },
-  { id: 4, slot_index: 3, label: "Policy", content: "Cancellations made within 24 hours of your appointment may incur a 50% fee." },
-  { id: 5, slot_index: 4, label: "Thanks", content: "Thank you for reaching out! Please let us know if you have any other questions." }
-];
-
 interface QuickToolsSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -67,7 +60,9 @@ export function QuickToolsSheet({
   onInsert,
   customerName
 }: QuickToolsSheetProps) {
-  const [macros, setMacros] = useState<QuickToolMacro[]>(DEFAULT_MACROS);
+  const [macros, setMacros] = useState<QuickToolMacro[]>([]);
+  const [loadingMacros, setLoadingMacros] = useState(false);
+  const [macrosError, setMacrosError] = useState<string | null>(null);
   const [editingMacro, setEditingMacro] = useState<QuickToolMacro | null>(null);
   const [editLabel, setEditLabel] = useState("");
   const [editContent, setEditContent] = useState("");
@@ -79,55 +74,39 @@ export function QuickToolsSheet({
   const [_services, setServices] = useState<ServiceItem[]>([]);
   const [calendarSlots, setCalendarSlots] = useState<AvailableDayGroup[]>([]);
   const [loadingCalendar, setLoadingCalendar] = useState(false);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isLongPressRef = useRef(false);
 
   // Load macros on mount
   useEffect(() => {
-    loadMacros();
+    void loadMacros();
   }, []);
 
   const loadMacros = async () => {
+    setLoadingMacros(true);
+    setMacrosError(null);
     try {
-      // Try backend first
-      const remote = await apiClient.get<any[]>("/api/admin/sms/conversations/quick-tools").catch(() => null);
-      if (Array.isArray(remote) && remote.length > 0) {
-        const mapped: QuickToolMacro[] = remote.map((item: any, idx: number) => ({
-          id: item.id ?? (idx + 1),
-          slot_index: typeof item.slot_index === "number" ? item.slot_index : idx,
-          label: item.label,
-          content: item.content
-        }));
-        mapped.sort((a, b) => a.slot_index - b.slot_index);
-        setMacros(mapped);
-        return;
+      const remote = await apiClient.get<any[]>("/api/admin/sms/conversations/quick-tools");
+      if (!Array.isArray(remote)) {
+        throw new Error("Unexpected response format from quick-tools endpoint");
       }
-    } catch {
-      // ignore
+      const mapped: QuickToolMacro[] = remote.map((item: any, idx: number) => ({
+        id: item.id ?? (idx + 1),
+        slot_index: typeof item.slot_index === "number" ? item.slot_index : idx,
+        label: item.label,
+        content: item.content
+      }));
+      mapped.sort((a, b) => a.slot_index - b.slot_index);
+      setMacros(mapped);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load saved text macros";
+      setMacros([]);
+      setMacrosError(message);
+    } finally {
+      setLoadingMacros(false);
     }
-
-    // Fall back to localStorage
-    const cached = localStorage.getItem("sms_quick_tools");
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const mapped: QuickToolMacro[] = parsed.map((item: any, idx: number) => ({
-            id: item.id ?? (idx + 1),
-            slot_index: typeof item.slot_index === "number" ? item.slot_index : idx,
-            label: item.label,
-            content: item.content
-          }));
-          mapped.sort((a, b) => a.slot_index - b.slot_index);
-          setMacros(mapped);
-          return;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    setMacros(DEFAULT_MACROS);
   };
 
   const handleOpenEdit = (m: QuickToolMacro) => {
@@ -143,6 +122,7 @@ export function QuickToolsSheet({
     const cleanLabel = editLabel.trim().slice(0, 8) || `Macro ${targetSlotIndex + 1}`;
     const cleanContent = editContent.trim();
 
+    const previousMacros = macros;
     const updated = macros.map(item => 
       (item.slot_index === targetSlotIndex || item.id === editingMacro.id)
         ? { ...item, label: cleanLabel, content: cleanContent, slot_index: targetSlotIndex } 
@@ -150,9 +130,6 @@ export function QuickToolsSheet({
     );
     setMacros(updated);
     setEditDialogOpen(false);
-
-    // Save to localStorage
-    localStorage.setItem("sms_quick_tools", JSON.stringify(updated));
 
     // Save to backend endpoint individually: SmsQuickToolCreate = { slot_index, label, content }
     try {
@@ -162,8 +139,9 @@ export function QuickToolsSheet({
         content: cleanContent
       });
       toast.success(`Saved macro "${cleanLabel}"`);
-    } catch {
-      toast.success(`Saved macro "${cleanLabel}" locally`);
+    } catch (err) {
+      setMacros(previousMacros);
+      toast.error(err instanceof Error ? err.message : `Failed to save macro "${cleanLabel}"`);
     }
   };
 
@@ -195,16 +173,15 @@ export function QuickToolsSheet({
   // Load calendar availability
   const loadCalendarAvailability = async () => {
     setLoadingCalendar(true);
+    setCalendarError(null);
     try {
       const [svcRes, bkgRes] = await Promise.all([
-        apiClient.get<any>("/api/admin/services").catch(() => []),
-        apiClient.get<any>("/api/bookings").catch(() => [])
+        apiClient.get<any>("/api/admin/services"),
+        apiClient.get<any>("/api/bookings")
       ]);
 
       const rawSvcs: ServiceItem[] = Array.isArray(svcRes) ? svcRes : (svcRes?.data ?? []);
-      if (rawSvcs.length > 0) {
-        setServices(rawSvcs);
-      }
+      setServices(rawSvcs);
 
       const rawBookings: any[] = Array.isArray(bkgRes) ? bkgRes : (bkgRes?.items ?? []);
 
@@ -249,14 +226,10 @@ export function QuickToolsSheet({
       }
 
       setCalendarSlots(days);
-    } catch {
-      // Mock fallback if API offline
-      const mockDays: AvailableDayGroup[] = [
-        { dayLabel: "Today", dateStr: new Date().toISOString().split("T")[0], times: ["11:00 AM", "02:30 PM", "04:15 PM"] },
-        { dayLabel: "Tomorrow", dateStr: new Date(Date.now() + 86400000).toISOString().split("T")[0], times: ["09:30 AM", "11:00 AM", "01:00 PM", "03:30 PM"] },
-        { dayLabel: "In 2 Days", dateStr: new Date(Date.now() + 172800000).toISOString().split("T")[0], times: ["10:00 AM", "12:30 PM", "02:00 PM", "04:00 PM"] }
-      ];
-      setCalendarSlots(mockDays);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load calendar availability";
+      setCalendarSlots([]);
+      setCalendarError(message);
     } finally {
       setLoadingCalendar(false);
     }
@@ -310,6 +283,29 @@ export function QuickToolsSheet({
                 </span>
               </div>
 
+              {loadingMacros ? (
+                <div className="p-4 text-center text-xs text-muted-foreground flex items-center justify-center gap-2 border rounded-xl">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
+                  Loading saved text macros...
+                </div>
+              ) : macrosError ? (
+                <div className="p-4 rounded-xl border border-destructive/40 bg-destructive/5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-xs font-semibold text-destructive">Failed to load saved macros</p>
+                      <p className="text-[11px] text-muted-foreground">{macrosError}</p>
+                    </div>
+                  </div>
+                  <Button type="button" size="xs" variant="outline" onClick={() => void loadMacros()} className="h-7 text-xs gap-1">
+                    <RefreshCw className="w-3 h-3" /> Retry
+                  </Button>
+                </div>
+              ) : macros.length === 0 ? (
+                <div className="p-4 text-center text-xs text-muted-foreground border border-dashed rounded-xl">
+                  No saved text macros configured for this workspace.
+                </div>
+              ) : (
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-2.5">
                 {macros.map((m, idx) => (
                   <div
@@ -354,6 +350,7 @@ export function QuickToolsSheet({
                   </div>
                 ))}
               </div>
+              )}
             </div>
 
             {/* Check Calendar Expanding Section */}
@@ -421,6 +418,19 @@ export function QuickToolsSheet({
                     <div className="p-6 text-center text-xs text-muted-foreground flex items-center justify-center gap-2">
                       <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
                       Checking appointment schedules...
+                    </div>
+                  ) : calendarError ? (
+                    <div className="p-4 rounded-lg border border-destructive/40 bg-destructive/5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
+                        <div>
+                          <p className="text-xs font-semibold text-destructive">Unable to load calendar availability</p>
+                          <p className="text-[11px] text-muted-foreground">{calendarError}</p>
+                        </div>
+                      </div>
+                      <Button type="button" size="xs" variant="outline" onClick={() => void loadCalendarAvailability()} className="h-7 text-xs gap-1">
+                        <RefreshCw className="w-3 h-3" /> Retry
+                      </Button>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-5 gap-3">

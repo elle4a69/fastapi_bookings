@@ -295,11 +295,18 @@ export function useXAIGrokVoice({
 
         if (connectionAttemptRef.current !== connectionAttempt) return
 
+        if (!sessionInfo.token) {
+          throw new Error('Voice session token missing from backend response')
+        }
+
         // 3. Determine WebSocket URL (relay or direct)
         let wsUrl = sessionInfo.endpoint || '/api/admin/business-assistant/voice/realtime/xai-ws'
         if (wsUrl.startsWith('/')) {
           const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-          wsUrl = `${protocol}//${window.location.host}${wsUrl}?conversation_id=${activeConversationId}`
+          wsUrl = `${protocol}//${window.location.host}${wsUrl}?conversation_id=${activeConversationId}&token=${encodeURIComponent(sessionInfo.token)}`
+        } else {
+          const separator = wsUrl.includes('?') ? '&' : '?'
+          wsUrl = `${wsUrl}${separator}token=${encodeURIComponent(sessionInfo.token)}`
         }
 
         const ws = new WebSocket(wsUrl)

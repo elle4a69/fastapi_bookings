@@ -59,14 +59,20 @@ def create_access_token(
     return encoded_jwt
 
 
-def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
-    """Decode a JWT access token.
+def decode_access_token(
+    token: str,
+    expected_purpose: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Decode a JWT access token and enforce optional purpose scoping.
 
-    Returns the decoded payload if the token is valid, otherwise
-    returns ``None``.
+    Returns the decoded payload if the token is valid and its ``purpose``
+    claim matches ``expected_purpose`` (default ``None`` for standard auth
+    tokens), otherwise fails closed and returns ``None``.
     """
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        if payload.get("purpose") != expected_purpose:
+            return None
         return payload
     except JWTError:
         return None

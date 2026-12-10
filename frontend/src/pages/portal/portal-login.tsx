@@ -10,6 +10,8 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 
+const IS_DEV = import.meta.env?.DEV === true;
+
 const DEMO_CLIENTS = [
   { name: "Client 1 - Alice Walker", phone: "0411000001", role: "Regular Client" },
   { name: "Client 2 - Bob Taylor", phone: "0411000002", role: "Follow-up Client" },
@@ -20,7 +22,7 @@ export default function PortalLoginPage() {
   const navigate = useNavigate();
   const { sendOtp, verifyOtp, isAuthenticated, tenantSlug } = useClientPortal();
 
-  const [identifier, setIdentifier] = useState("0411000001");
+  const [identifier, setIdentifier] = useState("");
   const [otpCode, setOtpCode] = useState("");
   const [step, setStep] = useState<"phone" | "otp">("phone");
   const [isSending, setIsSending] = useState(false);
@@ -46,8 +48,9 @@ export default function PortalLoginPage() {
       const res = await sendOtp(target);
       if (res.ok) {
         toast.success(`Verification code dispatched to ${target}!`);
-        setReceivedOtpHint(res.active_code || res.demo_code || "123456");
-        setOtpCode(res.demo_code || "123456"); // Pre-fill with demo code for seamless 1-click UX
+        const backendDevCode = IS_DEV ? (res.active_code || res.demo_code || null) : null;
+        setReceivedOtpHint(backendDevCode);
+        setOtpCode("");
         setStep("otp");
       } else {
         toast.error(res.message || "Could not send verification code.");
@@ -117,7 +120,7 @@ export default function PortalLoginPage() {
             </div>
             <CardDescription className="text-xs sm:text-sm">
               {step === "phone"
-                ? "Enter your mobile phone or select a numbered demo client below."
+                ? "Enter your mobile phone number or email address to receive a one-time code."
                 : `Enter the 6-digit code sent to ${identifier}`}
             </CardDescription>
           </CardHeader>
@@ -140,7 +143,7 @@ export default function PortalLoginPage() {
                     <Input
                       id="identifier"
                       type="text"
-                      placeholder="e.g. 0411000001 or alice@example.com"
+                      placeholder="Enter your phone number or email"
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
                       className="pl-9 text-sm"
@@ -189,7 +192,7 @@ export default function PortalLoginPage() {
                       id="otpCode"
                       type="text"
                       maxLength={6}
-                      placeholder="123456"
+                      placeholder="000000"
                       value={otpCode}
                       onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ""))}
                       className="pl-9 tracking-widest text-center text-lg font-mono"
@@ -197,10 +200,10 @@ export default function PortalLoginPage() {
                       autoFocus
                     />
                   </div>
-                  {receivedOtpHint && (
+                  {IS_DEV && receivedOtpHint && (
                     <div className="rounded-md bg-amber-500/10 border border-amber-500/20 p-2.5 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between">
                       <span>
-                        Demo Test Code: <strong>{receivedOtpHint}</strong> (or 123456)
+                        Dev OTP Code: <strong>{receivedOtpHint}</strong>
                       </span>
                       <Button
                         type="button"
@@ -235,33 +238,35 @@ export default function PortalLoginPage() {
               </form>
             )}
 
-            {/* 1-Click Quick Fill Demo Clients */}
-            <div className="pt-3 border-t space-y-2">
-              <div className="flex items-center gap-1 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                <Sparkles className="w-3.5 h-3.5 text-primary" />
-                1-Click Quick-Fill Demo Clients
+            {/* 1-Click Quick Fill Demo Clients (Development Only) */}
+            {IS_DEV && (
+              <div className="pt-3 border-t space-y-2">
+                <div className="flex items-center gap-1 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                  <Sparkles className="w-3.5 h-3.5 text-primary" />
+                  1-Click Quick-Fill Demo Clients (Dev Only)
+                </div>
+                <div className="grid grid-cols-1 gap-2">
+                  {DEMO_CLIENTS.map((c) => (
+                    <button
+                      key={c.phone}
+                      type="button"
+                      onClick={() => handleQuickFill(c.phone)}
+                      className="w-full flex items-center justify-between p-2.5 text-left rounded-lg border border-border bg-background hover:bg-muted/60 transition-colors text-xs"
+                    >
+                      <div className="font-medium text-foreground">
+                        {c.name}
+                        <span className="block text-[11px] text-muted-foreground font-mono">
+                          {c.phone}
+                        </span>
+                      </div>
+                      <Badge variant="secondary" className="text-[10px] font-normal">
+                        Quick Log In
+                      </Badge>
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="grid grid-cols-1 gap-2">
-                {DEMO_CLIENTS.map((c) => (
-                  <button
-                    key={c.phone}
-                    type="button"
-                    onClick={() => handleQuickFill(c.phone)}
-                    className="w-full flex items-center justify-between p-2.5 text-left rounded-lg border border-border bg-background hover:bg-muted/60 transition-colors text-xs"
-                  >
-                    <div className="font-medium text-foreground">
-                      {c.name}
-                      <span className="block text-[11px] text-muted-foreground font-mono">
-                        {c.phone}
-                      </span>
-                    </div>
-                    <Badge variant="secondary" className="text-[10px] font-normal">
-                      Quick Log In
-                    </Badge>
-                  </button>
-                ))}
-              </div>
-            </div>
+            )}
           </CardContent>
 
           <CardFooter className="flex justify-center border-t py-3 bg-muted/20">

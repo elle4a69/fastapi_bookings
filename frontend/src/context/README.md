@@ -10,7 +10,7 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 
 | File | Lines | Exported Provider & Hook(s) | Primary Responsibility |
 | :--- | :---: | :--- | :--- |
-| `auth-context.tsx` | 147 | `AuthContext`, `AuthProvider`, `useAuth` (types `UserRole`, `AuthUser`) | Decodes the admin JWT (`parseJwt`), hydrates `/api/admin/auth/me`, and exposes `user`, `role`, `provider_id`, role flags (`isOwner`, `isManager`, `isProvider`, `isPlatformOwner`), `chatwootSsoUrl`, and `refreshUser()`. |
+| `auth-context.tsx` | 112 | `AuthContext`, `AuthProvider`, `useAuth` (types `UserRole`, `AuthUser`) | Hydrates `/api/admin/auth/me` fail-closed (`user: null`, `role: null` when unauthenticated or on error) and exposes `user`, `role` (`UserRole | null`), `provider_id`, role flags (`isOwner`, `isManager`, `isProvider`, `isPlatformOwner`), `chatwootSsoUrl`, and `refreshUser()`. |
 | `client-portal-context.tsx` | 222 | `ClientPortalProvider`, `useClientPortal` (type `ClientProfile`) | Manages passwordless OTP authentication (`/api/portal/auth/send-otp`, `/api/portal/auth/verify-otp`), hydrates `/api/portal/me`, resolves `tenantSlug` via `getActiveTenantFromHost()`, and exposes a scoped `clientApi()` fetch wrapper sending `X-Token` and `X-Tenant` headers. |
 | `tenant-modules-context.tsx` | 254 | `TenantModulesProvider`, `useTenantModules` (types `TenantModuleInfo`, `EntitlementSnapshotInfo`, `TenantModulesData`, `TenantModulesContextType`) | Fetches `/api/admin/tenant/modules`, evaluates boolean/numeric/expiring entitlements (`checkEntitlement`), resolves module aliases (`multiple_providers`/`providers`, `addons`/`packages`, `relationship_matrix`/`relationships_matrix`), and exposes `toggleModule()` and `updateTier()`. |
 | `TranslationContext.tsx` | 154 | `TranslationProvider`, `useTranslation`, `useTerminology`, `DEFAULT_TERMINOLOGY` | Fetches `/api/public/translations`, exposes `t(key, fallback?)` for tenant-customized domain nouns (e.g., `client`, `provider`, `booking`, `service`, `location`), and updates settings via `PUT /api/admin/translations`. |
@@ -32,7 +32,8 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 ## 4. Core Workflows & Contracts
 
 1. **Admin Session Hydration (`AuthProvider`)**:
-   - Initializes `user` synchronously from `parseJwt(getAdminAccessToken())` if a token exists, then asynchronously calls `GET /api/admin/auth/me` to load full profile fields (`tenant_id`, `email`, `chatwoot_sso_url`, `is_platform_owner`).
+   - Initializes `user` to `null` (never fabricating a role from client-side JWT decoding) and calls `GET /api/admin/auth/me` when `getAdminAccessToken()` returns a token.
+   - Fails closed (`setUser(null)`, `role = null`, `isOwner = false`) when no token is present or `/api/admin/auth/me` fails. Calling `useAuth()` outside `AuthProvider` likewise returns `{ user: null, role: null, isOwner: false, ... }`.
 2. **Client Portal OTP Flow (`ClientPortalProvider`)**:
    - `sendOtp(phoneOrEmail)` posts to `/api/portal/auth/send-otp`.
    - `verifyOtp(phoneOrEmail, code)` posts to `/api/portal/auth/verify-otp`, stores the returned `access_token` via `setClientAccessToken()`, caches `client` in `localStorage`, and sets `isAuthenticated = !!clientToken && !!client`.
@@ -51,7 +52,6 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
-- **Null-User Defaults to `'owner'` in `auth-context.tsx:101-102`, `131-145`**: When `user` is `null` (unauthenticated, logged out, or failed load), `const role = user?.role || 'owner'` evaluates to `'owner'` and sets `isOwner = true`. Similarly, `useAuth()` called outside `AuthProvider` returns `{ user: null, role: 'owner', isOwner: true }`, and `parseJwt()` fallbacks at lines 62 and 88 default missing JWT `role` claims to `'owner'` with placeholder `login: 'Staff Member'`. Unauthenticated or fallback renders therefore appear as owners to UI gates (such as `ProposalReviewDrawer` / `validatePublicationGate`) unless callers also check `Boolean(user)`.
 - **Stale PII in `localStorage` on Portal Logout (`client-portal-context.tsx:56`, `130`, `176`, `188-192`)**: `ClientPortalProvider` caches `ClientProfile` PII (name, email, phone, address) in `localStorage` under `"client_portal_client"`, and `logout()` clears only the access token via `clearClientAccessToken()` without removing `"client_portal_client"`.
 - **Hardcoded Fallback Tenant Slug (`client-portal-context.tsx:66`)**: `tenantSlug` defaults to `"simplydemo"` when `getActiveTenantFromHost()` returns empty, which can silently route requests to a demo tenant if host resolution fails.
 - **Silent Fallback Defaults Before/On Load Failure (`tenant-modules-context.tsx:59-64`, `117-119`; `TranslationContext.tsx:64-68`, `136-149`)**: `TenantModulesProvider` exposes `DEFAULT_CORE_MODULES` (`dashboard`, `calendar`, `bookings`, `website`) before load completes or on error; `TranslationProvider` silently falls back to `DEFAULT_TERMINOLOGY` on fetch failure or when `useTranslation()` is invoked outside a provider.

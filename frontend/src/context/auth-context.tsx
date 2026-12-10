@@ -20,7 +20,7 @@ export interface AuthUser {
 
 interface AuthContextValue {
   user: AuthUser | null
-  role: UserRole
+  role: UserRole | null
   provider_id: number | null
   isOwner: boolean
   isManager: boolean
@@ -33,36 +33,8 @@ interface AuthContextValue {
 
 export const AuthContext = createContext<AuthContextValue | null>(null)
 
-function parseJwt(token: string): { sub?: string; role?: string; provider_id?: number } | null {
-  try {
-    const base64Url = token.split('.')[1]
-    if (!base64Url) return null
-    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/')
-    const jsonPayload = decodeURIComponent(
-      atob(base64)
-        .split('')
-        .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
-        .join('')
-    )
-    return JSON.parse(jsonPayload)
-  } catch {
-    return null
-  }
-}
-
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<AuthUser | null>(() => {
-    const token = getAdminAccessToken()
-    if (!token) return null
-    const payload = parseJwt(token)
-    if (!payload || !payload.sub) return null
-    return {
-      id: Number(payload.sub),
-      login: 'Staff Member',
-      role: (payload.role as UserRole) || 'owner',
-      provider_id: payload.provider_id ?? null,
-    }
-  })
+  const [user, setUser] = useState<AuthUser | null>(null)
   const [isLoading, setIsLoading] = useState<boolean>(true)
 
   const fetchCurrentUser = useCallback(async () => {
@@ -77,18 +49,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const res = await apiClient.get<{ ok: boolean; data: AuthUser }>('/api/admin/auth/me')
       if (res?.ok && res?.data) {
         setUser(res.data)
+      } else {
+        setUser(null)
       }
     } catch {
-      // Fallback to token payload if server is temporarily unreachable or on dev
-      const payload = parseJwt(token)
-      if (payload?.sub) {
-        setUser((prev) => prev || {
-          id: Number(payload.sub),
-          login: 'Staff Member',
-          role: (payload.role as UserRole) || 'owner',
-          provider_id: payload.provider_id ?? null,
-        })
-      }
+      setUser(null)
     } finally {
       setIsLoading(false)
     }
@@ -98,7 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     fetchCurrentUser()
   }, [fetchCurrentUser])
 
-  const role = user?.role || 'owner'
+  const role: UserRole | null = user?.role ?? null
   const isOwner = role === 'owner' || role === 'admin'
   const isManager = role === 'manager'
   const isProvider = role === 'provider'
@@ -129,12 +94,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 export function useAuth(): AuthContextValue {
   const context = useContext(AuthContext)
   if (!context) {
-    // Fallback default state for components rendered outside provider
+    // Fail-closed default state for components rendered outside AuthProvider
     return {
       user: null,
-      role: 'owner',
+      role: null,
       provider_id: null,
-      isOwner: true,
+      isOwner: false,
       isManager: false,
       isProvider: false,
       isPlatformOwner: false,
