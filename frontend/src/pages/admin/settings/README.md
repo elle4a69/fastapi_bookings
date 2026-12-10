@@ -1,0 +1,77 @@
+# Admin Settings Pages (`frontend/src/pages/admin/settings/`)
+
+## 1. Purpose & Scope
+
+The `frontend/src/pages/admin/settings/` directory implements the tenant administration settings views for FastAPI Bookings: business identity and solo-provider/location configuration, modular feature/plan tier management, outbound webhook endpoint administration, and a legacy plugins catalog page.
+
+These pages manage tenant-level operational settings through authenticated `/api/admin/*` endpoints and React contexts (`useTenantModules`), while delegating shared UI primitives to `@/components/ui/*` and API transport to `@/lib/api`.
+
+## 2. Architecture & Key Files
+
+| File | Exported Component | Lines | Primary Responsibility |
+| :--- | :--- | :---: | :--- |
+| `business.tsx` | `BusinessSettings` | 1508 | Manages tenant business profile, primary studio location (with `AddressAutocomplete`, `POPULAR_TIMEZONES`, client-hidden toggle), solo-provider profile/in-call/out-call travel settings, client-side WebP thumbnail compression (`createImageThumbnail`, max 400px / 120 KB), and registers `BusinessSettingsAdapter` with `formAdapterRegistry` for Business Assistant form integration. |
+| `modules.tsx` | `TenantModulesPage` | 550 | Displays the tenant's subscription tier (`starter`, `growth`, `unlimited`), add-on quota progress bar, category-filtered module cards (deduplicating aliases `providers`/`packages`/`relationships_matrix`), module toggles (`toggleModule`), and plan tier upgrades (`updateTier`) via `useTenantModules()`. |
+| `webhooks.tsx` | `WebhooksSettings` | 310 | Master-detail editor for tenant outbound webhook endpoints (`GET/POST/PUT/DELETE /api/admin/webhooks`), supporting event subscriptions (`AVAILABLE_EVENTS`), active/inactive toggles, and write-only signing secret entry (>= 32 characters). |
+| `plugins.tsx` | `PluginsSettings` | 129 | Renders a 5-item third-party integration card grid (`stripe`, `simplybook`, `sso`, `mailchimp`, `invoices`) with active/inactive switches and a disabled/unwired `Configure` button. Currently backed by an in-memory hardcoded catalog (see Section 6). |
+
+## 3. Setup, Configuration & Dependencies
+
+- **Frontend Stack**: React 19 (`react`, `react-dom`), TypeScript (`tsc -b`), Vite 8 dev server (`npm run dev` on port `7070` with `--strictPort --host`), Tailwind CSS v4, `lucide-react`, `sonner` toasts.
+- **Internal Dependencies**:
+  - `@/lib/api` (`apiClient` for authenticated tenant requests).
+  - `@/context/tenant-modules-context` (`useTenantModules`, `TenantModuleInfo`).
+  - `@/pages/admin/business-assistant/adapters/business-settings-adapter` (`BusinessSettingsAdapter`) and `registry` (`formAdapterRegistry`).
+  - `@/components/ui/*` (`Card`, `Switch`, `Dialog`, `MobilePageShell`, `AddressAutocomplete`, `AutoSaveStatus`, `Skeleton`, `Badge`, `ScrollArea`, `Select`).
+- **Backend Endpoints Consumed**:
+  - `GET/PUT /api/admin/business-profile`
+  - `GET/POST/PUT /api/admin/providers`, `GET /api/admin/providers/{id}`
+  - `GET/POST/PUT /api/admin/locations`, `PUT /api/admin/locations/{id}`
+  - `GET /api/admin/tenant/modules`, `POST /api/admin/tenant/modules/toggle`, `PUT /api/admin/tenant/modules/tier` (via `TenantModulesContext`)
+  - `GET/POST /api/admin/webhooks`, `PUT/DELETE /api/admin/webhooks/{id}`
+
+## 4. Core Workflows & Contracts
+
+1. **Business & Solo-Operator Configuration (`business.tsx`)**:
+   - Loads `/api/admin/business-profile`, `/api/admin/providers`, and `/api/admin/locations` concurrently on mount, hydrates structured address components (`parseAddressParts` / `composeAddress`), and persists edits via `PUT` or initial `POST` when creating the first provider/location.
+   - Mounts `BusinessSettingsAdapter` into `formAdapterRegistry` under `'business_settings'` so Business Assistant tools can inspect or propose settings updates.
+2. **Module & Quota Management (`modules.tsx`)**:
+   - Prevents disabling `is_core` modules and enforces the `relationship_matrix` prerequisite (`multipleProvidersEnabled`).
+   - Checks `available_addons <= 0` on non-`unlimited` tiers and opens the upgrade dialog before calling `toggleModule()`.
+3. **Webhook Lifecycle (`webhooks.tsx`)**:
+   - Supports creating local unsaved drafts (`id = "new_<timestamp>"`), validating 32-character minimum secrets on create or rotation, and saving via `POST /api/admin/webhooks` or `PUT /api/admin/webhooks/{id}`.
+   - Subscribes endpoints to `booking.created`, `booking.confirmed`, `booking.cancelled`, `booking.completed`, `booking.rescheduled`, `booking.no_show`, and `client.created`.
+
+## 5. Data Safety & Isolation
+
+- **Write-Only Webhook Secrets (`webhooks.tsx:53-56`)**: `fetchWebhooks()` never copies a returned secret into React state—it tracks only `hasSecret: boolean` and resets `secretInput: ""` after every load and save, enforcing a 32-character minimum on creation and rotation.
+- **Tenant Isolation**: All live API calls in `business.tsx`, `modules.tsx`, and `webhooks.tsx` go through `apiClient`, which attaches the authenticated admin session token and active tenant context.
+- **Client-Side Image Compression (`business.tsx:106-154`)**: Validates `file.type.startsWith("image/")`, resizes to <= 400px WebP, iteratively compresses toward 120 KB, and revokes temporary object URLs in a `finally` block.
+
+## 6. Known Issues, Edge Cases & Outstanding Work
+
+- **Hardcoded Mock Catalog in `plugins.tsx:29-54`**: `PluginsSettings` initializes state from `MOCK_PLUGINS` in memory without calling any backend API; `togglePlugin()` mutates only local React state and shows a success toast without persistence, and the `Configure` button has no `onClick` handler. Backend plugin persistence endpoints are not wired to this page, which conflicts with the repository's zero-mock rule until replaced by a real `/api/admin/plugins` integration or removed.
+- **Single-Event Payload Serialization in `webhooks.tsx:87`**: Although the UI renders multi-select checkboxes (`AVAILABLE_EVENTS`) and tracks `events: string[]`, `handleSave()` sends only `event: webhook.events[0] || "booking.created"` (a single event string) to `/api/admin/webhooks`, silently dropping any second or subsequent selected events.
+- **Swallowed Initial Load Errors in `business.tsx:455-457`**: Initial `GET` requests for `/api/admin/business-profile`, `/api/admin/providers`, and `/api/admin/locations` attach `.catch(() => null)`, which can mask backend failures as empty forms instead of surfacing an explicit load error banner.
+
+## 7. Verification & Testing Commands
+
+Run frontend typecheck, production build, and lint from `f:\Projects\fastapi_bookings\frontend`:
+
+```bash
+cd frontend
+npm run build
+npm run lint
+```
+
+Run related backend tests for modules and webhooks from the repository root (`f:\Projects\fastapi_bookings`):
+
+```bash
+.venv\Scripts\python.exe -m pytest tests/test_tenant_modules.py tests/test_webhook_safety.py
+```
+
+Validate this Living Documentation file against Rule 10 standards:
+
+```bash
+.venv\Scripts\python.exe scripts/verify_living_docs.py --root . --path frontend/src/pages/admin/settings/README.md
+```
