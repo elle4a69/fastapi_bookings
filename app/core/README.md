@@ -3,6 +3,9 @@
 ## Purpose & Scope
 The `app/core/` package encapsulates cross-cutting concerns for the application:
 - Environment settings and secrets loading via Pydantic (`config.py`).
+- Tenant/provider/service capability validation (`capability_validator.py`).
+- Voice assistant operator controls, settings schemas, and session concurrency management (`operator_controls.py`).
+- Shared query pagination utilities (`pagination.py`).
 - Cryptographic password hashing, JWT access token generation, and role checks (`security.py`).
 - Centralized, resilient Redis connection pooling, key namespacing, and health checks (`redis.py`).
 - Finite state machines for appointment lifecycle transitions (`state_machine.py`).
@@ -14,8 +17,10 @@ The `app/core/` package encapsulates cross-cutting concerns for the application:
 
 ```
 app/core/
-├── config.py                 # Global Settings (DATABASE_URL, REDIS_URL, SECRET_KEY, CHATWOOT_BASE_URL, MAPBOX_ACCESS_TOKEN, …)
 ├── capability_validator.py   # Tenant → Provider → Service hierarchy & booking service-mode validators
+├── config.py                 # Global Settings (DATABASE_URL, REDIS_URL, SECRET_KEY, CHATWOOT_BASE_URL, MAPBOX_ACCESS_TOKEN, …)
+├── operator_controls.py      # Voice assistant operator controls, settings schemas, and session concurrency limits
+├── pagination.py             # Shared pagination helpers and response envelope utilities
 ├── redis.py                  # Sync & Async Redis connection pools, 'fb:' key formatting, ping healthcheck & fallback
 ├── security.py               # Passlib Argon2/Bcrypt hashing, JWT encode/decode routines
 ├── state_machine.py          # BookingStatus state machine (pending → confirmed → completed / cancelled)

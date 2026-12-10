@@ -29,7 +29,7 @@ app/services/localization/
 
 Related Subsystems:
 ├── app/models/tenant_translation.py  # SQLAlchemy ORM model for tenant_translations
-├── app/schemas/translations.py      # Pydantic request/response schemas (also app/schemas/translation.py)
+├── app/schemas/translation.py       # Pydantic request/response schemas for tenant translations and presets
 ├── app/api/routers/translations.py  # Public and Admin HTTP endpoints
 └── frontend/src/context/TranslationContext.tsx # React Context provider & useTranslation hook
 ```
@@ -37,7 +37,7 @@ Related Subsystems:
 ### Key Files:
 - [presets.py](file:///f:/Projects/fastapi_bookings/app/services/localization/presets.py): Contains canonical definitions of `DEFAULT_TERMINOLOGY`, `INDUSTRY_PRESETS` (`allied_health`, `automotive`, `wellness_salon`, `professional_services`), and the `resolve_terminology()` layered merge engine.
 - [app/models/tenant_translation.py](file:///f:/Projects/fastapi_bookings/app/models/tenant_translation.py): Defines the `TenantTranslation` SQLAlchemy model mapped to the `tenant_translations` database table.
-- [app/schemas/translations.py](file:///f:/Projects/fastapi_bookings/app/schemas/translations.py): Pydantic contracts for updating and retrieving translation records and preset options.
+- [app/schemas/translation.py](file:///f:/Projects/fastapi_bookings/app/schemas/translation.py): Pydantic contracts for updating and retrieving translation records and preset options.
 - [app/api/routers/translations.py](file:///f:/Projects/fastapi_bookings/app/api/routers/translations.py): FastAPI router implementing public resolution and authenticated admin CRUD endpoints.
 - [frontend/src/context/TranslationContext.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/context/TranslationContext.tsx): React hook (`useTranslation`) providing client-side translation interpolation and caching.
 

@@ -17,7 +17,11 @@ The `scripts/` directory contains CLI automation tools, deterministic database s
 ## 1. Purpose & Scope
 
 The operational scripts suite owns:
-- **Deterministic Test Seeding** (`seed_clean_numbered_data.py`): Populates consistent, numbered entities (Client 1..5, Provider 1..2, Service 1..5) for automated test suites and manual validation.
+- **Deterministic Test & Demo Seeding** (`seed_clean_numbered_data.py`, `seed_demo_structured_catalog.py`): Populates consistent numbered entities (Client 1..5, Provider 1..2, Service 1..5) and full structured demo catalogs/lifecycle bookings for the `simplydemo` tenant.
+- **Assistant UI Reference Data Import** (`import_assistant_ui_data.py`): Idempotent importer bringing knowledge, operational policies, prompts, catalog services, and working hours from the reference `assistant-ui` repository into tenant-scoped FastAPI Bookings tables.
+- **SaaS Control Plane Reconciliation** (`reconcile_saas_control_plane.py`): CLI utility for reconciling local `SubscriptionProjection` state against Flexprice, inspecting dead-letter webhook events, and replaying failed inbox events.
+- **Database Parity Verification** (`verify_db_parity.py`): Compares source PostgreSQL (`5432`) against a dedicated target PostgreSQL instance (`5433`) to verify schema and row-count parity without exposing credentials or PII.
+- **Legacy Dev Port Proxy** (`proxy_5173.py`): Lightweight HTTP reverse proxy forwarding local requests on legacy Vite port `5173` to the canonical frontend dev port `7070`.
 - **Living Documentation Engine** (`index_living_docs.py`, `verify_living_docs.py`, `query_docs.py`): Rule 10 living documentation indexing, SQLite FTS5 search generation, compliance linter, and fast agent orientation tooling.
 - **Production Security Auditing** (`verify_production_secrets.py`): Validates cryptographic secrets, production database URLs, and dev OTP bypass toggles without disclosing secret values.
 - **Unified Release Gate Verification** (`verify_all_release_gates.py`): Multi-stage release verification executing syntax checks, backend unit tests, concurrency suites, API fuzzing, and frontend bundle validation.
@@ -33,16 +37,23 @@ These scripts deliberately avoid mutating production databases without explicit 
 
 ```
 scripts/
-├── seed_clean_numbered_data.py    # Deterministic test database seeder (Client 1..5, Provider 1..2, Service 1..5)
-├── index_living_docs.py           # Living Documentation Indexer & Agent Knowledge Manifest (Rule 10)
-├── verify_living_docs.py          # Living Documentation compliance release gate verifier
-├── query_docs.py                  # CLI tool for FTS5 documentation search and agent boot snapshots
-├── sync_mock_to_chatwoot.py       # Pushes mock contacts and conversations into local Chatwoot API
-├── generate_pwa_icons.py          # Generates high-res PWA png icons and maskable graphics
-├── verify_all_release_gates.py    # Unified release gate verification runner (pytest + build checks)
-├── verify_production_secrets.py   # Production secrets and security toggles validator (Section 25)
-├── verify_zero_console_errors.py  # Headless browser console and network error verification gate
-└── README.md                      # Living documentation
+├── generate_pwa_icons.py             # Generates high-res PWA png icons and maskable graphics
+├── import_assistant_ui_data.py       # Idempotent tenant-scoped importer from reference assistant-ui repo
+├── index_living_docs.py              # Living Documentation Indexer & Agent Knowledge Manifest (Rule 10)
+├── manage_platform_owner.py          # Offline dry-run-first platform-owner grant/revoke/status CLI
+├── proxy_5173.py                     # Local HTTP reverse proxy forwarding legacy port 5173 -> canonical port 7070
+├── query_docs.py                     # CLI tool for FTS5 documentation search and agent boot snapshots
+├── reconcile_saas_control_plane.py   # Flexprice subscription reconciliation and dead-letter webhook replay CLI
+├── seed_clean_numbered_data.py       # Deterministic test database seeder (Client 1..5, Provider 1..2, Service 1..5)
+├── seed_demo_structured_catalog.py   # Full structured demo catalog and lifecycle booking seeder for simplydemo
+├── sync_mock_to_chatwoot.py          # Pushes mock contacts and conversations into local Chatwoot API (port 4000)
+├── verify_all_release_gates.py       # Unified release gate verification runner (pytest + build checks)
+├── verify_db_parity.py               # Schema and row-count parity checker across PostgreSQL ports 5432 and 5433
+├── verify_living_docs.py             # Living Documentation compliance release gate verifier
+├── verify_production_secrets.py      # Production secrets and security toggles validator (Section 25)
+├── verify_zero_console_errors.py     # Headless browser console and network error verification gate
+├── hooks/                            # Antigravity lifecycle hooks and anti-mock audit gates
+└── README.md                         # Living documentation
 ```
 
 ### Key Files:
@@ -113,7 +124,7 @@ scripts/query_docs.py (Fast CLI orientation: --boot-snapshot, --test-command, --
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
 - **SQLite Lock Contention**: Running heavy seeders or migration scripts concurrently with active backend dev servers can trigger temporary SQLite locks; shut down the dev server before major seed runs.
-- **Chatwoot Offline Resilience**: `sync_mock_to_chatwoot.py` will fail with connection errors if the local Chatwoot Docker instance is not running on port 3000.
+- **Chatwoot Offline Resilience**: `sync_mock_to_chatwoot.py` will fail with connection errors if the local Chatwoot Docker instance is not running on port 4000.
 - **Cross-Platform Path Separators**: Scripts normalize Windows backslashes (`\`) to standard forward slashes (`/`) for consistent Markdown and JSON index generation.
 
 ---

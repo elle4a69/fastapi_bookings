@@ -33,7 +33,7 @@ app/services/business_assistant/
 └── __init__.py          # Public package exports
 ```
 
-The ORM records reside in `app/models/business_assistant.py` and `app/models/onboarding.py`; validation contracts reside in `app/schemas/business_assistant.py` and `app/schemas/onboarding.py`. They are intentionally separated from customer conversation and message tables.
+The ORM records reside in `app/models/business_assistant.py` and `app/models/onboarding.py`; validation contracts reside in `app/schemas/business_assistant.py` and `app/services/business_assistant/onboarding/schemas.py`. They are intentionally separated from customer conversation and message tables.
 
 ---
 

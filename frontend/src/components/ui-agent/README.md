@@ -11,10 +11,7 @@ The **UI Agent DOM Automation, Ghost Cursor & Voice Delegation Suite** provides 
   - Realtime voice delegation engines (`voice/openaiLive.ts`, `voice/grokVoice.ts`):
     - **OpenAI Live Delegation**: Employs OpenAI Live with `"delegation": {"type": "client"}`, preventing WebRTC tool lockups by delegating DOM tasks directly to the UI Agent.
     - **Grok Voice Realtime**: Connects to xAI Realtime via WebSockets with a single `operate_app` function tool for natural voice operations.
-  - Realtime voice delegation engines (`voice/openaiLive.ts`, `voice/grokVoice.ts`):
-    - **OpenAI Live Delegation**: Employs OpenAI Live with `"delegation": {"type": "client"}`, preventing WebRTC tool lockups by delegating DOM tasks directly to the UI Agent.
-    - **Grok Voice Realtime**: Connects to xAI Realtime via WebSockets with a single `operate_app` function tool for natural voice operations.
-   - Full UI controls and indicators:
+  - Full UI controls and indicators:
     - Primary Admin Agent Sidebar (`AgentSidebar.tsx`) restored with real-time conversational chat, quick suggestions, live audio pulse bar, session controls, and new dual-mode Diagnostics panel.
     - Comprehensive Diagnostics Mode (`AgentDiagnosticsPanel.tsx`) with dedicated tabs for live DOM scanning with search & manual point/click triggers, action & reasoning execution history with latency stats, real-time voice provider stream & filtered logs terminal, and raw JSON payload inspection.
     - Prominent visual takeover banner (`AgentControlBanner.tsx`) displaying a soft slow red pulse indicator whenever the agent is driving the screen.

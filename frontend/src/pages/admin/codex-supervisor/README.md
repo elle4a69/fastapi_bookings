@@ -10,11 +10,21 @@ terminals, or unverified runtime states.
 
 ## Architecture & Key Files
 
+- `index.tsx`: Module entry point re-exporting `SupervisorPage` as the default
+  route component.
 - `SupervisorPage.tsx`: Owns URL-backed navigation, selection loading, mutation
   epochs, active-run lifecycle transitions, and evidence matrix state.
 - `api.ts`: V2 transport adapter targeting `/api/admin/codex/v2`. Manages
   idempotent planning mutations, acceptance contract creation, one-run start
   authorizations, durable worker dispatch intents, and independent audit requests.
+- `OverviewPanel.tsx`: Overview tab displaying infrastructure revision status,
+  project resolution state, control boundary posture, and the new-mission form.
+- `MissionList.tsx`: Selectable list of live planning ledger missions for the
+  configured project with empty-state handling.
+- `MissionDetail.tsx`: Mission detail workspace coordinating work packages,
+  briefs, audit scopes, `ActiveRunManager`, and `EvidenceAuditCard`.
+- `ContextPanel.tsx`: Mission-scoped structural planning checkpoints view and
+  checkpoint recording form (planning summaries only; no execution logs).
 - `ActiveRunManager.tsx`: Active-run management card providing owner-confirmed
   "Request One-Run Authorization", single-use 120s credential tracking, real-time
   run lifecycle tracking (`grant_requested` -> `authorized` -> `dispatching` ->
@@ -27,12 +37,17 @@ terminals, or unverified runtime states.
   "Promote to Release Branch" button enabled strictly when all criteria pass.
 - `SupervisorShell.tsx`, `SupervisorNav.tsx`: Clean application chrome and
   navigation header displaying configured project and supervisor status.
+- `SupervisorStates.tsx`: Shared loading, error, missing-session, and empty
+  notice states (`SupervisorNotice`, `SupervisorLoading`, `SupervisorErrorState`,
+  `SupervisorSessionState`, `EmptyState`).
 - `PlanningForms.tsx`: Accessible, explicitly-confirmed forms for missions,
   work packages, briefs, checkpoints, and audit scopes.
 - `routeState.ts`: Preserves Overview, Missions, Context views, and selections
   in the browser URL search params.
 - `types.ts`: Type definitions for envelopes, planning records, runs, start
   authorizations, acceptance contracts, audit requests, and structural evidence.
+- `supervisor.test.ts`: Node unit test suite verifying route state, fail-closed
+  session gating, and V2 supervisor contracts.
 
 ## Setup, Configuration & Dependencies
 

@@ -2,16 +2,25 @@
 
 ## Purpose & Scope
 
-This directory contains shared browser utilities, including the authenticated
-API client and tenant-host resolver in `api.ts`. It does not own backend
-authentication, tenant membership, booking mutations or Cloudflare configuration.
+This directory contains shared browser utilities: the authenticated API client
+and tenant-host resolver (`api.ts`), the privacy-safe frontend telemetry
+forwarder (`telemetry.ts`), and the Tailwind class-name merge helper
+(`utils.ts`). It does not own backend authentication, tenant membership,
+booking mutations, or Cloudflare configuration.
 
 ## Architecture & Key Files
 
-- `api.ts`: same-origin HTTP requests, tenant headers, token handling and safe
+- `api.ts`: same-origin HTTP requests, tenant headers, token handling, and safe
   session/error navigation.
 - `api.test.ts`: regression tests for hostname classification, header selection,
-  local-only bypass, logout and error handling.
+  local-only bypass, logout, and error handling.
+- `telemetry.ts`: privacy-safe frontend telemetry forwarder posting structural
+  error metadata and Web Vitals to `/api/public/diagnostics/telemetry` while
+  stripping query strings, hashes, and PII.
+- `telemetry.test.ts`: unit tests verifying route sanitization and telemetry
+  payload safety.
+- `utils.ts`: exports `cn(...inputs)` combining `clsx` and `tailwind-merge` for
+  deterministic Tailwind CSS class merging across Shadcn/Radix UI components.
 - The login page and client portal reuse `getActiveTenantFromHost`; admin requests
   reuse `getAuthenticatedAdminHeaders`.
 
@@ -56,7 +65,7 @@ admin requests remain unauthenticated. Do not log tokens or request credentials.
 From `frontend/`:
 
 ```powershell
-node --experimental-strip-types --test src/lib/api.test.ts
+node --experimental-strip-types --test src/lib/api.test.ts src/lib/telemetry.test.ts
 npm test
 npm run build
 ```

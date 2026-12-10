@@ -28,35 +28,64 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 ## 2. Architecture & Key Files
 
 ```text
-app/models/
+app/models/                   # 56 domain model modules + __init__.py (57 files total)
 ├── __init__.py               # Re-exports all models and populates Base.metadata
-├── tenant.py                 # Multi-tenant account, tiers ('starter', 'growth', 'unlimited'), status ('active', 'suspended'), suspension reason
-├── tenant_website.py         # Single-page website builder configurations and template data
-├── media.py                  # Durable media assets, public website eligibility, notes, tenant storage
-├── user.py                   # User authentication, hashed passwords, roles, is_platform_owner, is_superuser, nullable tenant_id
-├── invitation.py             # TenantInvitation model, single-use tokens, roles, and status lifecycle ('pending', 'accepted', 'revoked', 'expired')
-├── external_identity.py      # ExternalIdentityLink, ExternalOrganizationLink, IdentityOutboxEvent (WP1 Logto foundation)
-├── platform_billing.py       # BillingAccount, SubscriptionProjection, EntitlementSnapshot, ProviderEventInbox, UsageEventOutbox (WP2)
-├── provider.py               # Staff practitioners, bios, in-call/out-call travel configuration
-├── service.py                # Treatments, durations, pricing, buffer rules, in-call/out-call flags
-├── location.py               # Physical clinics and composite mappings (location_providers, location_services)
-├── booking.py                # Appointment lifecycle, start/end timestamps, status enum, idempotency
-├── booking_slot_allocation.py# Discrete 15-minute slot allocation locking table
-├── calendar_note.py          # Calendar annotations, partitioned by tenant_id and provider_id
-├── client.py                 # Customer directory, contact details, notes
-├── client_dispute.py         # Self-service client disputes and resolutions
+├── additional_field.py       # AdditionalField, AdditionalFieldResponse (intake custom fields)
+├── addon.py                  # AddOn, ServiceAddOn (service add-ons and mappings)
+├── audit.py                  # AuditLog (immutable tenant/platform audit trail)
+├── booking.py                # Booking, ServiceMode (appointment lifecycle, in-call/out-call, idempotency)
+├── booking_form.py           # BookingForm (persisted tenant-scoped configurable booking forms)
+├── booking_series.py         # BookingSeries (recurring appointment series)
+├── booking_slot_allocation.py# BookingSlotAllocation (discrete 15-minute slot allocation locking table)
+├── business_assistant.py     # BusinessAssistantConversation, BusinessAssistantMessage, BusinessAssistantToolRun, BusinessAssistantMemory, BusinessAssistantOnboardingProgress, SupportTicket
+├── calendar_note.py          # CalendarNote (calendar annotations partitioned by tenant_id and provider_id)
+├── category.py               # Category, ServiceCategory (service taxonomy)
+├── checkout.py               # Invoice, InvoiceLine, PromotionCode, TaxRate, Tip, PaymentProcessorConfig
+├── client.py                 # Client (customer directory, contact details, geo/address, Chatwoot link)
+├── client_dispute.py         # ClientDispute (self-service client disputes and resolutions)
+├── conversation.py           # ChannelType, MessageDirection, MessageSource, DeliveryStatus, ChannelAccount, Conversation
 ├── curated_memory.py         # CuratedMemory (active durable facts with pgvector) and KnowledgeProposal queue
-├── knowledge_projection.py   # Outbox projection ledger bridging PostgreSQL to Graphiti/Neo4j
-├── learning_event.py         # Unified LearningEvent capturing human-in-the-loop signals & worker leases
-├── message_style_example.py  # Approved few-shot dialogue exemplars (intent, client_message, assistant_reply)
-├── conversation.py           # Channel-neutral conversations and messages
-├── sms_conversation.py       # Legacy SMS thread tracking and Chatwoot sync
-├── sms_outbox.py             # Outbound SMS jobs, AI jobs, conversation events, notes
-├── sms_bootcamp.py           # Bootcamp runs, simulated conversations, and settings
-├── business_assistant.py     # Native business assistant conversations, tool runs, tickets, and onboarding
+├── external_identity.py      # ExternalIdentityLink, ExternalOrganizationLink, IdentityOutboxEvent (WP1 Logto)
+├── gdpr_consent.py           # GdprConsent compatibility export module
+├── general_systems.py        # PluginState, GdprConsent (plugin toggles and GDPR consent logs)
+├── invitation.py             # TenantInvitation (single-use cryptographic tokens, roles, status lifecycle)
+├── knowledge_projection.py   # KnowledgeGraphProjection (outbox ledger bridging PostgreSQL to Graphiti/Neo4j)
+├── learning_event.py         # LearningEvent (human-in-the-loop learning signals & worker leasing)
+├── location.py               # Location, LocationProvider, LocationService, LocationCategory, LocationProduct
+├── management_review_request.py # ManagementReviewRequest (staff/owner escalation review queue)
+├── media.py                  # Media (durable tenant assets, public website eligibility, private notes)
+├── message_style_example.py  # MessageStyleExample (approved few-shot dialogue exemplars)
+├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog, DeviceToken, NotificationPreference
+├── onboarding.py             # OnboardingPlan, OnboardingStep, OnboardingAuditLog (voice-first onboarding)
+├── outbox.py                 # OutboxEvent, BookingEventType, BookingEvent (generic transactional outbox)
+├── package.py                # ServicePackage, PackageStep (multi-step service bundles)
+├── payment.py                # Payment (recorded payment transactions)
+├── platform_billing.py       # BillingAccount, SubscriptionProjection, EntitlementSnapshot, ProviderEventInbox, UsageEventOutbox, PlatformEntitlementGrant (WP2/WP3)
+├── product.py                # Product, ServiceProduct (retail and booking-attached products)
+├── provider.py               # Provider (practitioners, bios, Chatwoot inbox, in-call/out-call travel config)
+├── provider_category.py      # ProviderCategory (tenant-scoped provider/category restrictions)
+├── provider_knowledge.py     # ProviderKnowledge (active provider facts with supersession index)
+├── resource.py               # Resource, ServiceResourceRequirement, BookingResourceAllocation
+├── schedule.py               # ProviderWorkDay, ProviderSpecialDay, BlockedTime, ReservedTime
+├── service.py                # Service (treatments, durations, pricing, buffers, in-call/out-call flags)
+├── service_provider.py       # ServiceProvider (service-to-provider assignments)
+├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode)
+├── sms_arrival.py            # SmsArrivalSession (booking-linked hashed-token arrival check-ins)
+├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
+├── sms_chatwoot.py           # SmsChatwootBinding (1-to-1 provider/inbox Chatwoot sync binding)
+├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls, Chatwoot sync)
+├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)
+├── sms_message.py            # SmsMessage (individual inbound/outbound/draft SMS records)
+├── sms_outbox.py             # SmsOutboundJob, SmsAiJob, SmsConversationEvent, SmsNote
+├── sms_quick_tool.py         # SmsQuickTool (5-slot tenant/user quick-response macro configurations)
+├── sms_receipt.py            # SmsInboundReceipt, SmsDeliveryReceipt (idempotent carrier/webhook receipts)
 ├── support_ticket.py         # SupportTicket, SupportTicketMessage, SupportTicketAuditEvent (UUID PKs)
-├── checkout.py               # Commercial invoicing, lines, payments, and processor configs
-└── general_systems.py        # Plugin states and GDPR consent tracking
+├── tenant.py                 # Tenant, TravelChargeOrigin (multi-tenant account, tiers, suspension status)
+├── tenant_translation.py     # TenantTranslation (per-tenant dynamic wording and industry preset overrides)
+├── tenant_website.py         # TenantWebsite (single-page website builder config and template versions)
+├── user.py                   # User (auth, hashed passwords, roles, is_platform_owner, is_superuser)
+├── waitlist.py               # WaitlistStatus, WaitlistEntry (appointment waitlist queue)
+└── webhook.py                # WebhookRegistration, WebhookDelivery (tenant outbound webhook subscriptions)
 ```
 
 ### Key Models & Vector Attributes:
@@ -85,7 +114,7 @@ app/models/
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear version history rooted through `j1k2m3n4p5q6`, `k2m3n4p5q6r7`, `m3n4p5q6r7s8`, `a2b3c4d5e6f8` (WP0 platform ownership & tenant lifecycle), to head `b3c4d5e6f7a9` (`b3c4d5e6f7a9_wp1_logto_identity_foundation.py`).
+- **Alembic Migrations**: 57 versioned revisions in `alembic/versions/` currently terminating at two diverging heads branched from `10251fbf7103`: `d4b8f2a6c901` (`d4b8f2a6c901_add_platform_owner_authority.py`) and `d5e6f7a8b9c0` (`d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py`), pending a merge revision (see `alembic/README.md`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

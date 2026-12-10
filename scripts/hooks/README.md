@@ -24,8 +24,10 @@ Its primary purpose is strict, unconditional enforcement of **AGENTS.md Rule 3: 
 scripts/hooks/
 ├── __init__.py                  # Package initializer
 ├── anti_mock_scanner.py         # Core detection engine and Git status inspector
-├── unconditional_audit_gate.py  # Antigravity Stop hook entry point
 ├── pre_commit_guard.py          # Antigravity PreToolUse hook entry point
+├── run_pre_commit.py            # CWD-independent wrapper invoking pre_commit_guard.py via runpy
+├── run_stop_hook.py             # CWD-independent wrapper invoking unconditional_audit_gate.py via runpy
+├── unconditional_audit_gate.py  # Antigravity Stop hook entry point
 └── README.md                    # Living documentation (Rule 10)
 ```
 
@@ -46,6 +48,10 @@ scripts/hooks/
   - Checks if `CommandLine` contains `git commit` or `git push`.
   - Emits `{"decision": "deny", "reason": "..."}` if mock violations exist.
   - Emits `{"decision": "allow"}` otherwise.
+- **`run_pre_commit.py`**:
+  - Lightweight wrapper resolving its own directory via `__file__` and executing `pre_commit_guard.py` via `runpy.run_path` regardless of caller working directory.
+- **`run_stop_hook.py`**:
+  - Lightweight wrapper resolving its own directory via `__file__` and executing `unconditional_audit_gate.py` via `runpy.run_path` regardless of caller working directory.
 
 ---
 
@@ -62,7 +68,7 @@ Registered in `.agents/hooks.json` under root and Antigravity execution paths:
     "Stop": [
       {
         "type": "command",
-        "command": "python -c \"import os, sys, runpy; p = 'scripts/hooks/unconditional_audit_gate.py' if os.path.exists('scripts/hooks/unconditional_audit_gate.py') else '../scripts/hooks/unconditional_audit_gate.py'; runpy.run_path(p, run_name='__main__')\"",
+        "command": "python scripts/hooks/unconditional_audit_gate.py",
         "timeout": 30
       }
     ]
@@ -75,7 +81,7 @@ Registered in `.agents/hooks.json` under root and Antigravity execution paths:
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import os, sys, runpy; p = 'scripts/hooks/pre_commit_guard.py' if os.path.exists('scripts/hooks/pre_commit_guard.py') else '../scripts/hooks/pre_commit_guard.py'; runpy.run_path(p, run_name='__main__')\"",
+            "command": "python scripts/hooks/pre_commit_guard.py",
             "timeout": 30
           }
         ]

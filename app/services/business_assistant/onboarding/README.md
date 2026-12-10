@@ -17,7 +17,9 @@ Key architectural tenets:
 
 ## Architecture & Key Files
 
-- `schemas.py`: Pydantic models and schemas defining typed field payloads (`FieldPayload`), auditable command envelopes (`OnboardingCommandEnvelope`), receipt state machines (`ReceiptState`, `OnboardingExecutionReceipt`), and custom error classes.
+- `__init__.py`: Package exports for the onboarding and in-app assistance subsystem.
+- `errors.py`: Structured error hierarchy (`OnboardingError`, `StaleControlEpochError`, `LeaseExpiredError`, `FormValidationError`, `StagingGuardConflictError`) for onboarding workflow, concurrency, and validation guards.
+- `schemas.py`: Pydantic models and schemas defining typed field payloads (`FieldPayload`), auditable command envelopes (`OnboardingCommandEnvelope`), receipt state machines (`ReceiptState`, `OnboardingExecutionReceipt`), and action enums.
 - `normalizer.py`: `IntentNormalizer` translating spoken Australian English into exact application values. Preserves exact names, numbers, units, and currencies ($120 AUD, 90 mins, 15 km), enforces Australian spelling (`AU_SPELLING_MAP`), detects material ambiguities without silent guessing, and manages conversational corrections.
 - `plan_service.py`: `OnboardingPlanService` managing the 8-domain onboarding plan lifecycle (`OnboardingPlan`, `OnboardingStep`, `OnboardingAuditLog`), step dependencies, staged vs saved transitions, control epoch advancement, and active executor lease enforcement.
 - `save_guard.py`: `DelegationSaveGuard` enforcing session-level delegation modes (`autonomous`, `delegated`, `supervised`, `manual_only`), per-domain authorization policies, and cryptographic HMAC-SHA256 nonce generation/consumption.

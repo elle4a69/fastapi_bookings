@@ -63,6 +63,8 @@ frontend/src/pages/admin/
 ├── calendar.tsx                 # Full interactive agenda & timeline calendar
 ├── clients.tsx                  # Client CRM, contact details & appointment notes
 ├── media.tsx                    # Media asset gallery & file uploader
+├── plan-billing.tsx             # Tenant subscription plan, quota usage & billing portal page
+├── platform-billing-console.tsx # Platform-owner SaaS billing, entitlements & tenant grant console
 ├── relationships.tsx            # Graph overview of service-provider-location bindings
 ├── relationships-matrix.tsx     # Matrix editor for service/provider assignments
 ├── relationships-tree.tsx       # Hierarchical tree representation of relationships
@@ -78,6 +80,7 @@ frontend/src/pages/admin/
 
 ### Core Architecture Components
 - **Platform Control Plane & Tenant Management ([`frontend/src/pages/admin/tenants.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/tenants.tsx))**: Dedicated operator console for users with `isPlatformOwner`. Features a "+ Provision Tenant" modal with client-side subdomain validation (`^[a-z0-9-]+$`), instant one-time cryptographic owner onboarding URL generation (`/invite?token=...`) with one-click clipboard copy, and direct lifecycle actions (`/suspend` with mandatory reason capture and `/reactivate`).
+- **Tenant Plan & Platform Billing ([`plan-billing.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/plan-billing.tsx), [`platform-billing-console.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/platform-billing-console.tsx))**: Tenant-facing subscription tier, quota, and billing portal surface paired with the platform-owner SaaS billing console for managing tenant grants, plans, and entitlement reconciliation.
 - **Dynamic Navigation Filtering ([`frontend/src/components/navigation.ts`](file:///F:/Projects/fastapi_bookings/frontend/src/components/navigation.ts))**: The sidebar navigation items declare optional `moduleKey` and `platformOnly` attributes. The function `filterNavigationByModules(sections, enabledModules)` strips disabled modules dynamically, and `AppSidebar` hides `platformOnly` sections from non-platform owners.
 - **Relationship Suite & Module-Aware Matrix ([`frontend/src/pages/admin/relationships-matrix.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships-matrix.tsx), [`relationships.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships.tsx), [`relationships-tree.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships-tree.tsx))**: Anchored under Operations in the main navigation. Fully functional in both single-provider and multi-provider modes. Automatically adapts to active tenant modules via `useTenantModules()`—cleanly hiding columns and tabs for disabled modules (such as Add-ons or Products) while keeping Services, Categories, and Locations completely operational, with an on-demand toggle to inspect inactive columns.
 - **Tenant Modules Context ([`frontend/src/context/tenant-modules-context.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/context/tenant-modules-context.tsx))**: Exposes `modulesData`, `enabledModules`, and API actions `toggleModule()` and `updateTier()`. Manages the optimistic UI updates and validation guards.

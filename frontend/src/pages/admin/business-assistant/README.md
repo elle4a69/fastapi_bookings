@@ -40,9 +40,12 @@ frontend/src/pages/admin/business-assistant/
 ├── assistant-drawer.tsx                  # Application-wide responsive slide-out drawer
 ├── business-assistant-context.tsx        # React context managing persistent conversation, voice state, and drawer
 ├── context-boundary.ts                   # Strict route and module context extraction boundary
+├── use-realtime-voice.ts                 # Direct OpenAI GPT-Live WebRTC voice hook (session, audio, RPC tool bridge)
+├── use-business-assistant-realtime-voice.ts # Compatibility re-export of use-realtime-voice.ts
 ├── use-xai-grok-voice.ts                 # xAI Grok Voice WebSocket hook (PCM audio, tool parsing, lease forwarding)
 ├── minimized-voice-controller.tsx        # Compact floating voice call controls and audio indicator
 ├── realtime-protocol.ts                  # Realtime tool parsing, output formatting, and agent activity schemas
+├── realtime-voice-protocol.ts            # Compatibility re-export of realtime-protocol.ts
 ├── adapters/                             # Concrete Onboarding Form Adapters
 │   ├── index.ts                          # Adapter exports
 │   ├── registry.ts                       # OnboardingFormAdapter registry and lookup

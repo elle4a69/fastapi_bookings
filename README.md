@@ -4,7 +4,7 @@ FastAPI Bookings is a high-concurrency, multi-tenant appointment scheduling, pro
 
 ---
 
-## 1. Executive Summary & Purpose
+## 1. Purpose & Scope
 
 FastAPI Bookings is authoritative for:
 - **Tenants, Providers, and Users**: Multi-tenant isolation across organizations, staff providers, resources, and customers.
@@ -71,16 +71,16 @@ flowchart TD
 
 ---
 
-## 2. Core Architecture & Technologies
+## 2. Architecture & Key Files
 
 ### Backend Stack
-- **Framework**: FastAPI (ASGI asynchronous application).
+- **Framework**: FastAPI (ASGI asynchronous application) serving on port `8000` (`http://localhost:8000`).
 - **ORM & Database**: SQLAlchemy with declarative models and connection pooling.
-- **Migrations**: Alembic with full versioned migration history (Head: `b2c3d4e5f6a7_add_learning_event_worker_leasing.py`).
+- **Migrations**: Alembic with full versioned migration history (`57` revisions in `alembic/versions/`; currently holding two diverging heads `d4b8f2a6c901` and `d5e6f7a8b9c0` branched from `10251fbf7103`, pending a merge revision — see Section 6).
 - **Telemetry & Observability**: OpenTelemetry instrumentation with low-cardinality structural attributes, correlation IDs (`X-Request-ID`), and SigNoz OTLP exporter.
 
 ### Frontend Stack (`frontend/`)
-- **Framework**: React 18 with TypeScript and Vite.
+- **Framework**: React 18 with TypeScript and Vite (canonical dev server port `7070`, `http://localhost:7070`, proxying API requests to FastAPI on port `8000`).
 - **State & Routing**: React Router DOM, React Query / TanStack Query, and Lucide Icons.
 - **UI Components**: Modern responsive design with Tailwind CSS and atomic component architecture.
 - **Build Output**: Static assets compiled to `frontend/dist/` for edge CDN or reverse-proxy serving.
@@ -102,7 +102,66 @@ flowchart TD
 
 ---
 
-## 3. Autonomous Learning Loop & Knowledge Subsystem
+## 3. Setup, Configuration & Dependencies
+
+### Local Environment Setup
+
+1. **Activate Python Virtual Environment**:
+   ```powershell
+   & "f:\Projects\fastapi_bookings\.venv\Scripts\Activate.ps1"
+   ```
+
+2. **Start Local Infrastructure** (PostgreSQL on `5433`, Redis on `6380`, Neo4j on `7474`/`7687`):
+   ```bash
+   docker compose up -d db redis fastapi-bookings-neo4j
+   ```
+
+3. **Apply Database Migrations** (use `heads` while dual heads are pending merge):
+   ```bash
+   alembic upgrade heads
+   ```
+
+4. **Start Backend Development Server** (port `8000`):
+   ```bash
+   uvicorn app.main:app --reload --port 8000
+   ```
+
+5. **Start Frontend Development Server** (canonical Vite dev port `7070`):
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+
+### Docker Production Deployment
+
+The production deployment leverages `docker-compose.prod.yml`, running all internal dependencies within an isolated private bridge network (`fastapi_bookings_internal`). Databases, caches, and graph stores have zero public port bindings.
+
+```bash
+# 1. Provide validated production environment variables
+cp .env.example .env.prod
+# (Ensure database passwords, OpenAI keys, and secrets are configured securely)
+
+# 2. Launch container fleet in detached mode
+docker compose -f docker-compose.prod.yml up -d --build
+
+# 3. Check health and readiness
+curl -f http://127.0.0.1:8000/api/v1/diagnostics/readiness
+```
+
+### Production Service Roster
+- **`fastapi_bookings_web`**: 4-worker Uvicorn ASGI server binding to `127.0.0.1:8000`.
+- **`fastapi_bookings_curator_worker`**: Dedicated background daemon processing `LearningEvent` items.
+- **`fastapi_bookings_projection_worker`**: Dedicated background daemon projecting ledger items to Neo4j Graphiti.
+- **`fastapi_bookings_postgres_prod`**: PostgreSQL 16 + pgvector with healthcheck (`pg_isready`).
+- **`fastapi_bookings_redis_prod`**: Redis 7 Alpine with append-only persistence and authenticated connection.
+- **`fastapi_bookings_neo4j_prod`**: Neo4j 5 Community Edition with APOC plugins and tuned heap memory.
+
+---
+
+## 4. Core Workflows & Contracts
+
+### Autonomous Learning Loop & Knowledge Subsystem
 
 The platform features an autonomous, closed-loop epistemic memory pipeline that continuously learns provider preferences, operational rules, and behavioral boundaries while strictly isolating tenant and provider boundaries.
 
@@ -138,7 +197,7 @@ flowchart LR
 
 ---
 
-## 4. Master Spec 54 Precedence & System Invariants
+### Master Spec 54 Precedence & System Invariants
 
 ### 10-Layer Prompt Precedence Order (Master Spec 54)
 When assembling prompts for conversational AI, the following strict hierarchy is enforced:
@@ -159,6 +218,10 @@ When assembling prompts for conversational AI, the following strict hierarchy is
 > [!IMPORTANT]
 > **Operational Truth Invariant**: Live calendar availability, active booking holds, service pricing, and database constraints (Layer 2) **always strictly override** any semantic or graph memory (Layer 6). If curated knowledge says a service is $50 but the relational database service record is configured at $75, the database price is the authoritative operational truth.
 
+---
+
+## 5. Data Safety & Isolation
+
 ### Multi-Tenant & Provider Isolation
 - Every database query and graph query must explicitly partition by `tenant_id`.
 - Provider-specific knowledge and settings must never leak into shared tenant space or cross provider boundaries.
@@ -173,15 +236,23 @@ When assembling prompts for conversational AI, the following strict hierarchy is
   - `GRAPH_SHADOW_READ=true`: Compares Graphiti retrieval against PostgreSQL fallback retrieval with zero customer-facing impact.
   - `GRAPH_CANARY_PROVIDER_IDS` / `GRAPH_CANARY_TENANT_IDS`: Enables fine-grained canary rollouts by provider or tenant ID.
 
+### Security, Privacy & Safety Guidelines
+
+All development and automated agent operations must strictly adhere to [`AGENTS.md`](file:///f:/Projects/fastapi_bookings/AGENTS.md):
+- **Zero Secrets / Zero PII in Logs**: Never log or commit credentials, API keys, customer phone numbers, booking notes, or raw embeddings.
+- **Deterministic Testing**: Never initiate live SMS dispatch (ClickSend) or make unmocked calls to external APIs (OpenAI, Stripe) during automated tests.
+- **Chatwoot Isolation**: Chatwoot remains an external messaging integration and is decoupled from authoritative booking logic and knowledge graph memory.
+- **Strict Scope Discipline**: Work within approved task boundaries. Never execute runtime DDL (`Base.metadata.create_all`) or perform destructive Git resets.
+
 ---
 
-## 5. Repository Layout & Key Modules
+### Repository Layout & Key Modules
 
 ```text
 fastapi_bookings/
 ├── alembic/                      # Database migrations
 │   ├── env.py                    # Alembic configuration & migration harness
-│   └── versions/                 # Migration revisions (Head: b2c3d4e5f6a7)
+│   └── versions/                 # 57 migration revisions (Dual heads: d4b8f2a6c901 & d5e6f7a8b9c0)
 ├── app/
 │   ├── api/
 │   │   ├── deps.py               # Authentication, tenant scoping, and session dependencies
@@ -239,7 +310,7 @@ fastapi_bookings/
 
 ---
 
-## 6. Production Diagnostics & Monitoring
+### Production Diagnostics & Monitoring
 
 FastAPI Bookings exposes comprehensive health and readiness probes designed for Kubernetes, Docker Swarm, Cloudflare Tunnels, or load balancers:
 
@@ -255,76 +326,33 @@ FastAPI Bookings exposes comprehensive health and readiness probes designed for 
 
 ---
 
-## 7. Docker Production Deployment
+## 6. Known Issues, Edge Cases & Outstanding Work
 
-The production deployment leverages `docker-compose.prod.yml`, running all internal dependencies within an isolated private bridge network (`fastapi_bookings_internal`). Databases, caches, and graph stores have zero public port bindings.
-
-### Starting Production Services
-
-```bash
-# 1. Provide validated production environment variables
-cp .env.example .env.prod
-# (Ensure database passwords, OpenAI keys, and secrets are configured securely)
-
-# 2. Launch container fleet in detached mode
-docker compose -f docker-compose.prod.yml up -d --build
-
-# 3. Check health and readiness
-curl -f http://127.0.0.1:8000/api/v1/diagnostics/readiness
-```
-
-### Production Service Roster
-
-- **`fastapi_bookings_web`**: 4-worker Uvicorn ASGI server binding to `127.0.0.1:8000`.
-- **`fastapi_bookings_curator_worker`**: Dedicated background daemon processing `LearningEvent` items.
-- **`fastapi_bookings_projection_worker`**: Dedicated background daemon projecting ledger items to Neo4j Graphiti.
-- **`fastapi_bookings_postgres_prod`**: PostgreSQL 16 + pgvector with healthcheck (`pg_isready`).
-- **`fastapi_bookings_redis_prod`**: Redis 7 Alpine with append-only persistence and authenticated connection.
-- **`fastapi_bookings_neo4j_prod`**: Neo4j 5 Community Edition with APOC plugins and tuned heap memory.
+1. **Diverging Alembic Migration Heads (Pending Merge)**:
+   - `alembic/versions/` currently contains **57 revisions** with **two active heads** branched from `10251fbf7103` (`10251fbf7103_create_support_ticket_tables.py`):
+     - `d4b8f2a6c901` (`d4b8f2a6c901_add_platform_owner_authority.py`)
+     - `d5e6f7a8b9c0` (`d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py`, chained through `a2b3c4d5e6f8` → `b3c4d5e6f7a9` → `c4d5e6f7a8b9` → `d5e6f7a8b9c0`)
+   - Until a dedicated merge migration reconciles these branches into a single linear head, run `alembic upgrade heads` rather than `alembic upgrade head`.
+2. **External Observability Collector**:
+   - SigNoz OTLP collector (`:4318`) is not started by default in `docker-compose.yml`; set `OTEL_SDK_DISABLED=true` in local or test environments where no collector is running.
+3. **Frontend Dev Port Alignment**:
+   - Vite runs on canonical dev port `7070` (`frontend/vite.config.ts`) and proxies `/api` to FastAPI on port `8000`. Legacy references to port `5173` should not be used.
 
 ---
 
-## 8. Development Setup & Verification
-
-### Local Environment Setup
-
-1. **Activate Python Virtual Environment**:
-   ```powershell
-   & "f:\Projects\fastapi_bookings\.venv\Scripts\Activate.ps1"
-   ```
-
-2. **Start Local Infrastructure** (PostgreSQL on 5433, Redis on 6380, Neo4j on 7474/7687):
-   ```bash
-   docker compose up -d db redis fastapi-bookings-neo4j
-   ```
-
-3. **Apply Database Migrations**:
-   ```bash
-   alembic upgrade head
-   ```
-
-4. **Start Backend Development Server**:
-   ```bash
-   uvicorn app.main:app --reload --port 8000
-   ```
-
-5. **Start Frontend Development Server**:
-   ```bash
-   cd frontend
-   npm install
-   npm run dev
-   ```
-
-### Verification & Testing Suite
+## 7. Verification & Testing Commands
 
 Always verify changes with the project test suites before committing:
 
-```bash
+```powershell
 # Run backend production canary rollout verification suite
 & "f:\Projects\fastapi_bookings\.venv\Scripts\python.exe" -m pytest tests/test_production_rollout_stages.py -v
 
 # Run targeted knowledge subsystem tests
 & "f:\Projects\fastapi_bookings\.venv\Scripts\python.exe" -m pytest tests/test_knowledge_*.py -v
+
+# Run living documentation compliance verifier
+& "f:\Projects\fastapi_bookings\.venv\Scripts\python.exe" scripts/verify_living_docs.py
 
 # Run frontend test suite
 npm --prefix frontend test
@@ -332,13 +360,3 @@ npm --prefix frontend test
 # Verify frontend production build
 npm --prefix frontend run build
 ```
-
----
-
-## 9. Security, Privacy & Safety Guidelines
-
-All development and automated agent operations must strictly adhere to [`AGENTS.md`](file:///f:/Projects/fastapi_bookings/AGENTS.md):
-- **Zero Secrets / Zero PII in Logs**: Never log or commit credentials, API keys, customer phone numbers, booking notes, or raw embeddings.
-- **Deterministic Testing**: Never initiate live SMS dispatch (ClickSend) or make unmocked calls to external APIs (OpenAI, Stripe) during automated tests.
-- **Chatwoot Isolation**: Chatwoot remains an external messaging integration and is decoupled from authoritative booking logic and knowledge graph memory.
-- **Strict Scope Discipline**: Work within approved task boundaries. Never execute runtime DDL (`Base.metadata.create_all`) or perform destructive Git resets.

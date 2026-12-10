@@ -14,13 +14,21 @@ Key responsibilities:
 
 ## Architecture & Key Files
 
-```
+```text
 app/services/resident_agent/
-├── sentinel.py          # Real-time health sentinel, metrics gathering & status aggregator
-├── fuzzer.py            # High-concurrency race condition simulator (atomic slot allocation tester)
-├── auditor.py           # Deep static and runtime audit runner across all subsystems
-├── event_broker.py      # In-memory SSE event dispatch and replay
-└── skill_library.py     # Bounded port-8008 Skills RAG client; no host-file reads
+├── __init__.py             # Codex Resident Autonomous Agent package exports
+├── alert_dispatcher.py     # Two-way alert channel and remote approval dispatcher (`AlertDispatcher`)
+├── code_auditor.py         # Automated static and runtime code auditor across subsystems (`CodeAuditor`)
+├── engine.py               # Central resident autonomous agent orchestrator (`ResidentAgentEngine`)
+├── event_broker.py         # In-memory SSE event dispatch and replay (`ResidentAgentEventBroker`)
+├── executor.py             # Unavailable remediation-execution boundary (`SafeFixExecutor`, fail-closed)
+├── remediation_planner.py  # Automated remediation planner for human review (`RemediationPlanner`)
+├── sentinel_scheduler.py   # Autonomous sentinel heartbeat and periodic sweep scheduler (`SentinelScheduler`)
+├── skill_library.py        # Bounded port-8008 Skills RAG client (`SkillLibrary`); no host-file reads
+├── stress_fuzzer.py        # Synthetic high-concurrency race-condition fuzzer (`ConcurrencyStressFuzzer`)
+├── tech_radar.py           # Competitor and market technology radar (`MarketTechRadar`)
+├── telemetry_sentinel.py   # Telemetry, outbox, and service health sentinel (`TelemetrySentinel`)
+└── web_researcher.py       # Real-time internet research engine for the resident agent (`WebResearcher`)
 ```
 
 ---
@@ -39,16 +47,16 @@ app/services/resident_agent/
 
 ### 1. Deep Subsystem Audit Flow
 1. Admin triggers audit via UI or `POST /api/admin/resident-agent/audit`.
-2. `auditor.py` executes verification passes across:
+2. `code_auditor.py` (`CodeAuditor`) and `telemetry_sentinel.py` (`TelemetrySentinel`) execute verification passes across:
    - Route registration and precedence.
    - PII redaction compliance in telemetry.
    - Database foreign key cascades and multi-tenant isolation.
    - Outbox queue drain health.
-3. Results are stored in memory and streamed via SSE to the admin frontend.
+3. Results are coordinated by `engine.py` (`ResidentAgentEngine`), stored in memory, and streamed via `event_broker.py` (SSE) to the admin frontend.
 
 ### 2. Concurrency & Race-Condition Fuzzing
 1. Client requests fuzzer execution with `concurrency_level` (10x–30x).
-2. `fuzzer.py` generates concurrent coroutines targeting the exact same provider slot simultaneously.
+2. `stress_fuzzer.py` (`ConcurrencyStressFuzzer`) generates concurrent coroutines targeting the exact same provider slot simultaneously.
 3. Verifies that exactly one transaction succeeds while the rest are caught by atomic constraints (100% double-booking prevention).
 
 ---

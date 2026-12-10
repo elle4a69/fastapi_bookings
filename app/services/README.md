@@ -4,12 +4,33 @@
 This module contains the core business logic and external service integrations for the FastAPI Bookings engine. It serves as the middleware connecting our application's API endpoints to external SaaS providers, managing operations like tenant synchronization, webhook provisioning, and domain-specific processing.
 
 ## Architecture & Key Files
-- `agent_runner.py`: Implements the end-to-end background execution of an AI agent's turn. Orchestrates database retrieval, dialogue graph progression, and dispatching responses back to Chatwoot.
-- `chatwoot_provisioner.py`: Manages the Multi-Tenant Chatwoot ⇄ FastAPI Booking Engine Synchronization (Work Package 2). Connects to Chatwoot's Platform and App APIs.
-- `contact_sync.py`: Implements the Contact Projection Synchronization Worker (Work Package 3). Synchronizes FastAPI client records to Chatwoot contacts with `client_id`, `street_address`, `suburb`, and `postcode` embedded in `custom_attributes`.
-- `media_service.py`: Implements durable tenant-scoped media file persistence, MIME validation, path traversal prevention, public website eligibility toggle, soft deletion with binary purging, and safe assistant media context projection.
-- `website_initial_draft.py`: Assembles factual, deterministic initial public website starter drafts from authoritative tenant records (services, schedules, providers, and approved durable media assets) with zero hallucinated copy or synthetic reviews.
-- The configuration for these services leverages `app/core/config.py` for API tokens, base URLs, and other necessary integrations parameters.
+
+### Top-Level Service Modules (`app/services/` — 21 files)
+- `agent_runner.py`: End-to-end background execution of an AI agent's turn (`run_agent_turn`), orchestrating database retrieval, dialogue graph progression, and dispatching responses back to Chatwoot.
+- `availability_service.py`: Compatibility re-export for the availability calculation service in `app/services/scheduling/`.
+- `booking_form_resolver.py`: Fixed-point booking-form constraint propagation (`BookingFormResolutionError`).
+- `booking_relationship_resolver.py`: Central tenant-safe relationship compatibility queries (`RelationSpec`) across services, providers, locations, categories, add-ons, and products.
+- `chatwoot.py`: Low-level HTTP client (`ChatwootClient`) for Chatwoot application and platform APIs.
+- `chatwoot_provisioner.py`: Multi-tenant Chatwoot ⇄ FastAPI Booking Engine synchronization (`TenantProvisionResult`, `ChatwootProvisionError`).
+- `clicksend.py`: Legacy ClickSend SMS HTTP client (`ClickSendClient`).
+- `contact_sync.py`: Contact projection synchronization worker syncing FastAPI client records to Chatwoot contacts with `client_id`, `street_address`, `suburb`, and `postcode` in `custom_attributes`.
+- `embed_configuration.py`: Normalization and manifest generation for embedded booking widget surfaces.
+- `fcm.py`: Firebase Cloud Messaging push notification client (`FCMClient`).
+- `geocoding.py`: Server-side geocoding service using the Mapbox Geocoding API.
+- `media_service.py`: Durable tenant-scoped media file persistence (`MediaService`), MIME validation, path traversal prevention, public website eligibility toggle, soft deletion with binary purging, and safe assistant media context projection.
+- `outbox_service.py`: Generic transactional outbox event creation and queuing helpers.
+- `outbox_worker.py`: Transactional outbox and webhook delivery worker (`OutboxClaim`, `WebhookDeliveryClaim`, `WebhookDeliveryError`, `WebhookRoundIncomplete`, `PermanentOutboxError`).
+- `resource_service.py`: Physical resource allocation and requirement management service.
+- `retention_service.py`: Scheduled data retention, archival, and cleanup service.
+- `scheduling_service.py`: Core scheduling service engine for workdays, special days, and slot windows.
+- `scheduling_utils.py`: Shared interval arithmetic and time-window utilities for the scheduling engine.
+- `slot_allocation_service.py`: Compatibility re-export for discrete 15-minute slot allocation locking in `app/services/scheduling/`.
+- `stripe_service.py`: Stripe payment intent and webhook verification service (`StripeService`).
+- `website_initial_draft.py`: Deterministic initial public website starter draft assembler (`ensure_initial_website_draft`) built strictly from authoritative tenant records with zero hallucinated copy.
+
+### Domain Subpackages (`app/services/*/`)
+- `assistant/`, `auth/`, `booking/`, `business_assistant/`, `channel/`, `curation/`, `gateway/`, `identity/`, `knowledge/`, `localization/`, `messaging/`, `platform_billing/`, `resident_agent/`, `routing/`, `scheduling/`, `sms/`.
+- Configuration for all services leverages `app/core/config.py` for API tokens, base URLs, and integration parameters.
 
 ## Core Workflows & Contracts
 

@@ -59,19 +59,23 @@ flowchart TD
     end
 ```
 
-### Key Files
-- [inbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/inbound_service.py): Webhook signature check, idempotency receipts, conversation resolution, and turn debouncing.
+### Key Files (16 Python modules + `transports/`)
 - [ai_orchestrator.py](file:///F:/Projects/fastapi_bookings/app/services/sms/ai_orchestrator.py): Burst turn aggregation, account-safe prompt composition, review/autopilot gating, and fail-closed static-knowledge fallback.
-- [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
-- [outbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbound_service.py): Transactional outbound message creation and outbox queuing.
-- [operations_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/operations_service.py): Tenant/account-scoped staff lifecycle transitions, structural audit events, draft selection, and sanitized timeline assembly.
-- [outbox_worker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbox_worker.py): Async background polling loop leasing pending outbound jobs and dispatching via transports; captures sanitized error summaries (`f"{type(ex).__name__}: {str(ex)[:200]}"`) to prevent database traceback persistence.
-- [chatwoot_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_service.py): Bi-directional synchronization bridge linking conversations to Chatwoot contacts and messages; provides header-first webhook authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free `generate_webhook_url()`.
-- [chatwoot_provisioning_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_provisioning_service.py): Automated idempotent multi-tenant pipeline provisioning Chatwoot accounts, provider inboxes, bindings, webhooks, and staff memberships.
-- [chatwoot_industry_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_industry_service.py): Automated provisioning of industry-tailored custom attribute definitions and canned response macros for Chatwoot accounts.
 - [arrival_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_service.py): Self-service lobby arrival token creation, arrival check-in, repeating staff chime alerts (`process_repeated_arrival_alerts`), and continuous 60-second background runner (`start_arrival_alert_worker_loop`) wired into lifespan.
-- [prompt_builder.py](file:///F:/Projects/fastapi_bookings/app/services/sms/prompt_builder.py): Master Spec Unified Layered Prompt Builder compiling system safety, tenant policies, Style Lab traits, structured operational catalogs, curated knowledge, and situational modulation.
+- [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
+- [bootcamp.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp.py): Isolated storage, calibrated traits, personas, and orchestration primitives (`BootcampRunner`) for SMS Bootcamp.
+- [bootcamp_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp_service.py): AI Bootcamp simulation service for Tori reply generation and information request resolution.
+- [chatwoot_industry_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_industry_service.py): Automated provisioning of industry-tailored custom attribute definitions and canned response macros for Chatwoot accounts.
+- [chatwoot_provisioning_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_provisioning_service.py): Automated idempotent multi-tenant pipeline provisioning Chatwoot accounts, provider inboxes, bindings, webhooks, and staff memberships.
+- [chatwoot_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_service.py): Bi-directional synchronization bridge linking conversations to Chatwoot contacts and messages; provides header-first webhook authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free `generate_webhook_url()`.
 - [curator_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/curator_service.py): Master Spec Autonomous Knowledge Curator Service processing learning events, managing supersession lifecycles, deriving canonical behavioural rules, and enforcing fail-closed safety boundaries.
+- [inbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/inbound_service.py): Webhook signature check, idempotency receipts, conversation resolution, and turn debouncing.
+- [operations_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/operations_service.py): Tenant/account-scoped staff lifecycle transitions, structural audit events, draft selection, and sanitized timeline assembly.
+- [outbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbound_service.py): Transactional outbound message creation and outbox queuing.
+- [outbox_worker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbox_worker.py): Async background polling loop leasing pending outbound jobs and dispatching via transports; captures sanitized error summaries (`f"{type(ex).__name__}: {str(ex)[:200]}"`) to prevent database traceback persistence.
+- [pii_scrubber.py](file:///F:/Projects/fastapi_bookings/app/services/sms/pii_scrubber.py): PII scrubbing and redaction utilities stripping phone numbers, emails, payment digits, and sensitive identifiers from SMS transcripts and curator inputs.
+- [prompt_builder.py](file:///F:/Projects/fastapi_bookings/app/services/sms/prompt_builder.py): Master Spec Unified Layered Prompt Builder compiling system safety, tenant policies, Style Lab traits, structured operational catalogs, curated knowledge, and situational modulation.
+- [rate_limit_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/rate_limit_service.py): Tenant- and account-scoped outbound/inbound SMS rate-limiting enforcement and quota window accounting.
 - [transports/mobilemessage.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/mobilemessage.py): ClickSend / MobileMessage HTTP carrier implementation; permanently locked out and deactivated (returns `DIRECT_CARRIER_LOCKED_OUT` and `HTTP 410 GONE` on webhook routes).
 - [transports/fake.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/fake.py): In-memory carrier mock for test isolation.
 

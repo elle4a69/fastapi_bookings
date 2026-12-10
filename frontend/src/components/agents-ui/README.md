@@ -64,18 +64,21 @@ The **Unified Business Assistant & Voice Agent Popup (`agents-ui`)** delivers th
 - Simultaneous microphone access across multiple open browser tabs may require selecting the specific device in the audio input dropdown.
 
 ## 7. Verification & Testing Commands
-- **Frontend Component Tests**:
-  ```bash
-  cd frontend
-  node --experimental-strip-types --test "src/components/agents-ui/**/*.test.ts"
-  npm test
-  ```
-- **Frontend Production Build**:
-  ```bash
-  cd frontend
-  npm run build
-  ```
-- **Living Documentation Compliance Linter**:
-  ```bash
-  python scripts/verify_living_docs.py --path frontend/src/components/agents-ui/README.md
-  ```
+
+### Frontend Component Tests
+```bash
+cd frontend
+node --experimental-strip-types --test "src/components/agents-ui/**/*.test.ts"
+npm test
+```
+
+### Frontend Production Build
+```bash
+cd frontend
+npm run build
+```
+
+### Living Documentation Compliance Linter
+```bash
+python scripts/verify_living_docs.py --path frontend/src/components/agents-ui/README.md
+```

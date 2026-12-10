@@ -49,32 +49,95 @@ graph TD
     Deps --> DB[(Database Session)]
 ```
 
-- [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login, credential verification, JWT token issuance.
-- [identity.py](file:///F:/Projects/fastapi_bookings/app/api/routers/identity.py): Logto identity exchange (`POST /api/identity/exchange`), Logto link alias (`POST /api/identity/logto/link`), caller identity mapping (`GET /api/identity/me`), organization directory (`GET /api/identity/organizations`), and webhook intake (`POST /api/identity/webhook`).
-- [flexprice_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/flexprice_webhooks.py): Flexprice billing webhook receiver (`POST /api/webhooks/flexprice`), HMAC-SHA256 signature verification over raw request body, SHA-256 payload digest audit trail, idempotent event deduplication, and out-of-order event resilience.
-- [platform_billing.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_billing.py): Tenant-scoped subscription overview (`GET /api/billing/subscription`), hosted customer billing portal sessions (`POST /api/billing/portal-session`), metered usage reporting (`POST /api/billing/usage`), and platform operator console endpoints: cross-tenant billing overview (`GET /api/admin/platform/billing/tenants`), tenant diagnostics (`GET /api/admin/platform/billing/tenants/{tenant_id}/diagnostics`), provider event inbox (`GET /api/admin/platform/billing/inbox`), event retry (`POST /api/admin/platform/billing/inbox/{event_id}/retry`), platform grants manager (`GET`, `POST`, `DELETE /api/admin/platform/billing/grants`), and remote provider reconciliation (`GET`, `POST /api/admin/platform/billing/reconcile`).
-- [platform_health.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_health.py): Platform deep readiness probe (`GET /api/platform/health/readiness` and `/health/ready`), multi-dependency liveness checking (PostgreSQL, Redis, Logto, Flexprice), strict zero-credential/PII masking, and fail-closed HTTP 503 semantics.
-- [bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/bookings.py): Primary booking management, admin scheduling, status updates (`CONFIRMED`, `CANCELLED`, `COMPLETED`).
+### Complete Router Registry (`app/api/routers/` — 76 Routers + `__init__.py`)
 
-- [availability.py](file:///F:/Projects/fastapi_bookings/app/api/routers/availability.py): Real-time availability calculation across provider schedules and buffer rules.
-- [public_bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bookings.py): Intake endpoints consumed by the public booking widget.
-- [client_portal.py](file:///F:/Projects/fastapi_bookings/app/api/routers/client_portal.py): Self-service client appointment views, reschedules, and cancellations.
-- [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation thread view, message history, manual triage, human takeover toggle, and quick tools management. Unreachable legacy `/seed-scenarios` route purged from production router.
-- [sms_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_webhooks.py): Inbound webhook receiver for ClickSend and external SMS carriers.
-- [sms_chatwoot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_chatwoot.py): Canonical Chatwoot mirror webhook intake, provider-scoped `SmsChatwootBinding` CRUD, token/secret masking, 1-to-1 Tenant mapping enforcement, and admin automated provisioning trigger (`POST /provision`). Now supports full Same-Tenancy Binding Security Lockdown & Manual Override UI.
-- [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router. Creation (`POST /api/tenants`) is strictly gated by `require_platform_owner`, generating cryptographically secure owner invitations. Includes suspension (`POST /{id}/suspend`), reactivation (`POST /{id}/reactivate`), staff/owner invitation generation (`POST /{id}/invitations`), and IDOR-safe tenant inspection (`GET /{id}`) restricted to platform owners or tenant members. Supports automated Chatwoot provisioning lifecycle hook (`CHATWOOT_AUTO_PROVISION`).
-- [chatwoot_agentbot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/chatwoot_agentbot.py): Chatwoot AgentBot webhook integration with automated de-confliction ignoring mirror-bound inboxes to prevent duplicate replies.
-- [resident_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/resident_agent.py): Platform-owner-only operational health checks, deep audit/fuzzer controls, header-authenticated SSE, and bounded port-8008 Skills RAG access. Query bearer tokens and host-file skill reads are rejected.
-- [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio administration endpoints: 10-tier policy management (`Tenant.assistant_policy`), procedural style example CRUD, curator proposal management, simulation sandbox, cryptographic dataset importer, and evaluation suite with uniform `validate_tenant_provider` cross-tenant scoping and platform seed read-only lockdown.
-- [translations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/translations.py): Tenant dynamic wording and localization router: public portal endpoint (`GET /api/public/translations`), admin translation management (`GET /api/admin/translations`), and industry preset application (`PUT /api/admin/translations`).
-- [travel.py](file:///F:/Projects/fastapi_bookings/app/api/routers/travel.py): Public and outcall travel calculations: address standardization (`GET /api/public/travel/addresses`), suburb typeahead (`GET /api/public/travel/suburbs`), centroid fee estimates (`POST /estimate`), exact address quotes (`POST /quote`), and operational transit segments (`POST /transit`).
-- [discovery.py](file:///F:/Projects/fastapi_bookings/app/api/routers/discovery.py): Multi-tenant Discovery Map API: geocoded business pins with real-time slot availability indicators (`GET /api/discovery/map`), service catalog options (`GET /api/discovery/services`), and manual admin geocode trigger (`POST /api/admin/business-profile/geocode`).
-- [locations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/locations.py): Administrative CRUD and relationship syncing for physical business locations (`/locations`, `/locations/{id}`).
-- [media.py](file:///F:/Projects/fastapi_bookings/app/api/routers/media.py): Tenant durable media persistence router: admin file upload (`POST /api/admin/media/upload`), listing with eligibility filtering (`GET /api/admin/media`), single item inspection (`GET /api/admin/media/{id}`), metadata and eligibility toggle (`PATCH /api/admin/media/{id}/eligibility`), soft deletion with file purge (`DELETE /api/admin/media/{id}`), admin file streaming (`GET /api/admin/media/{id}/file`), and public delivery strictly gated on `is_public_website_eligible=True` (`GET /api/public/media/{tenant_id}/{filename}`).
-- [support_tickets.py](file:///F:/Projects/fastapi_bookings/app/api/routers/support_tickets.py): Tenant Support Ticket Intake API: tenant-scoped ticket creation (`POST /api/support/tickets`), idempotency key deduplication (`X-Idempotency-Key`), ticket retrieval (`GET /api/support/tickets/{ticket_id}`), tenant replies (`POST /api/support/tickets/{ticket_id}/reply`), internal note protection (`POST /api/support/tickets/{ticket_id}/internal-note`), PII scrubbing, and platform owner privilege checks (`require_platform_owner`).
-- [admin_support_tickets.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_support_tickets.py): Platform Owner Support Ticket Review Queue and Codex Launch Bridge (`/api/admin/support-tickets`): lists tickets across all tenants with message count and latest activity timestamp, full detail view with internal notes and audit events, status and triage priority mutation (`PATCH /{ticket_id}/status`), internal notes (`POST /{ticket_id}/internal-note`), tenant replies (`POST /{ticket_id}/tenant-reply`), and platform owner review gate launching isolated Codex investigations (`POST /{ticket_id}/launch-codex`). A ticket becomes `queued_for_codex` only after the existing turn path receives the worker's `turn/start` acknowledgement; rejection returns 503, marks the durable turn failed, leaves the ticket under review, records `codex_dispatch_failed`, and never fabricates an active fallback turn.
-- [tenant_modules.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenant_modules.py): Tenant Modules and Authoritative Entitlements router (`GET /api/admin/tenant/modules`, `POST /api/admin/tenant/modules/toggle`, `PUT /api/admin/tenant/modules/tier`). Queries local `SubscriptionProjection` and `EntitlementSnapshot` to project active capabilities, enforces prerequisite entitlements on module toggling (e.g. `locations.max > 1`, `providers.max > 1`, `sms.enabled`), and strictly reserves tier/quota updates to platform owners.
-- [deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py): Core dependency injection functions: `get_current_tenant`, `get_current_user`, `require_role`, `require_platform_owner`, `get_current_tenant_user`, `get_current_client`.
+#### Authentication, Identity, Platform Billing & Governance
+- [__init__.py](file:///F:/Projects/fastapi_bookings/app/api/routers/__init__.py): Aggregate router exports and registration helper.
+- [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login, credential verification, JWT token issuance, and invitation acceptance.
+- [identity.py](file:///F:/Projects/fastapi_bookings/app/api/routers/identity.py): Logto identity exchange (`POST /api/identity/exchange`), Logto link alias (`POST /api/identity/logto/link`), caller identity mapping (`GET /api/identity/me`), organization directory (`GET /api/identity/organizations`), and webhook intake (`POST /api/identity/webhook`).
+- [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router gated by `require_platform_owner` (`POST /api/tenants`, suspend/reactivate, owner invitations, IDOR-safe inspection, and `CHATWOOT_AUTO_PROVISION` hook).
+- [tenant_modules.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenant_modules.py): Tenant modules and authoritative entitlements router (`GET /api/admin/tenant/modules`, module toggling, platform-owner tier updates).
+- [platform_billing.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_billing.py): Tenant subscription overview, hosted billing portal sessions, metered usage reporting, and platform operator billing console (overview, diagnostics, inbox/retry, grants, reconciliation).
+- [flexprice_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/flexprice_webhooks.py): Flexprice billing webhook receiver (`POST /api/webhooks/flexprice`) with HMAC-SHA256 verification, SHA-256 payload digest audit trail, and idempotent deduplication.
+- [platform_health.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_health.py): Platform deep readiness probe (`GET /api/platform/health/readiness` and `/health/ready`) with PostgreSQL, Redis, Logto, and Flexprice checks and fail-closed HTTP 503 semantics.
+- [audit.py](file:///F:/Projects/fastapi_bookings/app/api/routers/audit.py): Tenant-scoped administrative audit log inspection routes.
+- [general_systems.py](file:///F:/Projects/fastapi_bookings/app/api/routers/general_systems.py): Plugin state toggles, GDPR consent routes, and platform owner Chatwoot governance links.
+- [system.py](file:///F:/Projects/fastapi_bookings/app/api/routers/system.py): System administration, live dependency latency health endpoint (`GET /api/admin/system/health`), and cleanup routes.
+- [diagnostics.py](file:///F:/Projects/fastapi_bookings/app/api/routers/diagnostics.py): System diagnostics, granular readiness, telemetry status, and projection metrics routes.
+- [operator_controls.py](file:///F:/Projects/fastapi_bookings/app/api/routers/operator_controls.py): Admin and operator controls for voice assistant settings, model/voice allowlists, concurrency caps, and health checks.
+- [resident_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/resident_agent.py): Platform-owner-only operational health checks, deep audit/fuzzer controls, header-authenticated SSE, and bounded port-8008 Skills RAG access.
+- [admin_support_tickets.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_support_tickets.py): Platform Owner Support Ticket Review Queue and Codex Launch Bridge (`/api/admin/support-tickets`) with fail-closed `turn/start` acknowledgement semantics.
+- [support_tickets.py](file:///F:/Projects/fastapi_bookings/app/api/routers/support_tickets.py): Tenant Support Ticket Intake API (`/api/support/tickets`) with idempotency deduplication, tenant replies, internal note protection, and PII scrubbing.
+
+#### Core Booking, Scheduling, Availability & Calendar Operations
+- [bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/bookings.py): Primary admin booking management, scheduling, and status transitions (`CONFIRMED`, `CANCELLED`, `COMPLETED`).
+- [availability.py](file:///F:/Projects/fastapi_bookings/app/api/routers/availability.py): Real-time availability calculation supporting in-call and out-call 5-segment operational windows.
+- [admin_schedule.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_schedule.py): Admin provider workdays, special days, blocked times, and schedule management routes.
+- [admin_dashboard.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_dashboard.py): Admin dashboard aggregate bootstrap endpoint.
+- [calendar_notes.py](file:///F:/Projects/fastapi_bookings/app/api/routers/calendar_notes.py): Tenant- and provider-scoped admin calendar annotation routes.
+- [series.py](file:///F:/Projects/fastapi_bookings/app/api/routers/series.py): Recurring booking series creation, inspection, and management routes.
+- [waitlist.py](file:///F:/Projects/fastapi_bookings/app/api/routers/waitlist.py): Appointment waitlist registration and promotion routes.
+- [itinerary.py](file:///F:/Projects/fastapi_bookings/app/api/routers/itinerary.py): Admin and operational routes for provider itinerary recalculation and conflict sentinel checks.
+- [travel.py](file:///F:/Projects/fastapi_bookings/app/api/routers/travel.py): Public and out-call travel calculations (address standardization, suburb typeahead, centroid fee estimates, exact address quotes, operational transit segments).
+- [calcom.py](file:///F:/Projects/fastapi_bookings/app/api/routers/calcom.py): Cal.com headless scheduling federation and synchronization routes.
+- [search.py](file:///F:/Projects/fastapi_bookings/app/api/routers/search.py): Multi-criteria availability and catalog search routes.
+
+#### Catalog, Entities, Relationships, Media & Commercial Checkout
+- [services.py](file:///F:/Projects/fastapi_bookings/app/api/routers/services.py): Service catalog CRUD routes.
+- [service_relations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/service_relations.py): Service-to-provider, category, add-on, and product relationship management routes.
+- [providers.py](file:///F:/Projects/fastapi_bookings/app/api/routers/providers.py): Provider/staff CRUD, bios, and service-mode configuration routes.
+- [locations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/locations.py): Physical business location CRUD routes (`/locations`, `/locations/{id}`).
+- [location_relations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/location_relations.py): Location-to-provider, service, category, and product relationship sync routes.
+- [categories.py](file:///F:/Projects/fastapi_bookings/app/api/routers/categories.py): Service category CRUD routes.
+- [addons.py](file:///F:/Projects/fastapi_bookings/app/api/routers/addons.py): Service add-on CRUD routes.
+- [products.py](file:///F:/Projects/fastapi_bookings/app/api/routers/products.py): Retail and booking-attached product CRUD routes.
+- [packages.py](file:///F:/Projects/fastapi_bookings/app/api/routers/packages.py): Multi-step service package and package step CRUD routes.
+- [resources.py](file:///F:/Projects/fastapi_bookings/app/api/routers/resources.py): Physical resource and service resource requirement CRUD routes.
+- [relationship_management.py](file:///F:/Projects/fastapi_bookings/app/api/routers/relationship_management.py): Tenant-safe generic relationship, inline-create, and aggregate editor APIs.
+- [clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/clients.py): Admin client directory CRUD routes.
+- [additional_fields.py](file:///F:/Projects/fastapi_bookings/app/api/routers/additional_fields.py): Intake additional field definitions and response routes.
+- [booking_forms.py](file:///F:/Projects/fastapi_bookings/app/api/routers/booking_forms.py): Admin and narrow public-widget APIs for configurable booking forms.
+- [forms.py](file:///F:/Projects/fastapi_bookings/app/api/routers/forms.py): Legacy intake form schema and submission routes.
+- [business_profile.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_profile.py): Tenant business profile configuration and geocoding routes.
+- [media.py](file:///F:/Projects/fastapi_bookings/app/api/routers/media.py): Durable tenant media upload, eligibility toggling, soft deletion, admin streaming, and public website-eligible delivery.
+- [website.py](file:///F:/Projects/fastapi_bookings/app/api/routers/website.py): Single-page website builder configuration, draft preview, publication, and public website chat routes.
+- [translations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/translations.py): Dynamic wording and localization router (`GET /api/public/translations`, `GET/PUT /api/admin/translations`).
+- [ui_config.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_config.py): Tenant UI configuration and embed customization endpoints.
+- [checkout.py](file:///F:/Projects/fastapi_bookings/app/api/routers/checkout.py): Commercial checkout totals, invoicing, tax rates, promo codes, tips, and processor config routes.
+- [payments.py](file:///F:/Projects/fastapi_bookings/app/api/routers/payments.py): Payment route boundary (disabled/gated in non-Stripe configurations).
+- [stripe_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/stripe_webhooks.py): Inbound Stripe payment webhook handler with signature verification.
+- [webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/webhooks.py): Tenant outbound webhook registration and delivery CRUD routes.
+- [notifications.py](file:///F:/Projects/fastapi_bookings/app/api/routers/notifications.py): Notification templates, reminder rules, preferences, and logs routes.
+- [devices.py](file:///F:/Projects/fastapi_bookings/app/api/routers/devices.py): Tenant-scoped push notification device token registration routes.
+- [management_reviews.py](file:///F:/Projects/fastapi_bookings/app/api/routers/management_reviews.py): Management review request creation and resolution routes.
+
+#### Public Booking Widget, Discovery & Client Portal
+- [public_bootstrap.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bootstrap.py): Public tenant bootstrap token and configuration endpoint.
+- [public_bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bookings.py): Public appointment intake endpoints consumed by the booking widget.
+- [public_clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_clients.py): Public client lookup, registration, and portal auth endpoints.
+- [public_entities.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_entities.py): Public read-only listing routes for services, providers, locations, categories, add-ons, and packages.
+- [public_timeline.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_timeline.py): Public provider schedule, workday, slot generation, and first-available-day endpoints.
+- [client_portal.py](file:///F:/Projects/fastapi_bookings/app/api/routers/client_portal.py): Self-service client appointment views, reschedules, cancellations, and dispute center routes.
+- [discovery.py](file:///F:/Projects/fastapi_bookings/app/api/routers/discovery.py): Multi-tenant Discovery Map API (`/api/discovery/map`, `/api/discovery/services`, admin geocode trigger).
+- [umbrella_directory.py](file:///F:/Projects/fastapi_bookings/app/api/routers/umbrella_directory.py): Umbrella Directory and geo-radius map marketplace API router.
+
+#### SMS, Chatwoot, Omnichannel Messaging & AI Assistants
+- [conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/conversations.py): Channel-neutral omnichannel conversations API router.
+- [sms_accounts.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_accounts.py): Tenant SMS account/line CRUD and credential management routes.
+- [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations.
+- [sms_bootcamp.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_bootcamp.py): SMS Assistant UI Bootcamp simulation runs and isolated settings router.
+- [sms_chatwoot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_chatwoot.py): Canonical Chatwoot mirror webhook intake, provider-scoped `SmsChatwootBinding` CRUD, token/secret masking, 1-to-1 tenant mapping, and automated provisioning trigger.
+- [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation threads, draft moderation queue, lifecycle controls, takeover toggles, and quick tools management.
+- [sms_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_curator.py): Autonomous Knowledge Curator operations, proposal review, and memory management router.
+- [sms_settings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_settings.py): SMS assistant settings, prompt profiles, and knowledge proposal resolution routes.
+- [sms_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_webhooks.py): Inbound webhook receiver (enforces HTTP 410 GONE containment for decommissioned direct carriers).
+- [chatwoot_agentbot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/chatwoot_agentbot.py): Chatwoot AgentBot webhook integration with mirror-bound inbox de-confliction.
+- [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio 10-tier policy management, style examples, simulation sandbox, dataset importer, and evaluation suite.
+- [assistant_studio_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio_curator.py): Assistant Studio curator proposal review and knowledge governance routes.
+- [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI relay, knowledge rules, website proposals, diagnostics, and CCC ticket bridge.
+- [voice.py](file:///F:/Projects/fastapi_bookings/app/api/routers/voice.py): Authenticated, tenant-scoped HTTP and WebSocket boundary for direct realtime voice engines.
+- [ui_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_agent.py): UI Agent DOM automation and stream planning router.
+- [deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py): Shared FastAPI dependency injection module (`get_current_tenant`, `get_current_user`, `require_role`, `require_platform_owner`, `get_current_tenant_user`, `get_current_client`).
 
 ---
 
@@ -233,7 +296,7 @@ Performs **live connectivity probes** against every service dependency and retur
 | **PostgreSQL / SQLite** | `SELECT 1` via injected DB session | Yes |
 | **Redis** | `PING` via `get_redis_client()` sync pool | Yes |
 | **Neo4j** | `RETURN 1` via driver session (only when `GRAPH_KNOWLEDGE_ENABLED=True`) | Yes |
-| **Background Workers** | `null` / `source=none` — no Celery/ARQ configured | N/A |
+| **Background Workers** | `null` / `source=none` — no Celery/ARQ configured | None |
 
 If any probe fails: service is marked `"down"`, `api_status` becomes `"degraded"`. Each check is individually `try/except`-wrapped — the endpoint never crashes.
 

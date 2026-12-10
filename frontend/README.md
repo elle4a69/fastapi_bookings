@@ -44,9 +44,9 @@ frontend/
 ### Key Files:
 - [src/App.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/App.tsx): Root application routing tree, providers setup (`ThemeProvider`, `TranslationProvider`, `TenantModulesContext`, `AuthContext`), and lazy-loaded page routes.
 - [src/lib/api.ts](file:///f:/Projects/fastapi_bookings/frontend/src/lib/api.ts): Axios API client configured with request interceptors for JWT injection, multi-tenant headers (`X-Tenant`), and global error handling.
-- [src/context/AuthContext.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/context/AuthContext.tsx): Manages authentication tokens, tenant administrative profiles, and permission roles.
+- [src/context/auth-context.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/context/auth-context.tsx): Manages authentication tokens, tenant administrative profiles, and permission roles.
 - [src/context/TranslationContext.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/context/TranslationContext.tsx): Dynamic industry terminology resolution hook (`useTranslation` / `useTerminology`).
-- [src/context/TenantModulesContext.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/context/TenantModulesContext.tsx): Single source of truth for modular tenant feature switches.
+- [src/context/tenant-modules-context.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/context/tenant-modules-context.tsx): Single source of truth for modular tenant feature switches.
 - [src/components/ui/address-autocomplete.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/components/ui/address-autocomplete.tsx): Standardized typeahead address resolution with geocoding badges.
 
 ---
@@ -69,6 +69,10 @@ VITE_API_BASE_URL=http://localhost:8000
 VITE_ENABLE_ANALYTICS=false
 VITE_MAPBOX_TOKEN=pk.eyJ1I...
 ```
+
+### Development Server & Proxy (`vite.config.ts`)
+- **Canonical Vite Dev Port**: `7070` (`strictPort: true`, `host: true`, `allowedHosts: true`).
+- **API & WebSocket Reverse Proxy**: Forwards `/api` requests (with `changeOrigin: true` and `ws: true`) to `http://localhost:8000`.
 
 ### Build Tooling & Core Libraries
 - **Vite 5**: Blazing-fast HMR and ESM bundling.

@@ -67,6 +67,7 @@ Codex Control Centre provides an enterprise-grade supervisory control plane and 
 ```
 
 ### Directory Layout & Key Files
+- `run_server.py`: Standalone Uvicorn entry point binding `127.0.0.1:4500` with `SO_REUSEADDR` socket reuse for local standalone operation.
 - `backend/`:
   - `main.py`: FastAPI application factory, CORS policies, routers, exception handlers.
   - `config.py`: Application settings, environment overrides, CLI flags, loopback binding.
@@ -327,23 +328,23 @@ In addition to running as a standalone service on port 4500, Codex Control Centr
 
 ### WP-UI-00 P0 trust-boundary verification
 
-Run the inherited P0 boundary suites from the repository root and the Control Centre directory. WP-UI-00 changes no application behavior and does not implement v2.
+Run the inherited P0 boundary suites from the repository root (`../tests/` relative to `codex-control-centre/`) and from `codex-control-centre/` (`codex-control-centre/tests/`). WP-UI-00 changes no application behavior and does not implement v2.
 
 ```powershell
-# From the repository root
+# Repo-root integration & mount suites (run from repository root; paths relative to codex-control-centre/ are ../tests/test_resident_agent.py, ../tests/test_codex_backend_mount.py, ../tests/test_admin_support_tickets.py)
 .\.venv\Scripts\python.exe -m pytest tests/test_resident_agent.py tests/test_codex_backend_mount.py tests/test_admin_support_tickets.py -k "not stress_fuzzer" -v
 
-# From codex-control-centre/
+# Standalone Control Centre suites (run from codex-control-centre/, targeting codex-control-centre/tests/)
 ..\.venv\Scripts\python.exe -m pytest tests/test_security.py tests/test_events.py -v
 ```
 
 ### WP-UI-01A-v6 supervisor foundation
 
 ```powershell
-# From codex-control-centre/
+# From codex-control-centre/ (codex-control-centre/tests/)
 python -m pytest tests/test_supervisor_identity.py tests/test_supervisor_bootstrap_claim.py tests/test_supervisor_idempotency.py tests/test_supervisor_events.py tests/test_migrations.py -q
 
-# From the repository root
+# From the repository root (../tests/test_codex_backend_mount.py relative to codex-control-centre/)
 python -m pytest tests/test_codex_backend_mount.py -q
 python scripts/verify_zero_console_errors.py
 python scripts/verify_living_docs.py --path codex-control-centre/README.md
@@ -351,27 +352,27 @@ python scripts/verify_living_docs.py --path codex-control-centre/README.md
 
 ### Backend Verification
 ```bash
-# Run full backend test suite (147 tests)
+# Run full standalone backend test suite from codex-control-centre/ (codex-control-centre/tests/)
 $env:PYTHONPATH="."
 python -m pytest tests/ -v
 
-# Run Boundaries and Settings integration suite
+# Run Boundaries and Settings integration suite (codex-control-centre/tests/)
 python -m pytest tests/test_boundaries_and_settings.py -v
 
-# Run Codex App-Server integration suite
+# Run Codex App-Server integration suite (codex-control-centre/tests/)
 python -m pytest tests/test_codex_app_server.py -v
 
-# Run plugin installation and interactive authorization contract tests
+# Run plugin installation and interactive authorization contract tests (codex-control-centre/tests/)
 python -m pytest tests/test_plugins_and_interactions.py -v
 
-# Run Skills RAG search, bounds, fail-open, and turn-injection tests
+# Run Skills RAG search, bounds, fail-open, and turn-injection tests (codex-control-centre/tests/)
 python -m pytest tests/test_skills_context.py tests/test_skills_rag_mcp_bridge.py -v
 
-# Run End-to-End smoke suite
+# Run End-to-End smoke suite (codex-control-centre/tests/)
 python -m pytest tests/test_e2e_smoke.py -v
 
-# Run FastAPI Bookings Admin Mount test suite
-python -m pytest tests/test_codex_backend_mount.py -v
+# Run FastAPI Bookings Admin Mount test suite (repo-root ../tests/test_codex_backend_mount.py)
+python -m pytest ../tests/test_codex_backend_mount.py -v
 ```
 
 ### Frontend Verification

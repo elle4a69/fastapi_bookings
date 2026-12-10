@@ -25,9 +25,12 @@ Production customer and administrative workflows have migrated to the primary fr
 mapbox/
 ├── package.json                          # Vite + React 18 + Mapbox-GL ^3.26.0 dependencies
 ├── package-lock.json                     # Pinned lockfile for reproducible builds
-├── vite.config.ts                        # Vite configuration with /api reverse proxy to FastAPI backend
+├── vite.config.ts                        # Vite configuration (port 5180, strictPort, /api reverse proxy to http://localhost:8000)
+├── vite-env.d.ts                         # Vite client type declarations and mapbox-gl CSS module typing
+├── vertex-ai-proxy-interceptor.js        # Optional fetch/WebSocket interceptor proxying Vertex AI requests to local proxy
 ├── tsconfig.json                         # TypeScript compiler configuration
 ├── index.html                            # Root HTML template mounting Mapbox GL CSS
+├── index.tsx                             # React DOM entrypoint mounting App into #root
 ├── App.tsx                               # Router configuration (Discovery, Client Portal, Admin Workspace)
 ├── types.ts                              # Frontend data types & error envelopes
 ├── COMPLETION_SUMMARY.md                 # Historic implementation record & MCD checklist
@@ -60,9 +63,10 @@ mapbox/
 
 ## 3. Setup, Configuration & Dependencies
 
-### Prerequisites
+### Prerequisites & Dev Server Port
 - Node.js 18+ (npm)
-- Active FastAPI Bookings backend running on port 8000 (or as configured in proxy)
+- Active FastAPI Bookings backend running on port `8000` (proxied from `/api` in `vite.config.ts`)
+- Canonical Mapbox Vite dev server port: `5180` (`strictPort: true`)
 
 ### Environment Variables (`mapbox/.env`)
 | Variable | Description | Default / Example |
@@ -159,7 +163,7 @@ npm run build
 
 ### Dev Server Smoke Test
 ```powershell
-# Launch local Vite dev server on configured port
+# Launch local Vite dev server on canonical port 5180
 npm run dev
 ```
 
