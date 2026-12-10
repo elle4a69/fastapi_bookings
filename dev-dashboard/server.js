@@ -18,6 +18,7 @@ const HOST = '127.0.0.1';
 const PORT = 2310;
 const LOOPBACK_HOST_REGEX = /^(localhost|127\.0\.0\.1)(:\d+)?$/i;
 const LOOPBACK_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const CLOUDFLARE_QUICK_TUNNEL_URL_REGEX = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MODULES_CONFIG_PATH = path.join(__dirname, 'project-modules.json');
 const LOGS_DIR = path.join(__dirname, 'logs');
@@ -30,6 +31,7 @@ if (!fs.existsSync(LOGS_DIR)) {
 // Global process state memory
 let trackedPids = {};
 const activeLogStreams = new Map(); // name -> writeStream
+const liveTunnelUrls = new Map(); // name -> https://*.trycloudflare.com
 
 const app = express();
 app.use('/api', (req, res, next) => {
@@ -260,6 +262,7 @@ async function getModuleRuntime(mod) {
     command: mod.command,
     port: mod.port || null,
     health_url: mod.health_url || null,
+    cloud_url: mod.cloud_url || (running ? liveTunnelUrls.get(mod.name) || null : null),
     running,
     status,
     pid: isProcessAlive ? tracked.pid : null
@@ -465,18 +468,9 @@ async function startModuleProcess(name) {
   if (mod.port) {
     extraEnv.PORT = String(mod.port);
   }
-  if (mod.auth_token_env) {
-    const token = (process.env[mod.auth_token_env] || '').trim();
-    if (!token) {
-      return {
-        ok: false,
-        error: `Missing required environment variable ${mod.auth_token_env} for module "${name}"`
-      };
-    }
-    extraEnv.NGROK_AUTHTOKEN = token;
-  }
 
   // Kill existing processes on the port and clear tracked PID tree first
+  liveTunnelUrls.delete(name);
   if (mod.port) await clearPort(mod.port);
 
   const tracked = trackedPids[name];
@@ -527,11 +521,23 @@ async function startModuleProcess(name) {
 
   child.stdout.pipe(logStream, { end: false });
   child.stderr.pipe(logStream, { end: false });
+  const captureTunnelUrl = (chunk) => {
+    const match = chunk.toString('utf8').match(CLOUDFLARE_QUICK_TUNNEL_URL_REGEX);
+    if (match && liveTunnelUrls.get(name) !== match[0]) {
+      liveTunnelUrls.set(name, match[0]);
+      broadcastStatus();
+    }
+  };
+  child.stdout.on('data', captureTunnelUrl);
+  child.stderr.on('data', captureTunnelUrl);
   activeLogStreams.set(name, logStream);
 
   child.on('exit', () => {
     try { logStream.end(); } catch {}
     activeLogStreams.delete(name);
+    if (!trackedPids[name] || trackedPids[name].pid === child.pid) {
+      liveTunnelUrls.delete(name);
+    }
     broadcastStatus();
   });
 
@@ -539,6 +545,9 @@ async function startModuleProcess(name) {
     fs.appendFileSync(logFile, `\n[spawn-error] ${error.message}\n`);
     try { logStream.end(); } catch {}
     activeLogStreams.delete(name);
+    if (!trackedPids[name] || trackedPids[name].pid === child.pid) {
+      liveTunnelUrls.delete(name);
+    }
     delete trackedPids[name];
     persistPids();
   });
@@ -576,6 +585,7 @@ async function stopModuleProcess(name) {
     await clearPort(mod.port);
   }
 
+  liveTunnelUrls.delete(name);
   delete trackedPids[name];
   persistPids();
 

@@ -58,6 +58,7 @@ dev-dashboard/
 - Node.js 18+ (tested on Node 20 / 22)
 - Docker Desktop or Docker Engine running locally
 - PowerShell on Windows (used for background process spawning with hidden windows)
+- `cloudflared` CLI on `PATH` (optional; required only when starting Cloudflare Quick Tunnel modules)
 
 ### Installation & Startup
 ```bash
@@ -72,15 +73,16 @@ node server.js
 ```
 The dashboard will be available at: `http://127.0.0.1:2310` (or `http://localhost:2310`).
 
-### Environment Variables (Ngrok Tunnels)
-Ngrok tunnel modules defined in `project-modules.json` never embed plaintext `--authtoken` flags. Each tunnel module specifies an `auth_token_env` key that `server.js` reads at spawn time and passes to the child process as `NGROK_AUTHTOKEN` (failing closed with HTTP `400` if unset or empty):
+### Cloudflare Quick Tunnels (`cloudflared`)
+Optional public HTTPS tunnels are defined in `project-modules.json` using **Cloudflare Quick Tunnels** (`cloudflared tunnel --no-autoupdate --url ... --metrics ...`). All tunnel modules ship with `"enabled": false`, require **zero tokens, API keys, or environment variables**, and bind their local metrics/readiness server to loopback (`127.0.0.1`). There is **no public tunnel for `dev-dashboard`**—port `2310` remains strictly loopback-only.
 
-| Module | Required Environment Variable |
-| :--- | :--- |
-| `ngrok-ai-backend-tunnel` | `NGROK_AUTHTOKEN_AI_BACKEND` |
-| `ngrok-frontend-tunnel` | `NGROK_AUTHTOKEN_FRONTEND` |
-| `ngrok-locanto-tunnel` | `NGROK_AUTHTOKEN_LOCANTO` |
-| `ngrok-devdash-tunnel` | `NGROK_AUTHTOKEN_DEVDASH` |
+| Module | Target Local Service | Metrics Port & Healthcheck | Public URL |
+| :--- | :--- | :--- | :--- |
+| `cloudflare-ai-backend-tunnel` | `http://127.0.0.1:5172` | `4040` (`http://127.0.0.1:4040/ready`) | Dynamic `https://*.trycloudflare.com` |
+| `cloudflare-frontend-tunnel` | `http://127.0.0.1:5173` | `4041` (`http://127.0.0.1:4041/ready`) | Dynamic `https://*.trycloudflare.com` |
+| `cloudflare-locanto-tunnel` | `http://127.0.0.1:3033` | `4042` (`http://127.0.0.1:4042/ready`) | Dynamic `https://*.trycloudflare.com` |
+
+When a tunnel module is started, `server.js` parses stdout/stderr for the assigned `https://<slug>.trycloudflare.com` URL, stores it in an in-memory `liveTunnelUrls` map (cleared on stop/exit), and exposes it as `cloud_url` in `/api/status` so the dashboard's **Open Cloud** button opens the live Quick Tunnel URL automatically.
 
 ---
 
@@ -109,9 +111,9 @@ Ngrok tunnel modules defined in `project-modules.json` never embed plaintext `--
 
 ## 5. Data Safety & Isolation
 
-- **Loopback-Only Binding & Host/Origin Enforcement**: `server.js` binds exclusively to `127.0.0.1:2310`. Native Express middleware on `/api/*` validates `Host` against `/^(localhost|127\.0\.0\.1)(:\d+)?$/i` (returning `403` otherwise to block DNS rebinding and ngrok-proxied remote control), restricts `Access-Control-Allow-Origin` to loopback origins matching `/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i`, and rejects mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a non-loopback `Origin` with `403`. WebSocket connections enforce the same loopback `Host` and optional `Origin` checks, closing disallowed clients with status code `1008`.
+- **Loopback-Only Binding & Host/Origin Enforcement**: `server.js` binds exclusively to `127.0.0.1:2310` and deliberately has no public tunnel definition. Native Express middleware on `/api/*` validates `Host` against `/^(localhost|127\.0\.0\.1)(:\d+)?$/i` (returning `403` otherwise to block DNS rebinding and tunnel-proxied remote control), restricts `Access-Control-Allow-Origin` to loopback origins matching `/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i`, and rejects mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a non-loopback `Origin` with `403`. WebSocket connections enforce the same loopback `Host` and optional `Origin` checks, closing disallowed clients with status code `1008`.
 - **Module Allowlist & Log Path Containment**: All `/api/modules/:name/*` routes (`start`, `stop`, `restart`, `logs`) validate `:name` against the configured allowlist in `project-modules.json` (returning `404` on unknown modules) and verify `path.resolve(logFile).startsWith(path.resolve(LOGS_DIR) + path.sep)` to prevent path traversal.
-- **Secret-Free Tunnel Configuration**: Ngrok authtokens are never stored in `project-modules.json`, command-line arguments, or log headers; they are read from `NGROK_AUTHTOKEN_*` environment variables and injected into child process `env.NGROK_AUTHTOKEN`, failing closed if missing.
+- **Secret-Free Quick Tunnel Configuration**: Cloudflare Quick Tunnels (`cloudflared`) require zero tokens, credentials, or static public hostnames in `project-modules.json` or environment variables. Ephemeral `https://*.trycloudflare.com` URLs are captured only in memory for running processes and cleared immediately when a tunnel stops or exits.
 - **Command Injection Protection**: Container names are strictly validated against `/^[a-zA-Z0-9_.-]+$/`. Commands are passed as structured arguments directly to `execFile('docker', [action, name])`, preventing any shell interpolation or injection vectors.
 - **Action Whitelisting**: Only explicitly approved lifecycle verbs (`start`, `stop`, `restart`) can be invoked on containers.
 - **Fail-Safe Caching**: Docker queries use a 2.5-second TTL cache to prevent Docker daemon CPU starvation from concurrent client requests or polling loops. If Docker is unreachable, cached data or a graceful empty list is returned without throwing 500 crashes.
