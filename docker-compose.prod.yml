@@ -30,6 +30,9 @@ services:
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7080", "--workers", "4", "--proxy-headers", "--forwarded-allow-ips", "*"]
     ports:
       - "127.0.0.1:7080:7080"
+    env_file:
+      - path: .env
+        required: false
     environment:
       - APP_ENV=production
       - PROJECT_NAME=FastAPI Bookings
@@ -71,6 +74,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     command: ["python", "-m", "app.services.knowledge.curator_worker"]
+    env_file:
+      - path: .env
+        required: false
     environment:
       - APP_ENV=production
       - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
@@ -118,6 +124,8 @@ services:
     image: redis:7-alpine
     container_name: fastapi_bookings_redis_prod
     restart: unless-stopped
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
     command: ["sh", "-c", "redis-server --requirepass \"$${REDIS_PASSWORD}\" --appendonly yes --save 60 1"]
     volumes:
       - redis_data:/data

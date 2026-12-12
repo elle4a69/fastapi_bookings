@@ -59,7 +59,7 @@ class Booking(Base):
     chargeable_travel_fee = Column(Numeric(10, 2), nullable=True)
 
     # Phase 4: Dynamic Itinerary & Conflict Sentinel
-    has_itinerary_conflict = Column(Boolean, default=False, nullable=False, server_default=text("0"))
+    has_itinerary_conflict = Column(Boolean, default=False, nullable=False, server_default=text("false"))
     itinerary_conflict = Column(Text, nullable=True)
 
     @property

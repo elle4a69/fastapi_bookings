@@ -4,6 +4,9 @@ WORKDIR /app
 
 # Copy application code and dependencies
 COPY ./app /app/app
+COPY alembic.ini /app/alembic.ini
+COPY ./alembic /app/alembic
+COPY ./codex-control-centre /app/codex-control-centre
 COPY requirements.txt /app/
 
 RUN pip install --no-cache-dir --upgrade pip \
