@@ -37,7 +37,7 @@ Platform context:
 - React 19 + Vite + TypeScript frontend (Tailwind, Radix UI / shadcn)
 - Multi-tenant SaaS: tenants, providers, locations, resources, services, bookings
 - SMS outbox (Twilio), real-time voice, OpenTelemetry → SigNoz, Stripe payments
-- Monorepo: app/, frontend/, codex-control-centre/, signoz/, mapbox/, shortURLs/
+- Monorepo: app/, frontend/, codex-control-centre/, mapbox/, shortURLs/
 - Autonomous monitoring via Resident Agent (health score, sentinel scheduler, \
 remediation planner, fix executor)
 - Governance rules enforced via AGENTS.md: scope discipline, no secrets in logs, \

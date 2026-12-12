@@ -100,15 +100,6 @@
       "health_url": "http://localhost:5180/"
     },
     {
-      "name": "signoz",
-      "label": "SigNoz — Observability Stack",
-      "description": "OpenTelemetry-native observability platform. Receives traces, metrics, and logs from the FastAPI backend via OTLP HTTP (port 4318). UI on port 3301. Start with docker compose up -d inside the SigNoz folder.",
-      "working_dir": "F:\\\\Projects\\\\fastapi_bookings\\\\signoz",
-      "command": "docker compose up -d",
-      "port": 3301,
-      "health_url": "http://localhost:3301/"
-    },
-    {
       "name": "chatwoot-support-desk",
       "label": "Chatwoot Support Desk",
       "description": "Omnichannel customer engagement stack and webhook router for managing booking chat threads.",

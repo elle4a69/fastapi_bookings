@@ -218,7 +218,7 @@ The health endpoint never crashes — each probe is wrapped in `try/except`. If 
 ## Known Issues, Edge Cases & Outstanding Work
 
 1. **External SigNoz Collector Prerequisite**: `docker-compose.prod.yml` and `docker-compose.yml` do NOT spin up a SigNoz collector container. The collector must be running independently on port 4318 or `OTEL_SDK_DISABLED=true` must be set to avoid connection warning logs.
-2. **Local `signoz/` Folder**: A local directory `signoz/` exists at repository root containing upstream source files from prior research; it is ignored by Git and not used as a runtime dependency.
+2. **Vendored `signoz/` Source Tree Removed**: The vendored `signoz/` source tree has been removed from the repository; SigNoz runs externally via official Docker images over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`).
 3. **`OTEL_SDK_DISABLED=true` in Pytest**: Enforced globally in `tests/conftest.py` to guarantee zero outbound network traffic during test execution.
 4. **Third-Party Loggers**: Any newly introduced logger that sets `propagate = False` must be registered in `init_telemetry()` or its output will not reach OTLP log export.
 
