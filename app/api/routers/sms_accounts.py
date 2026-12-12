@@ -7,16 +7,24 @@ from ..deps import get_current_admin, get_current_tenant, get_db, DatabaseId
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...models.sms_account import SmsAccount
-from ...schemas.sms_account import SmsAccountCreate, SmsAccountUpdate, SmsAccountResponse
+from ...schemas.sms_account import (
+    SUPPORTED_SMS_TRANSPORTS,
+    SmsAccountCreate,
+    SmsAccountUpdate,
+    SmsAccountResponse,
+)
 
 router = APIRouter(prefix="/sms/accounts", tags=["sms-accounts"])
 
+SENSITIVE_CREDENTIAL_KEYS = ("password", "api_key", "secret", "webhook_secret")
+
+
 def redact_credentials(account: SmsAccount) -> SmsAccountResponse:
-    """Helper to convert SmsAccount to SmsAccountResponse, redacting raw passwords."""
+    """Helper to convert SmsAccount to SmsAccountResponse, redacting raw passwords and secrets."""
     has_creds = False
-    if account.credentials:
-        # Check if there is password or secret
-        has_creds = any(k in account.credentials for k in ("password", "api_key", "secret"))
+    creds = account.credentials
+    if creds:
+        has_creds = any(bool(creds.get(k)) for k in SENSITIVE_CREDENTIAL_KEYS)
         
     return SmsAccountResponse(
         id=account.id,
@@ -45,6 +53,14 @@ async def create_sms_account(
     _admin: User = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
+    transport_type = (payload.transport_type or "").strip().lower()
+    if transport_type not in SUPPORTED_SMS_TRANSPORTS:
+        allowed = ", ".join(sorted(SUPPORTED_SMS_TRANSPORTS))
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported transport_type '{payload.transport_type}'. Allowed values: {allowed}.",
+        )
+
     # Verify account sender address is normalized
     from ...services.sms.transports.base import normalize_sms_destination
     norm_address = normalize_sms_destination(payload.sender_address)
@@ -54,7 +70,7 @@ async def create_sms_account(
     account = SmsAccount(
         tenant_id=tenant.id,
         provider_id=payload.provider_id,
-        transport_type=payload.transport_type,
+        transport_type=transport_type,
         display_name=payload.display_name,
         sender_address=norm_address,
         credentials=payload.credentials or {},
@@ -116,9 +132,9 @@ async def update_sms_account(
     if "credentials" in update_data:
         existing_creds = dict(account.credentials or {})
         new_creds = update_data.pop("credentials") or {}
-        # Merge, but if a password/secret key is empty, preserve existing value (do not overwrite with empty)
+        # Merge, but if a credential value is empty/None, preserve existing value (do not overwrite secrets)
         for k, v in new_creds.items():
-            if v == "" and k in existing_creds:
+            if (v is None or v == "") and k in existing_creds:
                 continue
             existing_creds[k] = v
         account.credentials = existing_creds

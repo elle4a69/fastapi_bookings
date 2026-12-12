@@ -179,12 +179,15 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 if not clean_to:
                     raise ValueError(f"Invalid customer phone number: {conversation.customer_address}")
 
-                # Prepare command
+                # Prepare command (including optional MMS attachments from ai_metadata)
+                raw_attachments = (message.ai_metadata or {}).get("attachments") or []
+                attachments = raw_attachments if isinstance(raw_attachments, list) else []
                 command = OutboundSmsCommand(
                     to=clean_to,
                     body=message.body,
                     # Stable idempotency key across retries
-                    idempotency_key=f"outbound-{message.id}"
+                    idempotency_key=f"outbound-{message.id}",
+                    attachments=attachments,
                 )
 
                 # Send via transport adapter
@@ -201,6 +204,18 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                     message.status = "sent"
                     message.provider_message_id = result.provider_message_id
                     logger.info(f"Successfully sent outbound SMS (id={message.id}) via {account.transport_type}")
+                elif not result.retryable:
+                    job.status = "FAILED"
+                    job.lease_token = None
+                    job.lease_expires_at = None
+                    job.error_log = f"NonRetryableTransportError: {result.error_message} ({result.error_code})"[:200]
+                    message.status = "failed"
+                    logger.error(
+                        "Permanent non-retryable failure for SmsOutboundJob %s (%s): %s",
+                        job.id,
+                        result.error_code,
+                        result.error_message,
+                    )
                 else:
                     raise RuntimeError(f"Transport send failure: {result.error_message} ({result.error_code})")
 

@@ -953,38 +953,6 @@ def test_webhook_hmac_tampered_payload_rejected(db_session, setup_chatwoot_data)
     assert exc_info2.value.status_code == 401
 
 
-def test_direct_carrier_routes_fail_closed_containment(client, db_session):
-    """Verify direct carrier webhook endpoints return HTTP 410 Gone and MobileMessageAdapter locks out."""
-    # 1. POST /api/sms/webhooks/{transport}/{public_id} returns 410 Gone
-    resp1 = client.post("/api/sms/webhooks/mobilemessage/acc-test-public-id")
-    assert resp1.status_code == 410
-    body1 = resp1.json()
-    msg1 = body1.get("error", {}).get("message") or body1.get("detail", "")
-    assert "permanently deactivated" in msg1 or "Chatwoot" in msg1
-
-    # 2. POST /api/sms/webhooks/incoming with direct carrier transport returns 410 Gone
-    resp2 = client.post(
-        "/api/sms/webhooks/incoming",
-        json={"transport_type": "mobilemessage", "account_public_id": "acc-123"},
-    )
-    assert resp2.status_code == 410
-
-    # 3. POST /api/sms/webhooks/{transport}/{public_id}/delivery returns 410 Gone
-    resp3 = client.post("/api/sms/webhooks/mobilemessage/acc-test-public-id/delivery")
-    assert resp3.status_code == 410
-
-    # 4. MobileMessageAdapter fail-closed lockout on send
-    adapter = MobileMessageAdapter()
-    dummy_acc = SmsAccount(public_id="acc-dummy", transport_type="mobilemessage")
-    cmd = OutboundSmsCommand(to="+61400000000", body="Test fail closed")
-
-    import asyncio
-    send_result = asyncio.run(adapter.send(dummy_acc, cmd))
-    assert send_result.status == "error"
-    assert send_result.error_code == "DIRECT_CARRIER_LOCKED_OUT"
-    assert "locked out" in send_result.error_message
-
-
 def test_generate_webhook_url_no_mandatory_secret():
     """Verify generate_webhook_url does not mandate embedding raw secrets in query parameters."""
     from app.services.sms.chatwoot_service import generate_webhook_url

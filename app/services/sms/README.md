@@ -7,8 +7,9 @@ This module houses the SMS/MMS conversational dialogue engine, transactional out
 ## 1. Purpose & Scope
 
 The SMS Assistant module owns:
-- Inbound carrier webhook intake with cryptographic signature verification and idempotent receipt logging.
-- Decommissioned legacy direct carrier routes (including ClickSend / `clicksend` / `click_send`) returning `HTTP 410 GONE`.
+- Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication.
+- Tenant-scoped direct SMS/MMS transports: `MobileMessageAdapter` (`mobilemessage`, SMS-only AU carrier) and `AndroidSmsGatewayAdapter` (`android_gateway`, SMS + MMS via self-hosted gateway) with fail-closed Fernet credential encryption (`settings.SECRET_KEY`).
+- Decommissioned legacy direct carrier routes (`telstra`, `twilio`, `sinch`, `direct`, `carrier`, `clicksend`, `click_send`) returning `HTTP 410 GONE`.
 - Secured Chatwoot webhook ingress accepting header-first authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free callback URLs.
 - Customer burst turn consolidation and debounce scheduling.
 - Review-first and safety-gated AI reply generation with tenant, provider, and SMS-account prompt/context isolation.
@@ -69,15 +70,16 @@ flowchart TD
 - [chatwoot_provisioning_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_provisioning_service.py): Automated idempotent multi-tenant pipeline provisioning Chatwoot accounts, provider inboxes, bindings, webhooks, and staff memberships.
 - [chatwoot_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_service.py): Bi-directional synchronization bridge linking conversations to Chatwoot contacts and messages; provides header-first webhook authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free `generate_webhook_url()`.
 - [curator_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/curator_service.py): Master Spec Autonomous Knowledge Curator Service processing learning events, managing supersession lifecycles, deriving canonical behavioural rules, and enforcing fail-closed safety boundaries.
-- [inbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/inbound_service.py): Webhook signature check, idempotency receipts, conversation resolution, and turn debouncing.
+- [inbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/inbound_service.py): Webhook signature check, non-`sms:received` event ignore handling, tenant self-sender loop protection, atomic savepoint idempotency receipts (`begin_nested()` + `IntegrityError`), conversation resolution, and turn debouncing.
 - [operations_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/operations_service.py): Tenant/account-scoped staff lifecycle transitions, structural audit events, draft selection, and sanitized timeline assembly.
 - [outbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbound_service.py): Transactional outbound message creation and outbox queuing.
-- [outbox_worker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbox_worker.py): Async background polling loop leasing pending outbound jobs and dispatching via transports; captures sanitized error summaries (`f"{type(ex).__name__}: {str(ex)[:200]}"`) to prevent database traceback persistence.
+- [outbox_worker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/outbox_worker.py): Async background polling loop leasing pending outbound jobs, forwarding `ai_metadata["attachments"]` to `OutboundSmsCommand`, failing closed immediately on non-retryable transport errors, and capturing sanitized error summaries (`f"{type(ex).__name__}: {str(ex)[:200]}"`).
 - [pii_scrubber.py](file:///F:/Projects/fastapi_bookings/app/services/sms/pii_scrubber.py): PII scrubbing and redaction utilities stripping phone numbers, emails, payment digits, and sensitive identifiers from SMS transcripts and curator inputs.
 - [prompt_builder.py](file:///F:/Projects/fastapi_bookings/app/services/sms/prompt_builder.py): Master Spec Unified Layered Prompt Builder compiling system safety, tenant policies, Style Lab traits, structured operational catalogs, curated knowledge, and situational modulation.
 - [rate_limit_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/rate_limit_service.py): Tenant- and account-scoped outbound/inbound SMS rate-limiting enforcement and quota window accounting.
-- [transports/mobilemessage.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/mobilemessage.py): ClickSend / MobileMessage HTTP carrier implementation; permanently locked out and deactivated (returns `DIRECT_CARRIER_LOCKED_OUT` and `HTTP 410 GONE` on webhook routes).
-- [transports/fake.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/fake.py): In-memory carrier mock for test isolation.
+- [transports/mobilemessage.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/mobilemessage.py): Tenant-scoped MobileMessage.com.au direct SMS-only transport (`POST https://api.mobilemessage.com.au/v1/messages`, HTTP Basic Auth, `Idempotency-Key`, fail-closed on MMS attachments or missing credentials, constant-time `webhook_secret` verification, and destination `to` validation).
+- [transports/android_gateway.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/android_gateway.py): Tenant-scoped `android-sms-gateway` direct SMS + MMS transport (`POST {base_url}/api/3rdparty/v1/message`, HTTP Basic Auth, deterministic UUIDv5 `id`, optional `simNumber` 1–3, fail-closed on HTTP errors and JSON `state == "failed"` / failed recipients, secret or HMAC-SHA256 `X-Signature` webhook verification, nested `payload` unwrapping, and clean ignore for non-`sms:received` events).
+- [transports/fake.py](file:///F:/Projects/fastapi_bookings/app/services/sms/transports/fake.py): In-memory simulator transport for offline test isolation.
 
 ---
 
@@ -144,10 +146,13 @@ Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_booking
 5. If an arrived client remains unacknowledged after 60 seconds, repeated structural chime alerts (`arrival.alert`) are enqueued into `outbox_events` and recorded in `sms_conversation_events`.
 6. Deduplication is strictly enforced by the unique outbox idempotency key `arrival-alert:{session_id}:{sequence}`, preventing duplicate staff alerts under concurrent or clustered polling.
 
-### 4.3b Ingress Security & Legacy Carrier Containment
-1. **Legacy Direct Carrier Deactivation**:
-   - Webhook endpoints `/api/sms/webhooks/{transport}/{public_id}`, `/api/sms/webhooks/incoming`, and delivery receipt endpoints permanently reject legacy direct carrier traffic (including `clicksend`, `click_send`, `mobilemessage`, `telstra`, `twilio`, `sinch`, `direct`, `carrier`) returning `HTTP 410 GONE`.
-   - All external carrier traffic must ingest through Chatwoot omnichannel inboxes.
+### 4.3b Ingress Security, Direct Transports & Legacy Carrier Containment
+1. **Tenant-Scoped Direct SMS/MMS Transports (`mobilemessage`, `android_gateway`)**:
+   - `SmsAccount.credentials` are encrypted at rest with Fernet derived from `settings.SECRET_KEY` and fail closed (`ValueError`) on missing keys, encryption errors, or corrupted ciphertext.
+   - `POST /api/sms/webhooks/{transport_type}/{account_public_id}` and `/delivery` accept `mobilemessage` and `android_gateway` webhooks after mandatory constant-time secret (or `X-Signature` HMAC-SHA256) verification.
+   - `POST /api/sms/webhooks/incoming` restricts omitted `account_public_id` lookups strictly to `"simulator"` accounts and never falls back to live tenant carrier accounts.
+2. **Legacy Direct Carrier Deactivation**:
+   - Webhook endpoints `/api/sms/webhooks/{transport}/{public_id}`, `/api/sms/webhooks/incoming`, and delivery receipt endpoints permanently reject decommissioned legacy carrier traffic (`clicksend`, `click_send`, `telstra`, `twilio`, `sinch`, `direct`, `carrier`) returning `HTTP 410 GONE`.
 2. **Chatwoot Webhook Authentication Hardening**:
    - Webhook intake at `/api/sms/chatwoot/webhook` enforces header-based authentication: `X-Chatwoot-Token`, `Authorization` (`Bearer <token>`), or `X-Chatwoot-Signature` (HMAC-SHA256 with 300-second replay window).
    - Passing secret tokens in query parameters (`?token=...`) is deprecated; requests trigger explicit deprecation warnings and are contained.
@@ -325,7 +330,7 @@ FastAPI Bookings configures Chatwoot's native engine per tenant industry without
 - **Carrier Inbound Retries**: Some carriers retry webhooks if processing exceeds 3000ms. Because signature check and DB insert are sub-50ms and AI generation is asynchronous, timeouts are prevented.
 - **Chatwoot Outage Resiliency**: If Chatwoot API experiences downtime, inbound SMS processing continues unhindered; Chatwoot sync jobs back off exponentially.
 - **Chatwoot Token Query Param Deprecation**: Query param token fallback `?token=...` on `/api/sms/chatwoot/webhook` is deprecated and emits runtime warnings; integrations should migrate to `X-Chatwoot-Token`, `Authorization`, or `X-Chatwoot-Signature` headers.
-- **Legacy Carrier Lockout**: Legacy carrier webhooks (`clicksend`, `click_send`, `mobilemessage`, `telstra`, `twilio`, `sinch`, `direct`, `carrier`) permanently return `HTTP 410 GONE`.
+- **Legacy Carrier Lockout**: Decommissioned legacy carrier webhooks (`clicksend`, `click_send`, `telstra`, `twilio`, `sinch`, `direct`, `carrier`) permanently return `HTTP 410 GONE`. Active direct transports are `mobilemessage` (SMS-only) and `android_gateway` (SMS + MMS).
 - **Migration blocker**: the `is_pinned`, `is_blocked`, and `ai_enabled` conversation columns currently lack a committed migration. A migration must be added only after the concurrent migration branch is reconciled to one clean Alembic head. This slice is not deployable before that migration lands.
 - **Concurrency hardening pending migration**: application-level manual-send and draft-approval checks are idempotent for repeated requests, but database uniqueness for scoped `client_request_id` and one outbound job per message must be added by the migration owner to close concurrent races.
 - **Deferred inbox enrichment**: persisted priority, SLA/due-at, escalation owner, booking/arrival summary fields and CSV reporting are not part of this slice and require an approved data/API contract.
@@ -336,6 +341,9 @@ FastAPI Bookings configures Chatwoot's native engine per tenant industry without
 
 Run the SMS test suite:
 ```powershell
+# 0. Test tenant-scoped direct SMS/MMS transports (MobileMessage + Android SMS Gateway)
+.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v
+
 # 1. Test SMS chatwoot, arrivals, bootcamp, and webhook 410 containment (WP3 Suite)
 python -m pytest tests/test_sms_chatwoot.py tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/test_sms_webhooks.py -v
 

@@ -3,10 +3,12 @@ import logging
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Tuple
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi import Request, HTTPException
 
 from .transports import get_transport_adapter
+from .transports.base import IgnoredWebhookEvent
 from ...models.sms_account import SmsAccount
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
@@ -41,24 +43,65 @@ async def process_inbound_webhook(
     await adapter.verify_webhook(request, account)
 
     # 3. Parse and normalize
-    norm_msg = await adapter.parse_inbound(request, account)
+    try:
+        norm_msg = await adapter.parse_inbound(request, account)
+    except IgnoredWebhookEvent as ignored:
+        logger.info("Ignoring non-inbound SMS webhook event=%s for account_id=%s.", ignored.event, account.id)
+        return {
+            "status": "ignored",
+            "event": ignored.event,
+        }
     
     if not norm_msg.sender:
         logger.warning("Inbound SMS rejected: Customer phone number is invalid or cannot be normalized.")
         raise HTTPException(status_code=422, detail="Customer phone number format is invalid.")
 
-    # 4. Idempotency Check using Inbound Receipts
+    # 3b. Self-sender loop protection (ignore inbound messages from our own tenant SMS lines)
+    own_addresses = set()
+    if account.sender_address:
+        norm_own = adapter.normalise_address(account.sender_address)
+        if norm_own:
+            own_addresses.add(norm_own)
+    tenant_accounts = (
+        db.query(SmsAccount.sender_address)
+        .filter(
+            SmsAccount.tenant_id == account.tenant_id,
+            SmsAccount.is_enabled == True,
+        )
+        .all()
+    )
+    for (addr,) in tenant_accounts:
+        if addr:
+            norm_addr = adapter.normalise_address(addr)
+            if norm_addr:
+                own_addresses.add(norm_addr)
+
+    if norm_msg.sender in own_addresses:
+        logger.warning(
+            "Inbound SMS ignored by self-sender loop guard for account_id=%s tenant_id=%s.",
+            account.id,
+            account.tenant_id,
+        )
+        return {
+            "status": "ignored",
+            "reason": "self_sender_loop_guard",
+        }
+
+    # 4. Atomic Idempotency Check using Inbound Receipts (savepoint + IntegrityError)
     receipt_key = hashlib.sha256(
         f"{account.id}:{norm_msg.event_key}".encode("utf-8")
     ).hexdigest()
-    existing_receipt = db.query(SmsInboundReceipt).filter(
-        SmsInboundReceipt.sms_account_id == account.id,
-        SmsInboundReceipt.event_key == receipt_key,
-    ).first()
-    
-    if existing_receipt:
-        logger.info("Duplicate inbound event was deduplicated.")
-        # Resolve conversation to return correct status
+    try:
+        with db.begin_nested():
+            receipt = SmsInboundReceipt(
+                sms_account_id=account.id,
+                event_key=receipt_key,
+                raw_payload=None,
+            )
+            db.add(receipt)
+            db.flush()
+    except IntegrityError:
+        logger.info("Duplicate inbound event was deduplicated atomically.")
         conversation = db.query(SmsConversation).filter(
             SmsConversation.sms_account_id == account.id,
             SmsConversation.customer_address == norm_msg.sender
@@ -128,13 +171,7 @@ async def process_inbound_webhook(
         db.add(conversation)
         db.flush()  # populate conversation.id
 
-    # 6. Save receipt, message, and update conversation
-    receipt = SmsInboundReceipt(
-        sms_account_id=account.id,
-        event_key=receipt_key,
-        raw_payload=None,
-    )
-    db.add(receipt)
+    # 6. Save message and update conversation (receipt already inserted atomically in step 4)
 
     # Determine unique turn identifier for grouping bursts
     # If the last message was inbound and within 5 seconds, reuse its turn ref, otherwise new turn ref

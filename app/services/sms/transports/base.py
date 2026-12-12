@@ -32,10 +32,23 @@ class NormalizedInboundMessage(BaseModel):
     raw_payload: str = Field(description="JSON serialized raw payload for retention")
 
 
+class IgnoredWebhookEvent(Exception):
+    """Raised when a verified webhook event is intentionally not an inbound SMS message."""
+
+    def __init__(self, event: str, detail: Optional[str] = None):
+        self.event = event
+        self.detail = detail or f"Ignored non-inbound webhook event: {event}"
+        super().__init__(self.detail)
+
+
 class OutboundSmsCommand(BaseModel):
     to: str = Field(description="Target destination E.164 phone number")
     body: str = Field(description="Message content")
     idempotency_key: Optional[str] = Field(None, description="Idempotency key for delivery retry safety")
+    attachments: List[Dict[str, str]] = Field(
+        default_factory=list,
+        description="Optional MMS attachments as dicts: {contentType, name, data (base64)}",
+    )
 
 
 class TransportSendResult(BaseModel):
@@ -44,6 +57,11 @@ class TransportSendResult(BaseModel):
     error_code: Optional[str] = Field(None, description="Error code if send failed")
     error_message: Optional[str] = Field(None, description="Error message description")
     raw_response: Optional[str] = Field(None, description="Raw provider response body")
+    retryable: bool = Field(default=True, description="Whether a failed send may be retried")
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "success"
 
 
 class DeliveryUpdate(BaseModel):

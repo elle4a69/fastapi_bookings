@@ -39,7 +39,7 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/services/resident_agent/` | Autonomous Resident Sentinel | `__init__.py`, `alert_dispatcher.py`, `code_auditor.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/resident_agent/README.md) |
 | `app/services/routing/` | Routing & Geospatial Engine | `travel_service.py`, `geocoding.py`, `distance_calculator.py` | `python -m pytest tests/test_distance_calculat...` | **Compliant (Rule 10)** | [README.md](app/services/routing/README.md) |
 | `app/services/scheduling/` | Scheduling & Slot Allocation | `calcom_adapter.py`, `slot_allocation_service.py`, `scheduling_service.py` | `pytest tests/test_concurrency.py -v` | **Compliant (Rule 10)** | [README.md](app/services/scheduling/README.md) |
-| `app/services/sms/` | Autonomous SMS Dialogue Engine | `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py` | `python -m pytest tests/test_sms_chatwoot.py t...` | **Compliant (Rule 10)** | [README.md](app/services/sms/README.md) |
+| `app/services/sms/` | Autonomous SMS Dialogue Engine | `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/sms/README.md) |
 | `docs/architecture/` | Documentation & Architecture Catalog | `ADR_CODEX_SUPERVISOR_V2_FACADE.md`, `CCC_SUPERVISOR_UI_FOUNDATION_SPEC.md`, `CCC_SUPERVISOR_UI_FOUNDATION_REVIEW.md` | `.\.venv\Scripts\python.exe -m pytest codex-co...` | **Compliant (Rule 10)** | [README.md](docs/architecture/README.md) |
 | `docs/audits/` | Documentation & Architecture Catalog | `SYSTEM_AUDIT_REPORT.md` | `python scripts/verify_living_docs.py` | **Compliant (Rule 10)** | [README.md](docs/audits/README.md) |
 | `docs/` | Documentation & Architecture Catalog | `ARCHITECTURE.md`, `ADR_CODEX_SUPERVISOR_V2_FACADE.md`, `MODULE_INDEX.md` | `python scripts/verify_living_docs.py` | **Compliant (Rule 10)** | [README.md](docs/README.md) |
@@ -138,9 +138,9 @@ The `app/services/resident_agent/` module provides persistent, autonomous codeba
 ### 3.6 Autonomous SMS Dialogue Engine
 
 #### [SMS Assistant & Autonomous Dialogue Engine](app/services/sms/README.md) (`app/services/sms`)
-The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification and idempotent receipt logging. - Decommissioned legacy direct carrier routes (including ClickSend / `clicksend` / `click_send`) returning `HTTP...
+The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication. - Tenant-scoped direct SMS/MMS transp...
 - **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `chatwoot_industry_service.py`, `chatwoot_provisioning_service.py`, `chatwoot_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`
-- **Verification**: `python -m pytest tests/test_sms_chatwoot.py tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/test_sms_webhooks.py -v`
+- **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
 ### 3.7 Business Assistant Foundation
@@ -471,4 +471,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 04:18:40Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 04:51:25Z by `scripts/index_living_docs.py`.*

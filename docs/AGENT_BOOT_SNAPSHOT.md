@@ -20,7 +20,7 @@ fastapi_bookings/
 │       ├── resident_agent/    # Autonomous Resident Sentinel [.venv\Scripts\python.exe -m pytest tests/test_r...]
 │       ├── routing/           # Routing & Geospatial [python -m pytest tests/test_distance_calculator...]
 │       ├── scheduling/        # Scheduling & Slot Allocation [pytest tests/test_concurrency.py -v]
-│       └── sms/               # SMS Autonomous Engine [python -m pytest tests/test_sms_chatwoot.py tes...]
+│       └── sms/               # SMS Autonomous Engine [.\.venv\Scripts\python.exe -m pytest tests/test...]
 ├── frontend/                  # React/Vite SPA [npm test]
 │   └── src/pages/admin/       # Admin Management Pages
 │       ├── finance/           # Finance & Invoicing [npm run build]
@@ -36,4 +36,4 @@ fastapi_bookings/
 - **Known Debt/Issues**: `python scripts/query_docs.py --known-issues`
 - **Rule 10 Gate**: `python scripts/verify_living_docs.py`
 
-*Generated automatically on 2026-12-12 04:18:40Z by scripts/index_living_docs.py*
+*Generated automatically on 2026-12-12 04:51:25Z by scripts/index_living_docs.py*

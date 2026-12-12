@@ -1,8 +1,27 @@
+import base64
 from datetime import datetime, timezone
+import hashlib
+import json
+import logging
 import uuid
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import Boolean, Column, DateTime, Integer, String, ForeignKey, Text, JSON
 from sqlalchemy.orm import relationship
+from ..core.config import settings
 from ..db.database import Base
+
+logger = logging.getLogger(__name__)
+
+
+def _get_credentials_fernet() -> Fernet:
+    """Derive a Fernet cipher from settings.SECRET_KEY, failing closed if unconfigured."""
+    secret = (settings.SECRET_KEY or "").strip()
+    if not secret:
+        raise ValueError("SECRET_KEY must be configured to encrypt or decrypt SMS account credentials.")
+    key_bytes = hashlib.sha256(secret.encode("utf-8")).digest()
+    fernet_key = base64.urlsafe_b64encode(key_bytes)
+    return Fernet(fernet_key)
+
 
 class SmsAccount(Base):
     __tablename__ = "sms_accounts"
@@ -11,7 +30,7 @@ class SmsAccount(Base):
     public_id = Column(String, unique=True, index=True, default=lambda: str(uuid.uuid4()), nullable=False)
     tenant_id = Column(Integer, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
     provider_id = Column(Integer, ForeignKey("providers.id", ondelete="CASCADE"), nullable=False, index=True)
-    transport_type = Column(String, nullable=False)  # 'simulator', 'mobilemessage'
+    transport_type = Column(String, nullable=False)  # 'simulator', 'mobilemessage', 'android_gateway'
     display_name = Column(String, nullable=False)
     sender_address = Column(String, nullable=False)  # E.164 phone number
     _credentials = Column("credentials", JSON, nullable=True)  # Mapped database column
@@ -19,54 +38,43 @@ class SmsAccount(Base):
 
     @property
     def credentials(self) -> dict:
-        """Decrypts and returns credentials from the database JSON field."""
+        """Decrypts and returns credentials from the database JSON field. Fails closed on errors."""
         if not self._credentials:
             return {}
         if isinstance(self._credentials, dict) and "encrypted_data" in self._credentials:
+            fernet = _get_credentials_fernet()
+            encrypted_str = self._credentials["encrypted_data"]
+            if not isinstance(encrypted_str, str) or not encrypted_str:
+                raise ValueError(f"Corrupted encrypted credentials payload for SmsAccount {self.id}.")
             try:
-                import os
-                import base64
-                import hashlib
-                import json
-                from cryptography.fernet import Fernet
-                
-                secret = os.getenv("SECRET_KEY") or "fallback-default-secret-key-change-me"
-                key_bytes = hashlib.sha256(secret.encode("utf-8")).digest()
-                fernet_key = base64.urlsafe_b64encode(key_bytes)
-                f = Fernet(fernet_key)
-                
-                encrypted_str = self._credentials["encrypted_data"]
-                decrypted_bytes = f.decrypt(encrypted_str.encode("utf-8"))
-                return json.loads(decrypted_bytes.decode("utf-8"))
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).error(f"Failed to decrypt credentials for SmsAccount {self.id}: {e}")
-                return {}
-        return self._credentials if isinstance(self._credentials, dict) else {}
+                decrypted_bytes = fernet.decrypt(encrypted_str.encode("utf-8"))
+                decoded = json.loads(decrypted_bytes.decode("utf-8"))
+            except (InvalidToken, ValueError, TypeError) as exc:
+                logger.error("Failed to decrypt credentials for SmsAccount %s.", self.id)
+                raise ValueError(f"Failed to decrypt credentials for SmsAccount {self.id}.") from exc
+            if not isinstance(decoded, dict):
+                raise ValueError(f"Decrypted credentials for SmsAccount {self.id} must be a JSON object.")
+            return decoded
+        if isinstance(self._credentials, dict):
+            return dict(self._credentials)
+        raise ValueError(f"Invalid stored credentials format for SmsAccount {self.id}.")
 
     @credentials.setter
     def credentials(self, value: dict):
-        """Encrypts credentials before storing them in the database JSON field."""
-        if not value:
+        """Encrypts credentials before storing them in the database JSON field. Fails closed on errors."""
+        if value is None or value == {}:
             self._credentials = {}
             return
+        if not isinstance(value, dict):
+            raise ValueError("SMS account credentials must be a dictionary.")
+        fernet = _get_credentials_fernet()
         try:
-            import os
-            import base64
-            import hashlib
-            import json
-            from cryptography.fernet import Fernet
-            
-            secret = os.getenv("SECRET_KEY") or "fallback-default-secret-key-change-me"
-            key_bytes = hashlib.sha256(secret.encode("utf-8")).digest()
-            fernet_key = base64.urlsafe_b64encode(key_bytes)
-            f = Fernet(fernet_key)
-            
             serialized = json.dumps(value)
-            encrypted_str = f.encrypt(serialized.encode("utf-8")).decode("utf-8")
-            self._credentials = {"encrypted_data": encrypted_str}
-        except Exception:
-            self._credentials = value
+            encrypted_str = fernet.encrypt(serialized.encode("utf-8")).decode("utf-8")
+        except Exception as exc:
+            logger.error("Failed to encrypt credentials for SmsAccount %s.", self.id)
+            raise ValueError(f"Failed to encrypt credentials for SmsAccount {self.id}.") from exc
+        self._credentials = {"encrypted_data": encrypted_str}
     
     # Autoresponder config
     autoresponder_enabled = Column(Boolean, default=False, nullable=False)

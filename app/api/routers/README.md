@@ -123,14 +123,14 @@ graph TD
 
 #### SMS, Chatwoot, Omnichannel Messaging & AI Assistants
 - [conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/conversations.py): Channel-neutral omnichannel conversations API router.
-- [sms_accounts.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_accounts.py): Tenant SMS account/line CRUD and credential management routes.
+- [sms_accounts.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_accounts.py): Tenant SMS account/line CRUD, transport validation (`simulator`, `mobilemessage`, `android_gateway`), Fernet-encrypted credential persistence, `webhook_secret` redaction, and partial-update secret preservation.
 - [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations.
 - [sms_bootcamp.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_bootcamp.py): SMS Assistant UI Bootcamp simulation runs and isolated settings router.
 - [sms_chatwoot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_chatwoot.py): Canonical Chatwoot mirror webhook intake, provider-scoped `SmsChatwootBinding` CRUD, token/secret masking, 1-to-1 tenant mapping, and automated provisioning trigger.
 - [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation threads, draft moderation queue, lifecycle controls, takeover toggles, and quick tools management (fail-closed on AI/provider errors; no synthetic replies).
 - [sms_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_curator.py): Autonomous Knowledge Curator operations, proposal review, and memory management router.
 - [sms_settings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_settings.py): SMS assistant settings, prompt profiles, and knowledge proposal resolution routes.
-- [sms_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_webhooks.py): Inbound webhook receiver (enforces HTTP 410 GONE containment for decommissioned direct carriers).
+- [sms_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_webhooks.py): Inbound & delivery-receipt webhook receiver for tenant-scoped `mobilemessage`, `android_gateway`, and `simulator` accounts (restricts omitted `account_public_id` on `/incoming` to `simulator` only; returns `HTTP 410 GONE` for decommissioned legacy carriers `telstra`, `twilio`, `sinch`, `direct`, `carrier`, `clicksend`, `click_send`).
 - [chatwoot_agentbot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/chatwoot_agentbot.py): Chatwoot AgentBot webhook integration with mirror-bound inbox de-confliction.
 - [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio 10-tier policy management, style examples, simulation sandbox, dataset importer, and evaluation suite (fail-closed on LLM/provider failures).
 - [assistant_studio_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio_curator.py): Assistant Studio curator proposal review and knowledge governance routes.
@@ -286,6 +286,9 @@ pytest tests/test_voice_transport_toggle.py tests/test_auth_deactivated_and_conf
 
 # 11. Test Fail-Closed Diagnostics, Public Clients, CCC Bridge & Billing Portal Contracts (WP5-B)
 pytest tests/test_wp5_fail_closed.py tests/test_ccc_bridge.py tests/test_audit_fixes.py tests/test_wp4_ux_api_contract.py -v
+
+# 12. Test Tenant-Scoped Direct SMS/MMS Transports & Webhook Hardening
+pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v
 ```
 
 ---

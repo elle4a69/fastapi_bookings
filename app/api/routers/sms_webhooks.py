@@ -9,13 +9,13 @@ from ...models.sms_message import SmsMessage
 from ...models.sms_receipt import SmsDeliveryReceipt
 from ...services.sms.inbound_service import process_inbound_webhook
 from ...services.sms.transports import get_transport_adapter
+from ...services.sms.transports.base import IgnoredWebhookEvent
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sms/webhooks", tags=["sms-webhooks"])
 
 LEGACY_CARRIER_TRANSPORTS = {
-    "mobilemessage",
     "telstra",
     "twilio",
     "sinch",
@@ -36,21 +36,33 @@ async def inbound_webhook_generic(
     except Exception:
         data = {}
 
-    transport_type = data.get("transport_type", "simulator")
+    transport_type = (data.get("transport_type") or "simulator").strip().lower()
     account_public_id = data.get("account_public_id")
-    
-    if not account_public_id:
-        account = db.query(SmsAccount).filter(SmsAccount.is_enabled == True).first()
-        if not account:
-            raise HTTPException(status_code=400, detail="No active SMS account found.")
-        account_public_id = account.public_id
-        transport_type = account.transport_type
 
-    if (transport_type or "").lower() in LEGACY_CARRIER_TRANSPORTS:
+    if transport_type in LEGACY_CARRIER_TRANSPORTS:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
             detail="Legacy direct carrier webhook routes are permanently deactivated. All carrier traffic must route through Chatwoot omnichannel inboxes.",
         )
+
+    if not account_public_id:
+        if transport_type != "simulator":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="account_public_id is required for non-simulator transports.",
+            )
+        account = (
+            db.query(SmsAccount)
+            .filter(
+                SmsAccount.is_enabled == True,
+                SmsAccount.transport_type == "simulator",
+            )
+            .first()
+        )
+        if not account:
+            raise HTTPException(status_code=400, detail="No active simulator SMS account found.")
+        account_public_id = account.public_id
+        transport_type = account.transport_type
 
     return await process_inbound_webhook(
         db=db,
@@ -81,6 +93,8 @@ async def inbound_webhook(
             request=request
         )
         return result
+    except IgnoredWebhookEvent as ignored:
+        return {"status": "ignored", "event": ignored.event}
     except HTTPException as he:
         raise he
     except Exception as e:

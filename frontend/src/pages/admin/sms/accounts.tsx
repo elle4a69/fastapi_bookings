@@ -51,6 +51,8 @@ export default function SmsAccountsTab() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [simNumber, setSimNumber] = useState("");
 
   useEffect(() => {
     loadData();
@@ -87,6 +89,8 @@ export default function SmsAccountsTab() {
     setUsername("");
     setPassword("");
     setWebhookSecret("");
+    setBaseUrl("");
+    setSimNumber("");
     setDialogOpen(true);
   };
 
@@ -106,6 +110,8 @@ export default function SmsAccountsTab() {
     setUsername("");
     setPassword("");
     setWebhookSecret("");
+    setBaseUrl("");
+    setSimNumber("");
     setDialogOpen(true);
   };
 
@@ -115,10 +121,21 @@ export default function SmsAccountsTab() {
       return;
     }
 
-    const credentials: any = {};
+    const credentials: Record<string, string | number> = {};
     if (username) credentials.username = username;
     if (password) credentials.password = password;
     if (webhookSecret) credentials.webhook_secret = webhookSecret;
+    if (transportType === "android_gateway") {
+      if (baseUrl.trim()) credentials.base_url = baseUrl.trim();
+      if (simNumber.trim()) {
+        const parsedSim = Number(simNumber.trim());
+        if (!Number.isInteger(parsedSim) || parsedSim < 1 || parsedSim > 3) {
+          toast.error("SIM slot number must be 1, 2, or 3.");
+          return;
+        }
+        credentials.sim_number = parsedSim;
+      }
+    }
 
     const payload = {
       display_name: displayName,
@@ -165,7 +182,7 @@ export default function SmsAccountsTab() {
       <div className="flex justify-between items-center">
         <div>
           <h2 className="text-xl font-bold tracking-tight">SMS Accounts / Lines</h2>
-          <p className="text-muted-foreground text-xs">Configure phone lines and assign transport adapters (Simulator, MobileMessage).</p>
+          <p className="text-muted-foreground text-xs">Configure phone lines and assign transport adapters (Simulator, MobileMessage, Android SMS Gateway).</p>
         </div>
         <Button size="sm" onClick={handleOpenCreate}>
           <Plus className="w-4 h-4 mr-2" /> Add SMS Line
@@ -287,29 +304,55 @@ export default function SmsAccountsTab() {
                   <SelectContent>
                     <SelectItem value="simulator">Simulator (Fake)</SelectItem>
                     <SelectItem value="mobilemessage">MobileMessage (Live AU)</SelectItem>
+                    <SelectItem value="android_gateway">Android SMS Gateway</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
             </div>
 
-            <Card className="p-3 border space-y-3">
-              <h4 className="font-semibold text-sm">Transport Credentials</h4>
-              <p className="text-muted-foreground text-[10px] leading-tight">Secure values stored at rest. Enter new credentials only to replace current settings.</p>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <Label>Username / API Key</Label>
-                  <Input placeholder="username" value={username} onChange={e => setUsername(e.target.value)} />
+            {transportType !== "simulator" && (
+              <Card className="p-3 border space-y-3">
+                <h4 className="font-semibold text-sm">Transport Credentials</h4>
+                <p className="text-muted-foreground text-[10px] leading-tight">Secure values stored encrypted at rest. Enter new credentials only to replace current settings.</p>
+                {transportType === "android_gateway" && (
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="col-span-2 space-y-1">
+                      <Label>Gateway Base URL</Label>
+                      <Input
+                        placeholder="https://sms-gateway.example.com"
+                        value={baseUrl}
+                        onChange={e => setBaseUrl(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label>SIM Slot (1–3)</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={3}
+                        placeholder="1"
+                        value={simNumber}
+                        onChange={e => setSimNumber(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label>Username / API Key</Label>
+                    <Input placeholder="username" value={username} onChange={e => setUsername(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label>Password / Secret</Label>
+                    <Input type="password" placeholder="••••••••" value={password} onChange={e => setPassword(e.target.value)} />
+                  </div>
                 </div>
                 <div className="space-y-1">
-                  <Label>Password / Secret</Label>
-                  <Input type="password" placeholder="••••••••" value={password} onChange={e => setPassword(e.target.value)} />
+                  <Label>Webhook Auth Token / Secret</Label>
+                  <Input type="password" placeholder="shared-secret" value={webhookSecret} onChange={e => setWebhookSecret(e.target.value)} />
                 </div>
-              </div>
-              <div className="space-y-1">
-                <Label>Webhook Auth Token / Secret</Label>
-                <Input placeholder="shared-secret" value={webhookSecret} onChange={e => setWebhookSecret(e.target.value)} />
-              </div>
-            </Card>
+              </Card>
+            )}
 
             <div className="flex items-center justify-between">
               <div className="flex flex-col gap-0.5">

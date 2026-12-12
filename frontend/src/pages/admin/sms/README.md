@@ -18,7 +18,7 @@ Key responsibilities:
 ### Directory Layout
 ```
 frontend/src/pages/admin/sms/
-├── accounts.tsx                # SMS provider accounts (Twilio / Telnyx line setup)
+├── accounts.tsx                # Tenant SMS lines & transport adapters (Simulator, MobileMessage, Android SMS Gateway)
 ├── agent-console-tab.tsx       # Honest unavailable-state notice; no coding-worker controls or generated activity
 ├── arrivals-tab.tsx            # Customer arrivals monitoring & acknowledgement board
 ├── assistant-bootcamp-page.tsx # Dedicated Bootcamp workspace (3-pane layout, style lab, 12 personas)
@@ -79,7 +79,7 @@ frontend/src/pages/admin/sms/
 ## Setup, Configuration & Dependencies
 
 ### External Integrations
-- **SMS Gateways**: Twilio / Telnyx numbers registered under `/admin/sms-assistant` (`SMS Lines` tab).
+- **SMS Gateways**: Tenant-scoped `simulator`, `mobilemessage` (SMS-only AU), and `android_gateway` (SMS + MMS with `base_url`, optional `sim_number` 1–3, `username`, `password`, and `webhook_secret`) lines registered under `/admin/sms-assistant` (`SMS Lines` tab). Credentials are stored Fernet-encrypted server-side and never returned in plaintext.
 - **Chatwoot Messaging**: [`chatwoot.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/chatwoot.tsx) manages staff-visible configuration and status. Credentials remain server-side; raw tokens and webhook secrets must never be returned to the frontend. Enforces Same-Tenancy Binding Security Lockdown: bindings are locked to `tenant.chatwoot_account_id` (indicated via 🔒 Account header badge and modal notice), manual Account ID/URL/Token inputs are removed from creation dialogs, 1-click Auto-Provisioning triggers automated inbox/binding synchronization (`POST /api/admin/sms/chatwoot/provision`), and manual overrides within the same tenancy remain fully supported (Provider selector, Inbox ID input, and Enable switch).
 
 ### Backend Endpoints
