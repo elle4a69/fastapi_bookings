@@ -115,7 +115,7 @@ The `app/engine/` package implements the multi-tenant LangGraph dialogue state m
 #### [Assistant Service: Prompt Architecture, Variable Engine & Live Tool Framework](app/services/assistant/README.md) (`app/services/assistant`)
 The `app/services/assistant` package delivers the core intelligence, prompt orchestration, variable resolution, and server-enforced tool execution layer for FastAPI Bookings' conversational platform....
 - **Key Files**: `__init__.py`, `runtime_context.py`, `runtime_service.py`, `variable_registry.py`, `prompt_policy.py`, `tools.py`
-- **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_assistant_tools_and_prompts.py tests/test_bootcamp_style_and_tool_audit.py -v`
+- **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_assistant_tools_and_prompts.py tests/test_bootcamp_style_and_tool_audit.py tests/test_sms_conversational_booking.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
 ### 3.4 Automated Test Suites
@@ -174,7 +174,7 @@ The **Channel-Neutral Messaging Module** introduces an omnichannel domain model 
 
 #### [Booking Domain Service & Dynamic Itinerary Engine](app/services/booking/README.md) (`app/services/booking`)
 The `app.services.booking` module is the authoritative domain engine for: - **5-Segment Operational Window Engine**: Calculating exact operational boundaries for in-call and out-call appointments:   `[Inbound Operational Travel] -> [Pre-Buffer] -> [C...
-- **Key Files**: `__init__.py`, `operational_window.py`, `availability_service.py`, `slot_allocation_service.py`, `itinerary_service.py`
+- **Key Files**: `__init__.py`, `operational_window.py`, `availability_service.py`, `slot_allocation_service.py`, `itinerary_service.py`, `conversational_booking_service.py`
 - **Verification**: `py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
@@ -462,4 +462,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 05:13:12Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 07:50:03Z by `scripts/index_living_docs.py`.*

@@ -9,7 +9,7 @@ The `app/services/assistant` package delivers the core intelligence, prompt orch
 - **Central Variable Registry (`variable_registry.py`)**: Secure, tenant-isolated interpolation of runtime, database, and system variables (`{{business_name}}`, `{{provider_name}}`, `{{location_name}}`, `{{location_address}}`, `{{channel}}`, `{{current_date}}`, `{{current_time}}`, `{{booking_link}}`) into prompt templates with graceful failure modes for unknown variables.
 - **10-Tier Precedence Hierarchy Engine (`prompt_policy.py`)**: Strict assembly order enforcing platform safety and empirical tool ground truth above provider styles, curated memories, or untrusted customer inputs.
 - **Shared Base Assistant Policy (`Default Agent Policy v1`)**: Canonical five-phase guided booking dialogue (Greeting & Discovery -> Location & Fulfillment -> Slot Exploration -> Reservation -> Escalation).
-- **Server-Enforced Live Tool Framework (`tools.py`)**: Allowlist execution engine for 5 read-only live tools (`check_availability`, `quote_travel`, `service_lookup`, `provider_lookup`, `address_validation`) that forcibly binds tenant and provider scoping server-side, preventing LLM parameter spoofing or cross-tenant data leakage.
+- **Server-Enforced Live Tool Framework (`tools.py`)**: Allowlist execution engine for 5 read-only live tools (`check_availability`, `quote_travel`, `service_lookup`, `provider_lookup`, `address_validation`) plus the gated Stage 1 proposal tool (`propose_booking`, exposed only when `allow_booking_mutations=True`, `is_simulation=False`, `channel_type=="sms"`, `conversation_id`, and `provider_id` are server-bound; `confirm_booking` is never exposed to the LLM). Forcibly strips scoping keys (`tenant_id`, `tenant`, `provider_id`, `provider`, `conversation_id`, `client_id`, `sms_account_id`, `customer_phone`, `idempotency_key`) server-side to prevent parameter spoofing or cross-tenant leakage.
 
 ### What it Deliberately Avoids:
 - Direct mutation of bookings or payments without prior verification or operator confirmation.
@@ -53,9 +53,10 @@ Prompts are assembled in strict descending order of authority:
 
 ## 3. Setup, Configuration & Dependencies
 
-- **Database Models**: Integrates with `Tenant`, `Provider`, `Location`, `Service`, and `CuratedMemory`.
+- **Database Models**: Integrates with `Tenant`, `Provider`, `Location`, `Service`, `CuratedMemory`, and `SmsBookingProposal`.
 - **Domain Services**:
   - `app/services/booking/availability_service.py` (5-segment operational window availability calculation).
+  - `app/services/booking/conversational_booking_service.py` (Stage 1 `propose_sms_booking` and Stage 2 atomic `confirm_sms_booking_proposal`).
   - `app/services/routing/travel_service.py` (dual-route chargeable and operational transit calculations).
   - `app/services/routing/geocoding.py` (local Australian postcode DB and centroid resolution).
 - **Python / Dependencies**:
@@ -145,8 +146,9 @@ result = AssistantRuntimeService.execute_turn(
 ## 5. Data Safety & Isolation
 
 1. **Server-Enforced Scoping**:
-   - In `AssistantToolEngine.execute_tool`, any `tenant_id`, `tenant`, `provider_id`, or `provider` keys in the arguments dictionary are stripped immediately.
-   - Authoritative scoping is bound directly from `RuntimeContext.tenant_id` and `RuntimeContext.provider_id`.
+   - In `AssistantToolEngine.execute_tool`, any `tenant_id`, `tenant`, `provider_id`, `provider`, `conversation_id`, `client_id`, `sms_account_id`, `customer_phone`, or `idempotency_key` keys in the arguments dictionary are stripped immediately.
+   - Authoritative scoping is bound directly from `RuntimeContext.tenant_id`, `RuntimeContext.provider_id`, `RuntimeContext.conversation_id`, and `RuntimeContext.channel_account_id`.
+   - `propose_booking` is disabled in simulation mode (`is_simulation=True`) and non-SMS channels; `confirm_booking` is never registered as an LLM tool.
 2. **Fail-Closed Cross-Tenant Queries**:
    - If an LLM attempts to look up a service ID or location ID belonging to a different tenant, the database filter enforces `tenant_id == context.tenant_id`, causing the lookup to return not found / unauthorized.
 3. **Prompt Injection Defense**:
@@ -174,5 +176,5 @@ result = AssistantRuntimeService.execute_turn(
 To run the complete test suite for assistant tools, variables, prompt assembly, and unified runtime:
 
 ```bash
-.venv\Scripts\python.exe -m pytest tests/test_assistant_tools_and_prompts.py tests/test_bootcamp_style_and_tool_audit.py -v
+.venv\Scripts\python.exe -m pytest tests/test_assistant_tools_and_prompts.py tests/test_bootcamp_style_and_tool_audit.py tests/test_sms_conversational_booking.py -v
 ```

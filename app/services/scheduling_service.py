@@ -321,6 +321,7 @@ def compute_availability(
                 db.query(ReservedTime)
                 .filter(
                     ReservedTime.tenant_id == prov.tenant_id,
+                    ReservedTime.status == "reserved",
                     ReservedTime.end_time > working_start,
                     ReservedTime.start_time < working_end,
                     res_cond,

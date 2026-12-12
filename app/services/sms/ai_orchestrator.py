@@ -16,6 +16,15 @@ from ...models.service import Service
 from ...models.sms_bootcamp import SmsBootcampSettings
 from .prompt_builder import UnifiedPromptBuilder
 from .outbound_service import enqueue_outbound_message_transactional
+from ..booking.conversational_booking_service import (
+    _ensure_utc,
+    confirm_sms_booking_proposal,
+    format_confirmed_booking_sms,
+    get_active_sms_proposal,
+    is_explicit_booking_confirmation,
+    is_explicit_booking_rejection,
+    reject_sms_booking_proposal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,13 +97,15 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 db.rollback()
 
 async def run_ai_orchestration(
-    db: Session, 
-    account: Optional[SmsAccount], 
-    conversation: SmsConversation, 
+    db: Session,
+    account: Optional[SmsAccount],
+    conversation: SmsConversation,
     turn_ref: str,
-    ai_mode: str = "autopilot"
+    ai_mode: str = "autopilot",
+    use_tool_runtime: bool = False,
 ) -> bool:
-    """Core AI processing turn. Routes to OpenAI and fails closed on errors."""
+    """Core AI processing turn. Handles Stage 2 deterministic confirmation before LLM,
+    routes to OpenAI/AssistantRuntimeService, and fails closed on errors."""
     # 1. Fetch conversation history for this turn
     history_query = db.query(SmsMessage).filter(
         SmsMessage.conversation_id == conversation.id,
@@ -116,10 +127,150 @@ async def run_ai_orchestration(
     if not burst_msgs:
         # Fallback to the latest message
         burst_msgs = [history_messages[0]]
-        
+
     combined_body = " ".join([m.body for m in reversed(burst_msgs)])
     parent_id = burst_msgs[0].id
     effective_ai_mode = account.ai_mode if account else ai_mode
+    conversation_state: Dict[str, Any] = {}
+
+    # 1.5 Stage 2 Deterministic Server-Gated Confirmation (BEFORE any LLM call)
+    active_proposal = get_active_sms_proposal(
+        db,
+        tenant_id=conversation.tenant_id,
+        conversation_id=conversation.id,
+        for_update=True,
+    )
+    if active_proposal is not None and active_proposal.created_turn_ref != turn_ref:
+        now_utc = datetime.now(timezone.utc)
+        if _ensure_utc(active_proposal.expires_at) <= now_utc:
+            active_proposal.status = "expired"
+            active_proposal.updated_at = now_utc
+            db.add(
+                SmsConversationEvent(
+                    tenant_id=conversation.tenant_id,
+                    conversation_id=conversation.id,
+                    type="booking_proposal_expired",
+                    meta={"proposal_id": active_proposal.id},
+                )
+            )
+            db.commit()
+            active_proposal = None
+            conversation_state["last_proposal_status"] = "expired"
+        elif is_explicit_booking_rejection(combined_body):
+            reject_sms_booking_proposal(
+                db,
+                tenant_id=conversation.tenant_id,
+                provider_id=conversation.provider_id,
+                conversation_id=conversation.id,
+                proposal_id=active_proposal.id,
+            )
+            active_proposal = None
+            conversation_state["last_proposal_status"] = "rejected"
+        elif is_explicit_booking_confirmation(combined_body):
+            if effective_ai_mode == "draft":
+                conversation.state = "needs-review"
+                draft_body = (
+                    "Customer confirmed the proposed appointment. "
+                    "Staff approval is required to finalize the booking."
+                )
+                draft_msg = enqueue_outbound_message_transactional(
+                    db=db,
+                    account=account,
+                    conversation=conversation,
+                    body=draft_body,
+                    author_type="ai",
+                    status="draft",
+                    parent_message_id=parent_id,
+                    customer_turn_ref=turn_ref,
+                )
+                db.add(
+                    SmsConversationEvent(
+                        tenant_id=conversation.tenant_id,
+                        conversation_id=conversation.id,
+                        type="booking_confirmation_requires_review",
+                        meta={
+                            "proposal_id": active_proposal.id,
+                            "message_id": draft_msg.id,
+                            "ai_mode": effective_ai_mode,
+                            "requires_review": True,
+                        },
+                    )
+                )
+                db.commit()
+                return True
+
+            confirm_result = confirm_sms_booking_proposal(
+                db,
+                tenant_id=conversation.tenant_id,
+                provider_id=conversation.provider_id,
+                conversation_id=conversation.id,
+                proposal_id=active_proposal.id,
+                current_turn_ref=turn_ref,
+            )
+            if confirm_result.get("success"):
+                confirm_reply = format_confirmed_booking_sms(confirm_result)
+                ai_message = enqueue_outbound_message_transactional(
+                    db=db,
+                    account=account,
+                    conversation=conversation,
+                    body=confirm_reply,
+                    author_type="ai",
+                    status="queued",
+                    parent_message_id=parent_id,
+                    customer_turn_ref=turn_ref,
+                )
+                db.add(
+                    SmsConversationEvent(
+                        tenant_id=conversation.tenant_id,
+                        conversation_id=conversation.id,
+                        type="ai_reply_generated",
+                        meta={
+                            "message_id": ai_message.id,
+                            "ai_mode": effective_ai_mode,
+                            "requires_review": False,
+                            "booking_id": confirm_result.get("booking_id"),
+                            "proposal_id": active_proposal.id,
+                        },
+                    )
+                )
+                db.commit()
+                return True
+
+            if confirm_result.get("requires_escalation"):
+                conversation.state = "needs-review"
+                db.add(
+                    SmsConversationEvent(
+                        tenant_id=conversation.tenant_id,
+                        conversation_id=conversation.id,
+                        type="booking_escalation_required",
+                        meta={
+                            "proposal_id": active_proposal.id,
+                            "reason": confirm_result.get("escalation_reason"),
+                            "requires_review": True,
+                        },
+                    )
+                )
+                db.commit()
+                return True
+
+            if confirm_result.get("status") == "conflict":
+                active_proposal = None
+                conversation_state["last_proposal_status"] = "conflict"
+                conversation_state["booking_conflict_notice"] = (
+                    "The previously proposed time slot is no longer available. "
+                    "Apologize briefly and offer fresh open slots."
+                )
+
+    if active_proposal is not None and active_proposal.status == "awaiting_confirmation":
+        conversation_state["active_booking_proposal"] = {
+            "proposal_id": active_proposal.id,
+            "service_id": active_proposal.service_id,
+            "start_time": _ensure_utc(active_proposal.start_time).isoformat(),
+            "end_time": _ensure_utc(active_proposal.end_time).isoformat(),
+            "service_mode": active_proposal.service_mode,
+            "status": active_proposal.status,
+            "expires_at": _ensure_utc(active_proposal.expires_at).isoformat(),
+        }
 
     def _fail_closed(reason: str) -> bool:
         conversation.state = "needs-review"
@@ -140,6 +291,7 @@ async def run_ai_orchestration(
     from ...core.config import settings
     openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")
     ai_reply = None
+    verified_via_tools = False
 
     if not openai_key or not str(openai_key).strip():
         logger.error(
@@ -148,7 +300,39 @@ async def run_ai_orchestration(
         )
         return _fail_closed("openai_api_key_missing")
     try:
-        ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref)
+        if use_tool_runtime:
+            turn_result = run_assistant_runtime_sms_turn(
+                db=db,
+                account=account,
+                conversation=conversation,
+                message_body=combined_body,
+                turn_ref=turn_ref,
+                conversation_state=conversation_state or None,
+            )
+            # Check if propose_booking triggered a fail-closed escalation (deposit / approval)
+            if turn_result.runtime_context:
+                for exec_rec in turn_result.runtime_context.tool_executions:
+                    res = exec_rec.result if isinstance(exec_rec.result, dict) else {}
+                    if exec_rec.tool_name == "propose_booking" and res.get("requires_escalation"):
+                        conversation.state = "needs-review"
+                        db.add(
+                            SmsConversationEvent(
+                                tenant_id=conversation.tenant_id,
+                                conversation_id=conversation.id,
+                                type="booking_escalation_required",
+                                meta={
+                                    "reason": res.get("escalation_reason"),
+                                    "requires_review": True,
+                                    "ai_mode": effective_ai_mode,
+                                },
+                            )
+                        )
+                        db.commit()
+                        return True
+            ai_reply = (turn_result.reply_text or "").strip()
+            verified_via_tools = bool(turn_result.executed_tools)
+        else:
+            ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref)
     except Exception:
         logger.exception(
             "OpenAI completion failed for SMS conversation %s; failing closed to staff review.",
@@ -173,7 +357,7 @@ async def run_ai_orchestration(
 
     # 3. Determine status: draft mode or autopilot
     status = "draft"
-    if effective_ai_mode == "autopilot" and not dynamic_request:
+    if effective_ai_mode == "autopilot" and (not dynamic_request or verified_via_tools):
         status = "queued"
     else:
         conversation.state = "needs-review"
@@ -208,6 +392,60 @@ async def run_ai_orchestration(
     db.add(event)
     db.commit()
     return True
+
+def run_assistant_runtime_sms_turn(
+    db: Session,
+    account: Optional[SmsAccount],
+    conversation: SmsConversation,
+    message_body: str,
+    turn_ref: str,
+    conversation_state: Optional[Dict[str, Any]] = None,
+):
+    """Execute a live SMS turn through AssistantRuntimeService with Stage 1 booking tools."""
+    from ..assistant.runtime_context import ClientInfo, RuntimeContext
+    from ..assistant.runtime_service import AssistantRuntimeService
+
+    context = RuntimeContext(
+        tenant_id=conversation.tenant_id,
+        provider_id=conversation.provider_id,
+        channel_type="sms",
+        channel_account_id=conversation.sms_account_id,
+        conversation_id=conversation.id,
+        client=ClientInfo(
+            id=conversation.client_id,
+            phone=conversation.customer_address,
+        ),
+    )
+    context.set_flag("turn_ref", turn_ref)
+
+    prior_query = db.query(SmsMessage).filter(
+        SmsMessage.conversation_id == conversation.id,
+        SmsMessage.tenant_id == conversation.tenant_id,
+        SmsMessage.provider_id == conversation.provider_id,
+        SmsMessage.direction.in_(("inbound", "outbound", "draft")),
+        SmsMessage.status.notin_(("failed", "discarded")),
+    )
+    if conversation.sms_account_id is not None:
+        prior_query = prior_query.filter(SmsMessage.sms_account_id == conversation.sms_account_id)
+    else:
+        prior_query = prior_query.filter(SmsMessage.sms_account_id.is_(None))
+
+    for msg in prior_query.order_by(SmsMessage.occurred_at.asc()).all():
+        if msg.customer_turn_ref == turn_ref and msg.direction == "inbound":
+            continue
+        role = "user" if msg.direction == "inbound" else "assistant"
+        source = "client" if msg.direction == "inbound" else "assistant"
+        context.add_turn(role=role, content=msg.body, source=source)
+
+    return AssistantRuntimeService.execute_turn(
+        db=db,
+        runtime_context=context,
+        user_message=message_body,
+        is_simulation=False,
+        allow_booking_mutations=True,
+        conversation_state=conversation_state,
+    )
+
 
 async def call_openai_chat_completions(
     db: Session, 

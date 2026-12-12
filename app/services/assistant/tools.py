@@ -20,13 +20,32 @@ from .runtime_context import RuntimeContext, ToolExecution
 logger = logging.getLogger(__name__)
 
 # Permitted read-only live tools
-ALLOWED_TOOL_NAMES = {
+ALLOWED_READ_ONLY_TOOL_NAMES = {
     "check_availability",
     "quote_travel",
     "service_lookup",
     "provider_lookup",
     "address_validation",
 }
+
+# Permitted server-gated booking mutation tools (Stage 1 proposal ONLY; never confirm_booking)
+MUTATING_TOOL_NAMES = {
+    "propose_booking",
+}
+
+ALLOWED_TOOL_NAMES = ALLOWED_READ_ONLY_TOOL_NAMES | MUTATING_TOOL_NAMES
+
+FORBIDDEN_SCOPING_KEYS = (
+    "tenant_id",
+    "tenant",
+    "provider_id",
+    "provider",
+    "conversation_id",
+    "client_id",
+    "sms_account_id",
+    "customer_phone",
+    "idempotency_key",
+)
 
 
 # ===========================================================================
@@ -418,6 +437,84 @@ def address_validation_tool(
     }
 
 
+def propose_booking_tool(
+    context: RuntimeContext,
+    service_id: int,
+    start_time: str,
+    service_mode: str = "in_call",
+    client_name: Optional[str] = None,
+    service_address: Optional[str] = None,
+    notes: Optional[str] = None,
+    location_id: Optional[int] = None,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Stage 1 conversational SMS booking proposal tool (server-enforced scoping).
+
+    Creates a short-lived SmsBookingProposal awaiting explicit customer
+    confirmation on a subsequent turn. Never writes a Booking row.
+    """
+    if db is None:
+        return {"error": "Database session required for booking proposals.", "success": False}
+
+    if context.get_flag("is_simulation", False):
+        return {
+            "error": "Booking proposals are disabled in simulation mode.",
+            "success": False,
+        }
+
+    if context.channel_type != "sms":
+        return {
+            "error": "propose_booking is only permitted for live SMS conversations.",
+            "success": False,
+        }
+
+    if context.provider_id is None or context.conversation_id is None:
+        return {
+            "error": "Server-bound provider_id and conversation_id are required for booking proposals.",
+            "success": False,
+        }
+
+    try:
+        conversation_id_int = int(context.conversation_id)
+    except (TypeError, ValueError):
+        return {
+            "error": "conversation_id must be a valid integer SMS conversation ID.",
+            "success": False,
+        }
+
+    sms_account_id_int: Optional[int] = None
+    if context.channel_account_id is not None:
+        try:
+            sms_account_id_int = int(context.channel_account_id)
+        except (TypeError, ValueError):
+            sms_account_id_int = None
+
+    turn_ref = context.get_flag("turn_ref")
+    if not turn_ref or not str(turn_ref).strip():
+        return {
+            "error": "Server-bound turn_ref is required for booking proposals.",
+            "success": False,
+        }
+
+    from ..booking.conversational_booking_service import propose_sms_booking
+
+    return propose_sms_booking(
+        db=db,
+        tenant_id=context.tenant_id,
+        provider_id=context.provider_id,
+        conversation_id=conversation_id_int,
+        service_id=int(service_id),
+        start_time_iso=str(start_time),
+        created_turn_ref=str(turn_ref),
+        service_mode=str(service_mode or "in_call"),
+        client_name=client_name,
+        service_address=service_address,
+        notes=notes,
+        location_id=int(location_id) if location_id is not None else None,
+        sms_account_id=sms_account_id_int,
+    )
+
+
 # ===========================================================================
 # Tool Execution Engine with Scoping Guardrails
 # ===========================================================================
@@ -425,7 +522,8 @@ def address_validation_tool(
 class AssistantToolEngine:
     """Execution engine that executes tool calls with server-enforced scoping."""
 
-    def __init__(self) -> None:
+    def __init__(self, allow_booking_mutations: bool = False) -> None:
+        self._allow_booking_mutations = bool(allow_booking_mutations)
         self._handlers: Dict[str, Callable[..., Any]] = {
             "check_availability": check_availability_tool,
             "quote_travel": quote_travel_tool,
@@ -433,6 +531,8 @@ class AssistantToolEngine:
             "provider_lookup": provider_lookup_tool,
             "address_validation": address_validation_tool,
         }
+        if self._allow_booking_mutations:
+            self._handlers["propose_booking"] = propose_booking_tool
 
     def execute_tool(
         self,
@@ -507,7 +607,7 @@ class AssistantToolEngine:
         # 2. Strict Parameter Sanitization: Strip client/model-supplied scoping IDs
         clean_args = dict(arguments)
         stripped_params = []
-        for forbidden_key in ("tenant_id", "tenant", "provider_id", "provider"):
+        for forbidden_key in FORBIDDEN_SCOPING_KEYS:
             if forbidden_key in clean_args:
                 stripped_params.append(forbidden_key)
                 clean_args.pop(forbidden_key, None)
@@ -662,6 +762,61 @@ ASSISTANT_TOOL_DEFINITIONS = [
 ]
 
 
-def get_assistant_tool_definitions() -> List[Dict[str, Any]]:
+PROPOSE_BOOKING_TOOL_DEFINITION: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "propose_booking",
+        "description": (
+            "Create a temporary booking proposal (Stage 1 of 2) for a validated available "
+            "appointment slot. Does NOT confirm or create a booking yet; the customer must "
+            "explicitly confirm in a subsequent message."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "service_id": {
+                    "type": "integer",
+                    "description": "The ID of the service to propose.",
+                },
+                "start_time": {
+                    "type": "string",
+                    "description": (
+                        "Proposed appointment start time in ISO-8601 format "
+                        "(e.g. '2026-12-15T14:00:00' in business local time or with timezone offset)."
+                    ),
+                },
+                "service_mode": {
+                    "type": "string",
+                    "enum": ["in_call", "out_call"],
+                    "default": "in_call",
+                    "description": "In-clinic (in_call) or mobile travel (out_call).",
+                },
+                "client_name": {
+                    "type": "string",
+                    "description": "Optional customer name for the booking.",
+                },
+                "service_address": {
+                    "type": "string",
+                    "description": "Customer street address (required for out_call mode).",
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "Optional special requests or booking notes.",
+                },
+                "location_id": {
+                    "type": "integer",
+                    "description": "Optional clinic location ID for in_call appointments.",
+                },
+            },
+            "required": ["service_id", "start_time"],
+        },
+    },
+}
+
+
+def get_assistant_tool_definitions(allow_booking_mutations: bool = False) -> List[Dict[str, Any]]:
     """Return OpenAI-compatible function calling schemas for the assistant tools."""
-    return list(ASSISTANT_TOOL_DEFINITIONS)
+    defs = list(ASSISTANT_TOOL_DEFINITIONS)
+    if allow_booking_mutations:
+        defs.append(PROPOSE_BOOKING_TOOL_DEFINITION)
+    return defs

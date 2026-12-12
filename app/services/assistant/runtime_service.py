@@ -43,7 +43,27 @@ TOOL_SERVER_BOUND_KEYS: Dict[str, List[str]] = {
     "quote_travel": ["tenant_id"],
     "provider_lookup": ["tenant_id"],
     "address_validation": ["tenant_id"],
+    "propose_booking": ["tenant_id", "provider_id", "conversation_id", "sms_account_id"],
 }
+
+_AUDIT_REDACTED_KEYS = frozenset(
+    {
+        "tenant_id",
+        "tenant",
+        "provider_id",
+        "provider",
+        "customer_id",
+        "conversation_id",
+        "client_id",
+        "sms_account_id",
+        "customer_phone",
+        "idempotency_key",
+        "client_name",
+        "service_address",
+        "notes",
+        "proposal_token",
+    }
+)
 
 
 def sanitize_tool_audit(
@@ -69,9 +89,12 @@ def sanitize_tool_audit(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "argument_keys": sorted(
             str(key) for key in (arguments or {}).keys()
-            if str(key) not in {"tenant_id", "provider_id", "customer_id"}
+            if str(key) not in _AUDIT_REDACTED_KEYS
         ),
-        "result_keys": sorted(str(key) for key in result_dict.keys())[:12],
+        "result_keys": sorted(
+            str(key) for key in result_dict.keys()
+            if str(key) not in _AUDIT_REDACTED_KEYS
+        )[:12],
         "server_bound_keys": TOOL_SERVER_BOUND_KEYS.get(tool_name, ["tenant_id"]),
     }
 
@@ -178,6 +201,8 @@ class AssistantRuntimeService:
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         is_simulation: bool = False,
+        allow_booking_mutations: bool = False,
+        conversation_state: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> RuntimeTurnResult:
         """Execute a single assistant turn with multi-turn tool calling and audit tracking.
@@ -379,6 +404,7 @@ class AssistantRuntimeService:
             style_profile=style_profile,
             curated_memories=curated_memories,
             style_examples=style_examples,
+            conversation_state=conversation_state,
             db=db,
             training_notes=custom_notes,
             learned_facts=learned_facts,
@@ -386,8 +412,20 @@ class AssistantRuntimeService:
         )
 
         # 6. Prepare Tool Definitions & Multi-Turn Loop
-        tools = get_assistant_tool_definitions()
-        tool_engine = AssistantToolEngine()
+        runtime_context.set_flag("is_simulation", bool(is_simulation))
+        effective_allow_booking_mutations = bool(
+            allow_booking_mutations
+            and not is_simulation
+            and runtime_context.channel_type == "sms"
+            and runtime_context.conversation_id is not None
+            and runtime_context.provider_id is not None
+        )
+        tools = get_assistant_tool_definitions(
+            allow_booking_mutations=effective_allow_booking_mutations
+        )
+        tool_engine = AssistantToolEngine(
+            allow_booking_mutations=effective_allow_booking_mutations
+        )
         executed_tools_audit: List[Dict[str, Any]] = []
         tool_outputs: List[Dict[str, Any]] = []
         turn_count = 0
@@ -515,6 +553,7 @@ class AssistantRuntimeService:
                     style_profile=style_profile,
                     curated_memories=curated_memories,
                     style_examples=style_examples,
+                    conversation_state=conversation_state,
                     db=db,
                     training_notes=custom_notes,
                     learned_facts=learned_facts,

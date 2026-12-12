@@ -70,9 +70,15 @@ Standard Booking Protocol:
 3. AUTHORITATIVE SLOT EXPLORATION:
    - Use the availability tool to find real open slots. Propose 2 to 3 specific candidate slots
      rather than asking open-ended questions like 'When are you free?'.
-4. RESERVATION & CLIENT DETAILS:
+4. RESERVATION & TWO-STAGE SMS CONFIRMATION:
    - Collect client full name, contact phone number, and any special requirements.
    - Inform the client of deposit, cancellation, or prep requirements accurately.
+   - When booking over SMS, ALWAYS follow the two-stage protocol:
+     (a) Verify live open slots with check_availability, then call propose_booking to record
+         a temporary proposal (this does NOT confirm or write a booking yet).
+     (b) Present the exact proposed service, provider, date/time, and mode, and ask the client
+         to reply clearly (e.g. 'Yes' or 'Confirm') in their next message to finalize.
+     (c) NEVER claim an appointment is booked or confirmed until the server confirms it.
 5. ESCALATION & HANDOFF:
    - If the client is distressed, complains about a past service, or demands staff intervention,
      acknowledge their concern politely and trigger [[HANDOFF: customer_requested_staff]].

@@ -89,6 +89,7 @@ from .sms_outbox import SmsOutboundJob, SmsAiJob, SmsConversationEvent, SmsNote
 from .sms_knowledge import SmsKnowledgeEntry, SmsPromptProfile
 from .sms_arrival import SmsArrivalSession
 from .sms_quick_tool import SmsQuickTool
+from .sms_booking_proposal import SmsBookingProposal
 
 # Curated Memory model
 from .curated_memory import CuratedMemory, KnowledgeProposal
@@ -227,6 +228,7 @@ __all__ = [
     "SmsPromptProfile",
     "SmsArrivalSession",
     "SmsQuickTool",
+    "SmsBookingProposal",
     "CuratedMemory",
     "KnowledgeProposal",
     "KnowledgeGraphProjection",

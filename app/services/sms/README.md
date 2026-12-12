@@ -12,6 +12,7 @@ The SMS Assistant module owns:
 - Decommissioned legacy direct carrier routes (`telstra`, `twilio`, `sinch`, `direct`, `carrier`, `clicksend`, `click_send`) returning `HTTP 410 GONE`.
 - Customer burst turn consolidation and debounce scheduling.
 - Review-first and safety-gated AI reply generation with tenant, provider, and SMS-account prompt/context isolation.
+- Native Two-Stage Conversational SMS Booking: Stage 1 LLM tool `propose_booking` validates live availability and persists a short-lived `SmsBookingProposal` (`sms_booking_proposals`, 15-min TTL, zero `Booking` or `ReservedTime` writes); Stage 2 deterministic confirmation in `ai_orchestrator.py` runs BEFORE the LLM on Turn N+1, enforces cross-turn confirmation, strict full-match whitelists, draft-mode safety, and executes the atomic booking transaction (`Booking`, `BookingSlotAllocation`, resources, `OutboxEvent`, itinerary recalculation, and sanitized `SmsConversationEvent`).
 - Fail-closed AI orchestration: when `OPENAI_API_KEY` is missing or OpenAI / `AssistantRuntimeService` fails, conversations transition to `needs-review`, an `ai_orchestration_failed` audit event is recorded, `SmsAiJob` is marked `FAILED`, and no `author_type="ai"` message is enqueued.
 - Human takeover state management (`auto-reply` vs `human-takeover`).
 - Contactless self-arrival check-in chime and continuous background arrival alert chime worker (`start_arrival_alert_worker_loop`, polling every 60s).
@@ -103,6 +104,7 @@ Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_booking
 - `sms_outbound_jobs`: Transactional outbox table for reliable dispatch.
 - `sms_ai_jobs`: Debounced queue of conversation turns requiring AI completion.
 - `sms_arrival_sessions`: Tokenized lobby arrival check-in sessions.
+- `sms_booking_proposals`: Short-lived server-owned proposals awaiting explicit cross-turn customer confirmation (`awaiting_confirmation`, `confirmed`, `rejected`, `expired`, `superseded`, `conflict`).
 
 ---
 
@@ -289,6 +291,9 @@ python -m pytest tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/tes
 
 # 7. Test native staff lifecycle, account isolation, idempotency and fail-closed AI
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_foundation.py tests/test_sms_integration.py tests/test_sms_openai.py tests/test_sms_prompt_hierarchy.py tests/test_sms_rate_limiting.py tests/test_sms_assistant_ui_controls.py -v
+
+# 8. Test Phase 3A Native Two-Stage Conversational SMS Booking
+.\.venv\Scripts\python.exe -m pytest tests/test_sms_conversational_booking.py -v
 ```
 
 ---
