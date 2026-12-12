@@ -36,42 +36,15 @@ Key environment variables in `.env`:
 - `SECRET_KEY`: High-entropy key for JWT signature validation.
 - `OPENAI_API_KEY`: API key for GPT-4o autonomous dialogue agent.
 - `CALCOM_API_KEY`: Optional Cal.com API key for headless scheduling federation.
-- `CHATWOOT_BASE_URL`: Chatwoot server URL (default: `http://localhost:4000`).
-- `CHATWOOT_API_ACCESS_TOKEN`: Tenant-level Chatwoot API token.
-- `CHATWOOT_PLATFORM_API_TOKEN`: Superadmin Platform API token for automated account/inbox provisioning.
-- `CHATWOOT_AUTO_PROVISION`: Boolean flag to trigger automatic Chatwoot provisioning during tenant onboarding.
 - `LOCAL_AUTH_BYPASS`: Boolean flag strictly for local development on localhost/127.0.0.1 (forbidden in production).
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: SigNoz or OpenTelemetry collector endpoint (e.g. `http://localhost:4318`).
 - `MAPBOX_ACCESS_TOKEN`: Mapbox geocoding token — used server-side ONLY, never exposed in API responses or frontend config.
 
 ---
 
-## Phase 5: Platform Owner Governance Layer
+## Phase 5: Platform Routing, Observability & Governance Layer
 
-### 5.1 Chatwoot SuperAdmin Deep-Link Endpoint
-
-**Route:** `GET /api/admin/governance/chatwoot-links`  
-**Auth:** Requires authenticated admin user (via `get_current_admin` + `get_current_tenant`)  
-**Location:** [`app/api/routers/general_systems.py`](file:///f:/Projects/fastapi_bookings/app/api/routers/general_systems.py#L152-L175)
-
-Returns deep links for the platform owner:
-```json
-{
-  "ok": true,
-  "super_admin_url": "http://localhost:4000/super_admin",
-  "account_url": "http://localhost:4000/app/accounts/42",
-  "chatwoot_account_id": 42,
-  "base_url": "http://localhost:4000"
-}
-```
-
-The `account_url` is `null` when the tenant has not been provisioned with a Chatwoot account yet. `CHATWOOT_BASE_URL` is resolved from settings — never hardcoded.
-
-**Frontend:** [`frontend/src/pages/admin/system.tsx`](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/system.tsx) fetches this endpoint on mount and renders "Open SuperAdmin Console" and "Open Tenant Workspace" buttons using `window.open(..., '_blank')`. Both buttons link to the server-resolved URLs — no hardcoded frontend URLs.
-
----
-
-### 5.2 RFC 6761 `*.localhost` Subdomain Gateway Routing
+### 5.1 RFC 6761 `*.localhost` Subdomain Gateway Routing
 
 **Location:** [`app/api/deps.py`](file:///f:/Projects/fastapi_bookings/app/api/deps.py) — `_tenant_subdomain_from_host()` + `get_current_tenant()`
 
@@ -166,7 +139,7 @@ Raw spans are scrubbed by `_FilteringSpanExporter` / `SanitizedSpanProxy`:
 
 #### 4. Diagnostics & Sentinel Probes
 - `GET /api/admin/system/diagnostics/telemetry/status` calls `get_telemetry_status_data()` to safely report pipeline health (`telemetry_enabled`, `trace_exporter_active`, `metric_exporter_active`, `log_exporter_active`, `last_export_status`, `last_export_timestamp`) without leaking internal endpoints or tokens.
-- `TelemetrySentinel` (`app/services/resident_agent/telemetry_sentinel.py`) inspects pipeline health, SMS outbox queues, retry backlogs, and Chatwoot binding health to compute an overall health score.
+- `TelemetrySentinel` (`app/services/resident_agent/telemetry_sentinel.py`) inspects pipeline health, SMS outbox queues, and retry backlogs to compute an overall health score.
 
 ---
 

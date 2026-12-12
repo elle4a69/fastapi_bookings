@@ -42,28 +42,6 @@ KNOWN_REMEDIATION_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "Mark jobs with status 'PENDING' back to 'FAILED' if carrier permanently rejected them",
         ],
     },
-    "ISSUE-CW-001": {
-        "title": "Configure Missing Webhook Secrets for Chatwoot Inboxes",
-        "severity": "WARNING",
-        "rca": "One or more SmsChatwootBinding records were created without an explicit Fernet-encrypted webhook_secret, leaving inbound webhook signature verification degraded.",
-        "modifications": [
-            {
-                "file_path": "app/models/sms_chatwoot.py",
-                "description": "Enforce fallback generation of a secure random webhook token if empty on save.",
-                "diff": """@@ -78,4 +78,6 @@
-+        if not value:
-+            value = secrets.token_hex(24)
-         self._webhook_secret = _chatwoot_token_cipher().encrypt(value.encode('utf-8')).decode('utf-8')""",
-            }
-        ],
-        "verification_steps": [
-            "Run tests/test_chatwoot_agentbot.py to ensure signatures are verified strictly",
-            "Verify that binding.webhook_secret returns a non-empty decrypted string",
-        ],
-        "rollback_steps": [
-            "Revert fallback generator in app/models/sms_chatwoot.py",
-        ],
-    },
     "ISSUE-TEL-001": {
         "title": "Enable Resilient OpenTelemetry Console Exporter for Diagnostics",
         "severity": "INFO",

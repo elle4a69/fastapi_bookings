@@ -2,7 +2,6 @@
 
 from datetime import datetime, date, time, timezone
 import pytest
-from fastapi import HTTPException
 
 from app.models.tenant import Tenant
 from app.models.location import Location, LocationProvider
@@ -10,11 +9,7 @@ from app.models.provider import Provider
 from app.models.service import Service
 from app.models.service_provider import ServiceProvider
 from app.models.schedule import ProviderWorkDay, ProviderSpecialDay, BlockedTime
-from app.models.sms_chatwoot import SmsChatwootBinding
-from app.models.sms_conversation import SmsConversation
-from app.models.sms_message import SmsMessage
 from app.services.booking.availability_service import get_available_slots
-from app.services.sms.chatwoot_service import resolve_chatwoot_binding, process_chatwoot_webhook
 
 
 @pytest.fixture
@@ -341,122 +336,6 @@ def test_public_availability_api(client, multi_loc_setup):
         headers=headers,
     )
     assert resp_cross.status_code == 404
-
-
-def test_chatwoot_inbox_binding_resolution_granularities(db_session, multi_loc_setup):
-    """Verify 3 distinct Chatwoot binding granularities: Tenant Default, Provider-Dedicated, Location-Dedicated."""
-    data = multi_loc_setup
-    t1 = data["t1"]
-    alice = data["alice"]
-    loc_a = data["loc_a"]
-
-    # 1. Tenant Default Inbox (provider_id IS NULL, location_id IS NULL)
-    binding_default = SmsChatwootBinding(
-        tenant_id=t1.id,
-        provider_id=None,
-        location_id=None,
-        chatwoot_account_id=100,
-        chatwoot_inbox_id=10,
-        chatwoot_base_url="https://app.chatwoot.com",
-        chatwoot_api_token="token-default",
-        webhook_secret="secret-default",
-        is_enabled=True,
-    )
-    # 2. Location-Dedicated Inbox (location_id IS NOT NULL, provider_id IS NULL)
-    binding_loc = SmsChatwootBinding(
-        tenant_id=t1.id,
-        provider_id=None,
-        location_id=loc_a.id,
-        chatwoot_account_id=100,
-        chatwoot_inbox_id=20,
-        chatwoot_base_url="https://app.chatwoot.com",
-        chatwoot_api_token="token-loc-a",
-        webhook_secret="secret-loc-a",
-        is_enabled=True,
-    )
-    # 3. Provider-Dedicated Inbox (provider_id IS NOT NULL)
-    binding_prov = SmsChatwootBinding(
-        tenant_id=t1.id,
-        provider_id=alice.id,
-        location_id=None,
-        chatwoot_account_id=100,
-        chatwoot_inbox_id=30,
-        chatwoot_base_url="https://app.chatwoot.com",
-        chatwoot_api_token="token-alice",
-        webhook_secret="secret-alice",
-        is_enabled=True,
-    )
-    db_session.add_all([binding_default, binding_loc, binding_prov])
-    db_session.commit()
-
-    # Resolution test 1: Provider-dedicated match takes precedence
-    resolved_prov = resolve_chatwoot_binding(db_session, tenant_id=t1.id, provider_id=alice.id)
-    assert resolved_prov is not None
-    assert resolved_prov.chatwoot_inbox_id == 30
-
-    # Resolution test 2: Location-dedicated match takes precedence when no provider binding
-    resolved_loc = resolve_chatwoot_binding(db_session, tenant_id=t1.id, location_id=loc_a.id)
-    assert resolved_loc is not None
-    assert resolved_loc.chatwoot_inbox_id == 20
-
-    # Resolution test 3: Fallback to Tenant Default Inbox when neither provider nor location matches
-    resolved_default = resolve_chatwoot_binding(db_session, tenant_id=t1.id, provider_id=data["bob"].id)
-    assert resolved_default is not None
-    assert resolved_default.chatwoot_inbox_id == 10
-
-    # Webhook intake for Location-Dedicated Inbox:
-    payload_loc = {
-        "id": 9991,
-        "content": "Hello location reception!",
-        "message_type": "incoming",
-        "inbox": {"id": 20},
-        "conversation": {
-            "id": 4001,
-            "contact": {
-                "id": 888,
-                "phone_number": "+61411222333",
-            },
-        },
-    }
-    wh_result = process_chatwoot_webhook(db_session, payload_loc, token="secret-loc-a")
-    assert wh_result["status"] == "success"
-
-    # Verify conversation was assigned to Alice (active provider at Location A)
-    conv = db_session.query(SmsConversation).filter(SmsConversation.chatwoot_conversation_id == 4001).first()
-    assert conv is not None
-    assert conv.provider_id in {alice.id, data["charlie"].id}
-    assert conv.tenant_id == t1.id
-
-    # Verify cross-tenant isolation on webhook:
-    # A binding configured with Tenant 2's location under Tenant 1's binding fails scoping validation
-    bad_binding = SmsChatwootBinding(
-        tenant_id=t1.id,
-        provider_id=None,
-        location_id=data["loc_t2"].id,  # Belongs to Tenant 2!
-        chatwoot_account_id=100,
-        chatwoot_inbox_id=40,
-        chatwoot_base_url="https://app.chatwoot.com",
-        chatwoot_api_token="token-bad",
-        webhook_secret="secret-bad",
-        is_enabled=True,
-    )
-    db_session.add(bad_binding)
-    db_session.commit()
-
-    payload_bad = {
-        "id": 9992,
-        "content": "Infiltrating webhook",
-        "message_type": "incoming",
-        "inbox": {"id": 40},
-        "conversation": {
-            "id": 4002,
-            "contact": {"id": 889, "phone_number": "+61411222444"},
-        },
-    }
-    with pytest.raises(HTTPException) as exc_info:
-        process_chatwoot_webhook(db_session, payload_bad, token="secret-bad")
-    assert exc_info.value.status_code == 403
-    assert "Location scoping validation failed" in exc_info.value.detail
 
 
 def test_cross_tenant_location_provider_link_rejection(client, db_session, multi_loc_setup):

@@ -18,7 +18,7 @@ The API router module owns:
 - HTTP ingress, routing, path parameter validation, and JSON serialization.
 - Public intake endpoints for the frontend booking widget and client portal.
 - Authenticated administration endpoints for owners, managers, and service providers.
-- Webhook ingress handlers for SMS gateways, Stripe payment events, and Chatwoot agent events.
+- Webhook ingress handlers for SMS gateways and Stripe payment events.
 - Centralized error formatting into standardized envelope responses (`ok: false`, `error: {...}`).
 
 This module deliberately avoids direct SQL query generation where service facades exist, long-running blocking operations (which are delegated to outbox workers or background tasks), and business logic bypassing tenant scoping.
@@ -40,28 +40,27 @@ graph TD
     RouterGroup -->|"/api/public/*"| PublicRouters["availability.py, public_bookings.py, public_clients.py"]
     RouterGroup -->|"/api/admin/*"| AdminRouters["bookings.py, providers.py, services.py, clients.py, admin_schedule.py"]
     RouterGroup -->|"/api/client-portal/*"| PortalRouter["client_portal.py"]
-    RouterGroup -->|"/api/sms/*"| SMSRouters["sms_accounts.py, sms_conversations.py, sms_webhooks.py, sms_chatwoot.py"]
+    RouterGroup -->|"/api/sms/*"| SMSRouters["sms_accounts.py, sms_conversations.py, sms_webhooks.py"]
     RouterGroup -->|"/api/resident-agent/*"| AgentRouter["resident_agent.py"]
     RouterGroup -->|"/api/webhooks/*"| WebhookRouters["stripe_webhooks.py"]
-    RouterGroup -->|"/api/v1/chatwoot/*"| ChatwootAgentBotRouter["chatwoot_agentbot.py"]
 
-    AuthRouter & PublicRouters & AdminRouters & PortalRouter & SMSRouters & AgentRouter & ChatwootAgentBotRouter --> Deps["app/api/deps.py (Auth, Tenant, RBAC, DB)"]
+    AuthRouter & PublicRouters & AdminRouters & PortalRouter & SMSRouters & AgentRouter --> Deps["app/api/deps.py (Auth, Tenant, RBAC, DB)"]
     Deps --> DB[(Database Session)]
 ```
 
-### Complete Router Registry (`app/api/routers/` — 76 Routers + `__init__.py`)
+### Complete Router Registry (`app/api/routers/` — 74 Routers + `__init__.py`)
 
 #### Authentication, Identity, Platform Billing & Governance
 - [__init__.py](file:///F:/Projects/fastapi_bookings/app/api/routers/__init__.py): Aggregate router exports and registration helper.
 - [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login (`POST /api/admin/auth` rejects deactivated accounts with `403 Forbidden`), credential verification, JWT token issuance, and invitation acceptance.
 - [identity.py](file:///F:/Projects/fastapi_bookings/app/api/routers/identity.py): Logto identity exchange (`POST /api/identity/exchange`), Logto link alias (`POST /api/identity/logto/link`), caller identity mapping (`GET /api/identity/me`), organization directory (`GET /api/identity/organizations`), and webhook intake (`POST /api/identity/webhook`).
-- [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router gated by `require_platform_owner` (`POST /api/tenants`, suspend/reactivate, owner invitations, IDOR-safe inspection, and `CHATWOOT_AUTO_PROVISION` hook).
+- [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router gated by `require_platform_owner` (`POST /api/tenants`, suspend/reactivate, owner invitations, and IDOR-safe inspection).
 - [tenant_modules.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenant_modules.py): Tenant modules and authoritative entitlements router (`GET /api/admin/tenant/modules`, module toggling, platform-owner tier updates).
 - [platform_billing.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_billing.py): Tenant subscription overview, hosted billing portal sessions (fail-closed `502` on Stripe failure with no silent fallback; `FLEXPRICE_SANDBOX_PORTAL_URL` gated strictly to non-production when Stripe is unset), metered usage reporting, and platform operator billing console (overview, diagnostics, inbox/retry, grants, reconciliation).
 - [flexprice_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/flexprice_webhooks.py): Flexprice billing webhook receiver (`POST /api/webhooks/flexprice`) with HMAC-SHA256 verification, SHA-256 payload digest audit trail, and idempotent deduplication.
 - [platform_health.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_health.py): Platform deep readiness probe (`GET /api/platform/health/readiness` and `/health/ready`) with PostgreSQL, Redis, Logto, and Flexprice checks and fail-closed HTTP 503 semantics.
 - [audit.py](file:///F:/Projects/fastapi_bookings/app/api/routers/audit.py): Tenant-scoped administrative audit log inspection routes.
-- [general_systems.py](file:///F:/Projects/fastapi_bookings/app/api/routers/general_systems.py): Tenant-scoped plugin state toggles (`GET/POST/PUT /api/admin/plugin-states` resolved via `get_current_tenant` for platform-owner safety), GDPR consent routes, and platform owner Chatwoot governance links.
+- [general_systems.py](file:///F:/Projects/fastapi_bookings/app/api/routers/general_systems.py): Tenant-scoped plugin state toggles (`GET/POST/PUT /api/admin/plugin-states` resolved via `get_current_tenant` for platform-owner safety) and GDPR consent routes.
 - [system.py](file:///F:/Projects/fastapi_bookings/app/api/routers/system.py): System administration, live dependency latency health endpoint (`GET /api/admin/system/health`), and cleanup routes.
 - [diagnostics.py](file:///F:/Projects/fastapi_bookings/app/api/routers/diagnostics.py): System diagnostics, granular readiness, telemetry status, and projection metrics routes (`GET /*/metrics` fails closed with HTTP `503` and `metrics: null` on DB query errors).
 - [operator_controls.py](file:///F:/Projects/fastapi_bookings/app/api/routers/operator_controls.py): Admin and operator controls for voice assistant settings, model/voice allowlists, concurrency caps, and health checks.
@@ -121,17 +120,15 @@ graph TD
 - [discovery.py](file:///F:/Projects/fastapi_bookings/app/api/routers/discovery.py): Multi-tenant Discovery Map API (`/api/discovery/map`, `/api/discovery/services`, admin geocode trigger).
 - [umbrella_directory.py](file:///F:/Projects/fastapi_bookings/app/api/routers/umbrella_directory.py): Umbrella Directory and geo-radius map marketplace API router.
 
-#### SMS, Chatwoot, Omnichannel Messaging & AI Assistants
+#### SMS, Omnichannel Messaging & AI Assistants
 - [conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/conversations.py): Channel-neutral omnichannel conversations API router.
 - [sms_accounts.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_accounts.py): Tenant SMS account/line CRUD, transport validation (`simulator`, `mobilemessage`, `android_gateway`), Fernet-encrypted credential persistence, `webhook_secret` redaction, and partial-update secret preservation.
 - [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations.
 - [sms_bootcamp.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_bootcamp.py): SMS Assistant UI Bootcamp simulation runs and isolated settings router.
-- [sms_chatwoot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_chatwoot.py): Canonical Chatwoot mirror webhook intake, provider-scoped `SmsChatwootBinding` CRUD, token/secret masking, 1-to-1 tenant mapping, and automated provisioning trigger.
 - [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation threads, draft moderation queue, lifecycle controls, takeover toggles, and quick tools management (fail-closed on AI/provider errors; no synthetic replies).
 - [sms_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_curator.py): Autonomous Knowledge Curator operations, proposal review, and memory management router.
 - [sms_settings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_settings.py): SMS assistant settings, prompt profiles, and knowledge proposal resolution routes.
 - [sms_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_webhooks.py): Inbound & delivery-receipt webhook receiver for tenant-scoped `mobilemessage`, `android_gateway`, and `simulator` accounts (restricts omitted `account_public_id` on `/incoming` to `simulator` only; returns `HTTP 410 GONE` for decommissioned legacy carriers `telstra`, `twilio`, `sinch`, `direct`, `carrier`, `clicksend`, `click_send`).
-- [chatwoot_agentbot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/chatwoot_agentbot.py): Chatwoot AgentBot webhook integration with mirror-bound inbox de-confliction.
 - [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio 10-tier policy management, style examples, simulation sandbox, dataset importer, and evaluation suite (fail-closed on LLM/provider failures).
 - [assistant_studio_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio_curator.py): Assistant Studio curator proposal review and knowledge governance routes.
 - [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI discovery (`GET /realtime/xai-token` never returns raw `XAI_API_KEY`), knowledge rules, website proposals, diagnostics, and fail-closed CCC ticket bridge (maps `CCCBridgeError` to HTTP `502 Bad Gateway` without mutating ticket status on upstream failure).
@@ -202,10 +199,7 @@ Clients pass their JWT access token via the `X-Token` header:
 3. **Correlation Tracking Without PII**:
    - `add_correlation_id_header` injects `X-Request-ID` and `X-Trace-ID` matching the active OpenTelemetry span context.
    - PII (passwords, payment details, phone numbers) is never echoed in correlation headers or error responses.
-4. **Chatwoot AgentBot Tenant Resolution**:
-   - AgentBot webhook inbound routing resolves the authentic internal `tenant.id` via `SmsChatwootBinding` or `Tenant.chatwoot_account_id == payload.account.id`, protecting memory curation and AI execution from cross-tenant contamination.
-   - In production environments, unmapped accounts are rejected with `unmapped_chatwoot_account`.
-5. **Website Chat Transcript HMAC Token Protection**:
+4. **Website Chat Transcript HMAC Token Protection**:
    - Web chat history endpoints (`GET /api/public/website/chat/{conversation_id}`) enforce tenant-scoped HMAC-SHA256 session token verification (`X-Chat-Session-Token` or `token`) or authorized tenant staff authentication (`X-Token`).
    - Prevents unauthenticated conversation ID enumeration and transcript data leakage.
 6. **Public Timeline Workday Scoping**:
@@ -233,13 +227,6 @@ Clients pass their JWT access token via the `X-Token` header:
 
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
-- **Dual Chatwoot Webhook Ingress Architecture**:
-  - The API exposes two separate webhook routes: `/api/sms/chatwoot/webhook` (canonical mirror managed by `sms_chatwoot.py` / `chatwoot_service.py`) and `/api/v1/chatwoot/webhook` (AgentBot automated dialogue managed by `chatwoot_agentbot.py`).
-  - To prevent duplicate replies or conflicting turn processing, `chatwoot_agentbot.py` checks `SmsChatwootBinding` and explicitly ignores inboxes managed by the canonical mirror webhook (`status: ignored`, `reason: inbox_managed_by_canonical_mirror_webhook`).
-- **AgentBot Tenant Resolution Test Bypass**:
-  - In `app/api/routers/chatwoot_agentbot.py` (`resolve_chatwoot_tenant`), when running under Pytest (`PYTEST_CURRENT_TEST` or `settings.TESTING`), unmapped Chatwoot accounts default to `(account_id, None, None)` to allow offline testing. In production environments, unmapped accounts return `(None, None, None)` and are rejected with `unmapped_chatwoot_account`.
-- **Chatwoot Token Masking**:
-  - All responses from `/api/sms/chatwoot/bindings` mask `chatwoot_api_token` and `webhook_secret` as `"********"` to prevent credential leakage.
 - **Purged Dead Scenario Seeding Route (Work Package 5 Completed)**:
   - The legacy unreachable scenario seeding route (`POST /seed-scenarios`), which was permanently disabled behind an unconditional 409 Conflict exception followed by ~400 lines of dead code, has been completely purged from production `sms_conversations.py`. Production API traffic remains strictly real, tenant-isolated, and free of mock seeding routes.
 - **Rate Limiting on Reverse Proxies**: SlowAPI uses `get_remote_address`, which resolves proxy IPs if `Forwarded` / `X-Forwarded-For` is not configured in upstream load balancers.
@@ -275,10 +262,7 @@ pytest tests/test_system_health.py tests/test_wp5_fail_closed.py -v
 # 7. Test Assistant Studio policy persistence, scoping lockdown & importer dry-run safety
 pytest tests/test_assistant_studio_policy_and_scoping.py tests/test_assistant_studio_api.py tests/test_curator_import_safety.py -v
 
-# 8. Test Chatwoot Tenant Binding, Webhook Scoping, AgentBot De-confliction, Automated Provisioning, and Docker E2E
-pytest tests/test_chatwoot_provisioning.py tests/test_sms_chatwoot.py tests/test_chatwoot_agentbot.py tests/test_chatwoot_docker_e2e.py -v
-
-# 9. Test SaaS Control Plane & Operational Hardening (WP0-WP5)
+# 8. Test SaaS Control Plane & Operational Hardening (WP0-WP5)
 pytest tests/test_wp0_security_contract.py tests/test_wp1_logto_identity_contract.py tests/test_wp2_flexprice_billing_contract.py tests/test_wp3_entitlements_contract.py tests/test_wp4_ux_api_contract.py tests/test_wp5_operational_hardening.py -v
 
 # 10. Test Voice Relay Auth, Deactivated Account Gates & Production Secret Guards
@@ -339,37 +323,7 @@ Designed specifically for Kubernetes pod readiness probes and AWS/GCP Applicatio
 
 ---
 
-
-## 9. Chatwoot Tenant Binding, Provisioning & AgentBot De-confliction (`sms_chatwoot.py`, `chatwoot_agentbot.py`, `tenants.py`)
-
-### Purpose & Scope
-This slice provides the HTTP REST API layer for bi-directional Chatwoot synchronization, authoritative tenant scoping, automated multi-tenant provisioning, and webhook de-confliction:
-- **Automated Multi-Tenant Provisioning Trigger**:
-  - Mounted at `POST /api/sms/chatwoot/provision` (accessible by authenticated tenant admin).
-  - Automatically reconciles or provisions the Chatwoot account, API channel inboxes for active providers, `SmsChatwootBinding` entries, webhook subscriptions (`message_created`, `message_updated`), and staff agents.
-  - Idempotent and safe for repeated calls.
-- **Tenant Lifecycle Creation Hook**:
-  - Mounted at `POST /api/tenants` (`tenants.py`).
-  - When `CHATWOOT_AUTO_PROVISION=true`, triggers automated Chatwoot provisioning with graceful fail-safe handling if Chatwoot is offline.
-- **FastAPI Tenant ↔ Chatwoot Account 1-to-1 Mapping**:
-  - `Tenant.chatwoot_account_id` enforces unique 1-to-1 mapping between a FastAPI tenant and Chatwoot account.
-  - Creating or updating an `SmsChatwootBinding` automatically links and validates that the Chatwoot account is not already claimed by a different tenant (`HTTP 400 Bad Request`).
-  - Provider scoping requires that the provider belongs strictly to the authenticated tenant.
-  - Secret tokens (`chatwoot_api_token` and `webhook_secret`) are masked with `********` on all response schemas.
-- **Authoritative Canonical Inbound Webhook**:
-  - Mounted at `POST /api/sms/chatwoot/webhook` (and `/api/admin/sms/chatwoot/webhook`).
-  - Authenticated via query param `?token=` or `X-Chatwoot-Token` header matching the binding's `webhook_secret`.
-  - Resolves bindings by exact `chatwoot_inbox_id` and `account.id`.
-  - Rejects unknown inboxes, mismatched account IDs, or invalid secrets (`HTTP 401/404`).
-- **AgentBot Inbound De-confliction**:
-  - Mounted at `POST /api/v1/chatwoot/webhook` (`chatwoot_agentbot.py`).
-  - Before handling an incoming message, checks whether `conversation.inbox_id` is registered with an active `SmsChatwootBinding`.
-  - If bound to the canonical mirror path, AgentBot returns `{"status": "ignored", "reason": "inbox_managed_by_canonical_mirror_webhook"}` without executing duplicate AI turns or sending duplicate responses.
-  - Verifies that the Chatwoot account belongs to the resolved tenant, rejecting tenant spoofing or hijacking attempts.
-
----
-
-## 10. Platform Ownership, Tenant Lifecycle & Control-Plane Security Boundary (WP0)
+## 9. Platform Ownership, Tenant Lifecycle & Control-Plane Security Boundary (WP0)
 
 ### 10.1 Control-Plane vs Data-Plane Architecture
 - **Control-Plane Endpoints**:

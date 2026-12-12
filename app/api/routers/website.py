@@ -366,7 +366,6 @@ async def public_website_chat(
     - Stores the incoming visitor message.
     - Generates an immediate contextual autoresponder or AI assistant answer.
     - Stores the outgoing response in the conversation thread.
-    - Syncs with Chatwoot if a live binding is active.
     - Returns the reply and full conversation history for immediate display.
     """
     # 1. Resolve Target Tenant
@@ -612,24 +611,7 @@ async def public_website_chat(
     db.add(event)
     db.commit()
 
-    # 8. Sync with Chatwoot if bound
-    try:
-        from ...models.sms_chatwoot import SmsChatwootBinding
-        binding = (
-            db.query(SmsChatwootBinding)
-            .filter(
-                SmsChatwootBinding.tenant_id == target_tenant.id,
-                SmsChatwootBinding.is_enabled == True,
-            )
-            .first()
-        )
-        if binding and conversation.chatwoot_conversation_id:
-            from ...services.sms.chatwoot_service import send_chatwoot_message
-            await send_chatwoot_message(db, conversation, reply_text)
-    except Exception as cw_err:
-        logger.debug(f"Chatwoot sync skipped: {cw_err}")
-
-    # 9. Return all messages
+    # 8. Return all messages
     all_msgs = (
         db.query(SmsMessage)
         .filter(SmsMessage.conversation_id == conversation.id)

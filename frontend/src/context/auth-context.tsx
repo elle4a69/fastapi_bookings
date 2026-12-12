@@ -14,7 +14,6 @@ export interface AuthUser {
   first_name?: string
   last_name?: string
   avatar_url?: string
-  chatwoot_sso_url?: string | null
   is_platform_owner?: boolean
 }
 
@@ -27,7 +26,6 @@ interface AuthContextValue {
   isProvider: boolean
   isPlatformOwner: boolean
   isLoading: boolean
-  chatwootSsoUrl: string | null
   refreshUser: () => Promise<void>
 }
 
@@ -70,8 +68,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const isPlatformOwner = Boolean(user?.is_platform_owner || role === 'platform_owner')
   const provider_id = user?.provider_id ?? null
 
-  const chatwootSsoUrl = user?.chatwoot_sso_url || (typeof window !== 'undefined' ? localStorage.getItem('chatwoot_sso_url') : null)
-
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
@@ -82,10 +78,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isProvider,
       isPlatformOwner,
       isLoading,
-      chatwootSsoUrl,
       refreshUser: fetchCurrentUser,
     }),
-    [user, role, provider_id, isOwner, isManager, isProvider, isPlatformOwner, isLoading, chatwootSsoUrl, fetchCurrentUser]
+    [user, role, provider_id, isOwner, isManager, isProvider, isPlatformOwner, isLoading, fetchCurrentUser]
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
@@ -104,7 +99,6 @@ export function useAuth(): AuthContextValue {
       isProvider: false,
       isPlatformOwner: false,
       isLoading: false,
-      chatwootSsoUrl: null,
       refreshUser: async () => {},
     }
   }

@@ -1,8 +1,7 @@
 """Tenants API Router.
 
 Provides endpoints for creating, managing, and retrieving Tenants,
-with lifecycle hooks, subscription management, tenant isolation gates,
-and automated Chatwoot multi-tenant provisioning.
+with lifecycle hooks, subscription management, and tenant isolation gates.
 """
 
 import logging
@@ -13,7 +12,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
 from ..deps import get_db, require_platform_owner
-from ...core.config import settings
 from ...core.security import decode_access_token
 from ...models.tenant import Tenant
 from ...models.user import User
@@ -40,7 +38,7 @@ def create_tenant(
     platform_owner: User = Depends(require_platform_owner),
     db: Session = Depends(get_db),
 ):
-    """Create a new tenant, initial owner invitation, and optionally auto-provision Chatwoot infrastructure.
+    """Create a new tenant and initial owner invitation.
 
     Strictly protected: requires platform owner privileges.
     """
@@ -123,25 +121,6 @@ def create_tenant(
     )
     db.add(audit)
     db.commit()
-
-    # Lifecycle Hook: Auto-provision Chatwoot if configured
-    if getattr(settings, "CHATWOOT_AUTO_PROVISION", False):
-        try:
-            from ...services.sms.chatwoot_provisioning_service import provision_tenant_chatwoot
-
-            provision_result = provision_tenant_chatwoot(db=db, tenant_id=tenant.id)
-            if not provision_result.success:
-                logger.warning(
-                    f"Chatwoot auto-provisioning pending/failed for tenant {tenant.id} ({tenant.subdomain}): {provision_result.error_message}"
-                )
-            else:
-                logger.info(
-                    f"Chatwoot successfully auto-provisioned for tenant {tenant.id}: account_id={provision_result.chatwoot_account_id}"
-                )
-        except Exception as e:
-            logger.warning(
-                f"Fail-safe: Chatwoot auto-provisioning encountered an exception for tenant {tenant.id}: {e}"
-            )
 
     tenant_out = TenantOut.model_validate(tenant)
     tenant_out.invitation_token = invitation_token

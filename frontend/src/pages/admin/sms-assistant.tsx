@@ -12,7 +12,6 @@ import {
   PlayCircle, 
   Activity, 
   Inbox, 
-  Link2,
   BellRing,
   Sparkles,
 } from "lucide-react";
@@ -30,7 +29,6 @@ import SmsAccountsTab from "./sms/accounts";
 import SmsSettingsTab from "./sms/settings";
 import SmsSimulatorTab from "./sms/simulator";
 import SmsDiagnosticsTab from "./sms/diagnostics";
-import SmsChatwootTab from "./sms/chatwoot";
 
 const TABS_CONFIG = [
   { id: "messages", label: "Messages", icon: MessagesSquare, color: "text-indigo-500" },
@@ -38,7 +36,6 @@ const TABS_CONFIG = [
   { id: "arrivals", label: "Arrivals", icon: BellRing, color: "text-amber-500" },
   { id: "triage", label: "Draft Triage", icon: Sparkles, color: "text-indigo-500" },
   { id: "accounts", label: "SMS Lines", icon: UserSquare2, color: "text-foreground" },
-  { id: "chatwoot", label: "Chatwoot", icon: Link2, color: "text-foreground" },
   { id: "diagnostics", label: "Diagnostics", icon: Activity, color: "text-foreground" },
   { id: "simulator", label: "Simulator", icon: PlayCircle, color: "text-foreground" },
   { id: "bootcamp", label: "Bootcamp", icon: Bot, color: "text-purple-500" },
@@ -243,11 +240,6 @@ export default function SmsAssistantPage() {
           <TabsContent value="accounts" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
             <div tabIndex={0} role="region" aria-label="Accounts panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
               <SmsAccountsTab />
-            </div>
-          </TabsContent>
-          <TabsContent value="chatwoot" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
-            <div tabIndex={0} role="region" aria-label="Chatwoot panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
-              <SmsChatwootTab />
             </div>
           </TabsContent>
           <TabsContent value="settings" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">

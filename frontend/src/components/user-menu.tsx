@@ -1,5 +1,4 @@
-import { useState } from "react"
-import { LogOutIcon, SettingsIcon, UserRoundIcon, MessageSquareIcon, ExternalLinkIcon, Loader2Icon } from "lucide-react"
+import { LogOutIcon, SettingsIcon, UserRoundIcon } from "lucide-react"
 import { useNavigate } from "react-router-dom"
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -13,7 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { cn } from "@/lib/utils"
-import { apiClient, endAdminSession } from "@/lib/api"
+import { endAdminSession } from "@/lib/api"
 import { useAuth } from "@/context/auth-context"
 
 type UserMenuProps = {
@@ -23,32 +22,10 @@ type UserMenuProps = {
 
 export function UserMenu({ compact = false, className }: UserMenuProps) {
   const navigate = useNavigate()
-  const { user, role, isProvider, chatwootSsoUrl } = useAuth()
-  const [isLaunchingChatwoot, setIsLaunchingChatwoot] = useState(false)
+  const { user, role, isProvider } = useAuth()
 
   const handleLogout = () => {
     endAdminSession(navigate)
-  }
-
-  const handleOpenChatwoot = async () => {
-    try {
-      setIsLaunchingChatwoot(true)
-      const res = await apiClient.get<{ ok: boolean; data: { chatwoot_sso_url: string } }>('/api/admin/auth/chatwoot-sso')
-      if (res?.ok && res.data?.chatwoot_sso_url) {
-        window.open(res.data.chatwoot_sso_url, '_blank', 'noopener,noreferrer')
-        return
-      }
-    } catch {
-      // Fall back to stored SSO link if available
-      if (chatwootSsoUrl) {
-        window.open(chatwootSsoUrl, '_blank', 'noopener,noreferrer')
-        return
-      }
-      // If neither exists, open standard chatwoot URL
-      window.open('http://localhost:4000', '_blank', 'noopener,noreferrer')
-    } finally {
-      setIsLaunchingChatwoot(false)
-    }
   }
 
   const roleLabel =
@@ -110,21 +87,6 @@ export function UserMenu({ compact = false, className }: UserMenuProps) {
               Business settings
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem
-            disabled={isLaunchingChatwoot}
-            onSelect={(e) => {
-              e.preventDefault()
-              handleOpenChatwoot()
-            }}
-          >
-            {isLaunchingChatwoot ? (
-              <Loader2Icon className="h-4 w-4 animate-spin text-primary" />
-            ) : (
-              <MessageSquareIcon className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-            )}
-            <span>Chatwoot Workspace</span>
-            <ExternalLinkIcon className="ml-auto h-3 w-3 text-muted-foreground" />
-          </DropdownMenuItem>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>

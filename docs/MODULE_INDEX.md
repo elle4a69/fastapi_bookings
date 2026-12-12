@@ -22,7 +22,7 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/models/` | SQLAlchemy ORM Data Models | `__init__.py`, `additional_field.py`, `addon.py` | `.\.venv\Scripts\python.exe -m py_compile app/...` | **Compliant (Rule 10)** | [README.md](app/models/README.md) |
 | `app/schemas/` | Pydantic Schema Contracts | `__init__.py`, `booking.py`, `booking_series.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/schemas/README.md) |
 | `app/services/assistant/` | Assistant Runtime Services | `__init__.py`, `runtime_context.py`, `runtime_service.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/assistant/README.md) |
-| `app/services/auth/` | Application Business Services | `__init__.py`, `google_oidc.py`, `chatwoot_sso.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/auth/README.md) |
+| `app/services/auth/` | Application Business Services | `__init__.py`, `google_oidc.py`, `platform_owner_authority.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/auth/README.md) |
 | `app/services/booking/` | Core Booking Engine | `__init__.py`, `operational_window.py`, `availability_service.py` | `py -3.11 -m pytest tests/test_dynamic_itinera...` | **Compliant (Rule 10)** | [README.md](app/services/booking/README.md) |
 | `app/services/business_assistant/gpt_live/` | Business Assistant Foundation | `session_config.json`, `runtime.py`, `router.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/business_assistant/gpt_live/README.md) |
 | `app/services/business_assistant/onboarding/` | Business Assistant Foundation | `__init__.py`, `errors.py`, `schemas.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/business_assistant/onboarding/README.md) |
@@ -33,9 +33,8 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/services/identity/` | Application Business Services | `__init__.py`, `jwt_validator.py`, `logto_client.py` | `python -m pytest tests/test_wp1_logto_identit...` | **Compliant (Rule 10)** | [README.md](app/services/identity/README.md) |
 | `app/services/knowledge/` | Knowledge Subsystems & pgvector | `__init__.py`, `types.py`, `policy.py` | `python -m pytest tests/test_knowledge_phase1_...` | **Compliant (Rule 10)** | [README.md](app/services/knowledge/README.md) |
 | `app/services/localization/` | Dynamic Localization & Terminology | `presets.py`, `tenant_translation.py`, `translation.py` | `python -m pytest tests/test_tenant_translatio...` | **Compliant (Rule 10)** | [README.md](app/services/localization/README.md) |
-| `app/services/messaging/` | Chatwoot & Omnichannel Messaging | `chatwoot_handoff.py`, `__init__.py` | `python -m pytest tests/test_chatwoot_agentbot...` | **Compliant (Rule 10)** | [README.md](app/services/messaging/README.md) |
 | `app/services/platform_billing/` | Application Business Services | `__init__.py`, `entitlement_guard.py`, `flexprice_client.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/platform_billing/README.md) |
-| `app/services/` | Application Business Services | `agent_runner.py`, `availability_service.py`, `booking_form_resolver.py` | `python -m pytest tests/test_chatwoot_provisio...` | **Compliant (Rule 10)** | [README.md](app/services/README.md) |
+| `app/services/` | Application Business Services | `availability_service.py`, `booking_form_resolver.py`, `booking_relationship_resolver.py` | `python -m pytest tests/test_media_backend.py ...` | **Compliant (Rule 10)** | [README.md](app/services/README.md) |
 | `app/services/resident_agent/` | Autonomous Resident Sentinel | `__init__.py`, `alert_dispatcher.py`, `code_auditor.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/resident_agent/README.md) |
 | `app/services/routing/` | Routing & Geospatial Engine | `travel_service.py`, `geocoding.py`, `distance_calculator.py` | `python -m pytest tests/test_distance_calculat...` | **Compliant (Rule 10)** | [README.md](app/services/routing/README.md) |
 | `app/services/scheduling/` | Scheduling & Slot Allocation | `calcom_adapter.py`, `slot_allocation_service.py`, `scheduling_service.py` | `pytest tests/test_concurrency.py -v` | **Compliant (Rule 10)** | [README.md](app/services/scheduling/README.md) |
@@ -73,11 +72,11 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 
 ### 3.1 Application Business Services
 
-#### [Authentication, Google OIDC & Chatwoot SSO Service](app/services/auth/README.md) (`app/services/auth`)
-The `app/services/auth` module acts as the central identity broker and Single Sign-On (SSO) gateway for FastAPI Bookings. It owns: - Cryptographic verification of third-party Identity Provider tokens (Google OAuth2 / OpenID Connect). - Secure user sy...
-- **Key Files**: `__init__.py`, `google_oidc.py`, `chatwoot_sso.py`, `platform_owner_authority.py`
+#### [Authentication & Google OIDC Service](app/services/auth/README.md) (`app/services/auth`)
+The `app/services/auth` module acts as the central identity broker and Single Sign-On (SSO) gateway for FastAPI Bookings. It owns: - Cryptographic verification of third-party Identity Provider tokens (Google OAuth2 / OpenID Connect). - Multi-tenant J...
+- **Key Files**: `__init__.py`, `google_oidc.py`, `platform_owner_authority.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_wp0_security_contract.py -v`
-- **Known Debt/Issues**: 3 item(s) logged
+- **Known Debt/Issues**: 2 item(s) logged
 
 #### [AI Gateway & Policy Router](app/services/gateway/README.md) (`app/services/gateway`)
 The `app/services/gateway/` package centralizes outbound OpenAI Chat Completions requests, policy-based model routing, per-tenant sliding-window rate limiting, per-tenant budget tracking, and deterministic plain-language rule compilation....
@@ -99,9 +98,9 @@ The `app/services/platform_billing/` module implements the native SaaS billing a
 
 #### [Services Module](app/services/README.md) (`app/services`)
 This module contains the core business logic and external service integrations for the FastAPI Bookings engine. It serves as the middleware connecting our application's API endpoints to external SaaS providers, managing operations like tenant synchro...
-- **Key Files**: `agent_runner.py`, `availability_service.py`, `booking_form_resolver.py`, `booking_relationship_resolver.py`, `chatwoot.py`, `chatwoot_provisioner.py`, `clicksend.py`, `contact_sync.py`, `embed_configuration.py`, `fcm.py`, `geocoding.py`, `media_service.py`
-- **Verification**: `python -m pytest tests/test_chatwoot_provisioner.py -v`
-- **Known Debt/Issues**: 3 item(s) logged
+- **Key Files**: `availability_service.py`, `booking_form_resolver.py`, `booking_relationship_resolver.py`, `clicksend.py`, `embed_configuration.py`, `fcm.py`, `geocoding.py`, `media_service.py`, `outbox_service.py`, `outbox_worker.py`, `resource_service.py`, `retention_service.py`
+- **Verification**: `python -m pytest tests/test_media_backend.py -v`
+- **Known Debt/Issues**: 2 item(s) logged
 
 ### 3.2 Application Module
 
@@ -139,7 +138,7 @@ The `app/services/resident_agent/` module provides persistent, autonomous codeba
 
 #### [SMS Assistant & Autonomous Dialogue Engine](app/services/sms/README.md) (`app/services/sms`)
 The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication. - Tenant-scoped direct SMS/MMS transp...
-- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `chatwoot_industry_service.py`, `chatwoot_provisioning_service.py`, `chatwoot_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`
+- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`, `outbox_worker.py`, `pii_scrubber.py`, `prompt_builder.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -163,15 +162,7 @@ This package owns tenant- and user-scoped persistence operations, bounded text g
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_business_assistant_foundation.py ``
 - **Known Debt/Issues**: 4 item(s) logged
 
-### 3.8 Chatwoot & Omnichannel Messaging
-
-#### [Chatwoot Messaging & Human Handoff Service](app/services/messaging/README.md) (`app/services/messaging`)
-The `app/services/messaging` package owns: - Headless asynchronous API calls to external Chatwoot instances for human escalation (`handoff_to_human`). - Direct outbound bot message delivery into active Chatwoot conversation threads (`send_bot_message...
-- **Key Files**: `chatwoot_handoff.py`, `__init__.py`
-- **Verification**: `python -m pytest tests/test_chatwoot_agentbot.py -k "handoff" -v`
-- **Known Debt/Issues**: 3 item(s) logged
-
-### 3.9 Communication Channel Transports
+### 3.8 Communication Channel Transports
 
 #### [Channel-Neutral Messaging Module](app/services/channel/README.md) (`app/services/channel`)
 The **Channel-Neutral Messaging Module** introduces an omnichannel domain model and service foundation for FastAPI Bookings. It decouples the core booking and messaging infrastructure from SMS-specific transports, enabling first-class support for mul...
@@ -179,7 +170,7 @@ The **Channel-Neutral Messaging Module** introduces an omnichannel domain model 
 - **Verification**: `.\.venv\Scripts\python -m pytest -q tests/test_channel_neutral_foundation.py tests/test_channel_neutral.py tests/test_channel_neutral_auditor_edge_cases.py`
 - **Known Debt/Issues**: 2 item(s) logged
 
-### 3.10 Core Booking Engine
+### 3.9 Core Booking Engine
 
 #### [Booking Domain Service & Dynamic Itinerary Engine](app/services/booking/README.md) (`app/services/booking`)
 The `app.services.booking` module is the authoritative domain engine for: - **5-Segment Operational Window Engine**: Calculating exact operational boundaries for in-call and out-call appointments:   `[Inbound Operational Travel] -> [Pre-Buffer] -> [C...
@@ -187,7 +178,7 @@ The `app.services.booking` module is the authoritative domain engine for: - **5-
 - **Verification**: `py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.11 Core Configuration & Telemetry
+### 3.10 Core Configuration & Telemetry
 
 #### [Core Configuration, Security, Redis & Telemetry](app/core/README.md) (`app/core`)
 The `app/core/` package encapsulates cross-cutting concerns for the application: - Environment settings and secrets loading via Pydantic (`config.py`). - Tenant/provider/service capability validation (`capability_validator.py`). - Voice assistant ope...
@@ -195,7 +186,7 @@ The `app/core/` package encapsulates cross-cutting concerns for the application:
 - **Verification**: `python -m pytest tests/test_telemetry_pipeline.py -v`
 - **Known Debt/Issues**: 4 item(s) logged
 
-### 3.12 Database Engine & Sessions
+### 3.11 Database Engine & Sessions
 
 #### [Database Management & Connection Subsystem](app/db/README.md) (`app/db`)
 The `app/db/` module is the authoritative connection management, session lifecycle, and engine configuration layer for **FastAPI Bookings**....
@@ -203,7 +194,7 @@ The `app/db/` module is the authoritative connection management, session lifecyc
 - **Verification**: `.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, '.'); from app.db.database import engine; print(engine.connect().execute(__import__('sqlalchemy').text('SELECT 1')).scalar())"`
 - **Known Debt/Issues**: 4 item(s) logged
 
-### 3.13 Database Schema Migrations
+### 3.12 Database Schema Migrations
 
 #### [Database Migrations Architecture & Ledger](alembic/README.md) (`alembic`)
 The `alembic/` package manages relational schema migrations, version tracking, and schema evolution for **FastAPI Bookings**....
@@ -211,7 +202,7 @@ The `alembic/` package manages relational schema migrations, version tracking, a
 - **Verification**: `.\.venv\Scripts\alembic.exe heads`
 - **Known Debt/Issues**: 9 item(s) logged
 
-### 3.14 Documentation & Architecture Catalog
+### 3.13 Documentation & Architecture Catalog
 
 #### [codex-control-centre Architecture Decision Records](docs/architecture/README.md) (`docs/architecture`)
 This directory records binding architectural decisions for FastAPI Bookings. It owns concise decision records that define system boundaries, terminology, authority, migration and rollback rules before implementation begins. Detailed product research ...
@@ -231,7 +222,7 @@ This documentation suite serves as the single source of truth for the system arc
 - **Verification**: `python scripts/verify_living_docs.py`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.15 Dynamic Localization & Terminology
+### 3.14 Dynamic Localization & Terminology
 
 #### [Dynamic Wording & Industry Translations Engine](app/services/localization/README.md) (`app/services/localization`)
 The Localization and Translation Engine owns: - Multi-industry vocabulary adaptability across Allied Health, Automotive, Salons/Wellness, and Professional Services. - Three-tier cascading terminology resolution: System Defaults -> Industry Preset -> ...
@@ -239,7 +230,7 @@ The Localization and Translation Engine owns: - Multi-industry vocabulary adapta
 - **Verification**: `python -m pytest tests/test_tenant_translations.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.16 Frontend Admin Assistant Studio
+### 3.15 Frontend Admin Assistant Studio
 
 #### [Assistant Studio UI & API Architecture](frontend/src/pages/admin/assistant-studio/README.md) (`frontend/src/pages/admin/assistant-studio`)
 The Assistant Studio owns: - **Zero-Mock Platform Compliance (AGENTS.md Rule 3)**: Eliminates synthetic `setTimeout` handlers and hardcoded simulated state; every control communicates with real backend APIs mounted under `/api/admin/assistant-studio`...
@@ -247,7 +238,7 @@ The Assistant Studio owns: - **Zero-Mock Platform Compliance (AGENTS.md Rule 3)*
 - **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_assistant_studio_api.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.17 Frontend Admin Business Assistant
+### 3.16 Frontend Admin Business Assistant
 
 #### [Business Assistant Frontend](frontend/src/pages/admin/business-assistant/README.md) (`frontend/src/pages/admin/business-assistant`)
 This module delivers both a full-page Business Assistant management view, a persistent application-wide floating drawer accessible across all authenticated admin routes, and the client-side execution framework for voice-first onboarding assistance....
@@ -255,7 +246,7 @@ This module delivers both a full-page Business Assistant management view, a pers
 - **Verification**: `npm test`
 - **Known Debt/Issues**: 6 item(s) logged
 
-### 3.18 Frontend Admin Catalog & Services
+### 3.17 Frontend Admin Catalog & Services
 
 #### [Service Catalog & Capacity Management](frontend/src/pages/admin/catalog/README.md) (`frontend/src/pages/admin/catalog`)
 The catalog module owns: - **Services Management** (`services.tsx`): Treatment catalog, duration settings (15m–180m), base prices, deposit requirements, buffer times, and provider eligibility. - **Locations & Branches** (`locations.tsx`): Physical cl...
@@ -263,7 +254,7 @@ The catalog module owns: - **Services Management** (`services.tsx`): Treatment c
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.19 Frontend Admin Finance & Billing
+### 3.18 Frontend Admin Finance & Billing
 
 #### [Admin Finance & Billing Operations](frontend/src/pages/admin/finance/README.md) (`frontend/src/pages/admin/finance`)
 The `frontend/src/pages/admin/finance/` directory implements financial administration for **FastAPI Bookings**. It encompasses accounts receivable, payment transaction processing, jurisdictional tax calculations, discount campaigns, and payment gatew...
@@ -271,7 +262,7 @@ The `frontend/src/pages/admin/finance/` directory implements financial administr
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 2 item(s) logged
 
-### 3.20 Frontend Admin SMS Workspace
+### 3.19 Frontend Admin SMS Workspace
 
 #### [SMS Assistant Control Center](frontend/src/pages/admin/sms/README.md) (`frontend/src/pages/admin/sms`)
 The `frontend/src/pages/admin/sms/` directory provides the command and operations center for the conversational SMS AI agent in **FastAPI Bookings**. It gives operational staff real-time visibility and intervention authority over inbound and outbound...
@@ -279,7 +270,7 @@ The `frontend/src/pages/admin/sms/` directory provides the command and operation
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 7 item(s) logged
 
-### 3.21 Frontend Admin Schedule Calendar
+### 3.20 Frontend Admin Schedule Calendar
 
 #### [Admin Schedule Module](frontend/src/pages/admin/schedule/README.md) (`frontend/src/pages/admin/schedule`)
 The Admin Schedule module owns: - Weekly recurring working hours template configuration per provider (`weekly_schedule`). - Date-specific special day overrides (`ProviderSpecialDay` via `/api/admin/providers/{id}/special-days` and `/api/admin/schedul...
@@ -287,7 +278,7 @@ The Admin Schedule module owns: - Weekly recurring working hours template config
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.22 Frontend Administration Views
+### 3.21 Frontend Administration Views
 
 #### [Development Supervisor V2 UI](frontend/src/pages/admin/codex-supervisor/README.md) (`frontend/src/pages/admin/codex-supervisor`)
 This is the ground-up V2 Development Supervisor at `/admin/coding-cockpit-v2`. It provides mission-first planning, active-run management, and fail-closed structural evidence audit surfaces. It consumes the native Control Centre V2 supervisor facade w...
@@ -325,7 +316,7 @@ The `frontend/src/pages/admin/website/` directory provides the diffing, stalenes
 - **Verification**: `npm test`
 - **Known Debt/Issues**: 4 item(s) logged
 
-### 3.23 Frontend Client Portal
+### 3.22 Frontend Client Portal
 
 #### [Client Self-Service Portal & Dispute Center](frontend/src/pages/portal/README.md) (`frontend/src/pages/portal`)
 The Client Self-Service Portal owns: - Fast OTP phone or email authentication for friction-free customer access without passwords. - Viewing upcoming and historical appointments with real-time status. - 1-tap appointment reschedule and cancellation a...
@@ -333,7 +324,7 @@ The Client Self-Service Portal owns: - Fast OTP phone or email authentication fo
 - **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_client_portal.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.24 Frontend Public Booking Widget
+### 3.23 Frontend Public Booking Widget
 
 #### [Public Surface: Single-Page Website, Marketplace & High-Converting Onboarding](frontend/src/pages/public/README.md) (`frontend/src/pages/public`)
 The public module owns: 1. **Public Single-Page Website** (`/site` or `/site/:subdomain`): A responsive, branded website generated by the business owner via the Website Builder. 2. **Embedded Booking Engine**: Directly embedded within `/site` or `/bo...
@@ -341,15 +332,15 @@ The public module owns: 1. **Public Single-Page Website** (`/site` or `/site/:su
 - **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_public_onboarding_and_invitation_contract.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.25 HTTP REST API Endpoints
+### 3.24 HTTP REST API Endpoints
 
 #### [HTTP REST API Layer](app/api/routers/README.md) (`app/api/routers`)
 The API router module owns: - HTTP ingress, routing, path parameter validation, and JSON serialization. - Public intake endpoints for the frontend booking widget and client portal. - Authenticated administration endpoints for owners, managers, and se...
 - **Key Files**: `main.py`, `deps.py`, `__init__.py`, `auth.py`, `identity.py`, `tenants.py`, `tenant_modules.py`, `platform_billing.py`, `flexprice_webhooks.py`, `platform_health.py`, `audit.py`, `general_systems.py`
 - **Verification**: `pytest tests/test_security_isolation_remediation.py -v`
-- **Known Debt/Issues**: 10 item(s) logged
+- **Known Debt/Issues**: 4 item(s) logged
 
-### 3.26 Knowledge Subsystems & pgvector
+### 3.25 Knowledge Subsystems & pgvector
 
 #### [Knowledge Architecture & pgvector Subsystem](app/services/knowledge/README.md) (`app/services/knowledge`)
 The **Knowledge Subsystem** provides a multi-tenant, provider-isolated semantic memory and cache layer built directly on PostgreSQL `pgvector` (HNSW cosine index) and Redis. It serves as the long-term epistemic memory for business rules, durable fact...
@@ -357,7 +348,7 @@ The **Knowledge Subsystem** provides a multi-tenant, provider-isolated semantic 
 - **Verification**: `python -m pytest tests/test_knowledge_phase1_gateway.py -v`
 - **Known Debt/Issues**: 6 item(s) logged
 
-### 3.27 Mapbox GL Geospatial Discovery Prototype
+### 3.26 Mapbox GL Geospatial Discovery Prototype
 
 #### [Mapbox Discovery & Visualization Client](mapbox/README.md) (`mapbox`)
 The `mapbox/` directory contains a dedicated, standalone React/Vite single-page web client (`fastapi-bookings-front-end-mapbox`) built to visualize multi-tenant booking discovery on an interactive Mapbox-GL map....
@@ -365,7 +356,7 @@ The `mapbox/` directory contains a dedicated, standalone React/Vite single-page 
 - **Verification**: `npm run check`
 - **Known Debt/Issues**: 10 item(s) logged
 
-### 3.28 Operational Automation & Release Gates
+### 3.27 Operational Automation & Release Gates
 
 #### [Automated Audit Gate and Lifecycle Hooks](scripts/hooks/README.md) (`scripts/hooks`)
 The `scripts/hooks/` package provides automated lifecycle hooks and gatekeeper scripts integrated directly with the Antigravity Agent runtime and Git change-control processes....
@@ -377,9 +368,9 @@ The `scripts/hooks/` package provides automated lifecycle hooks and gatekeeper s
 The operational scripts suite owns: - **Deterministic Test & Demo Seeding** (`seed_clean_numbered_data.py`, `seed_demo_structured_catalog.py`): Populates consistent numbered entities (Client 1..5, Provider 1..2, Service 1..5) and full structured demo...
 - **Key Files**: `verify_living_docs.py`, `verify_zero_console_errors.py`, `index_living_docs.py`, `query_docs.py`, `seed_clean_numbered_data.py`, `verify_production_secrets.py`, `module_manifest.json`, `MODULE_INDEX.md`, `generate_pwa_icons.py`, `import_assistant_ui_data.py`, `manage_platform_owner.py`, `proxy_5173.py`
 - **Verification**: `python scripts/verify_living_docs.py`
-- **Known Debt/Issues**: 3 item(s) logged
+- **Known Debt/Issues**: 2 item(s) logged
 
-### 3.29 Pydantic Schema Contracts
+### 3.28 Pydantic Schema Contracts
 
 #### [Pydantic API Schemas](app/schemas/README.md) (`app/schemas`)
 The `app/schemas/` package defines the Pydantic v2 request, response, and domain-contract data models for the FastAPI Bookings backend. Every HTTP boundary—admin management APIs, public booking and portal endpoints, Business Assistant workflows, SMS ...
@@ -387,7 +378,7 @@ The `app/schemas/` package defines the Pydantic v2 request, response, and domain
 - **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_onboarding_schemas.py tests/test_provider_list_schema.py tests/test_webhook_safety.py tests/test_tenant_modules.py tests/test_tenant_translations.py`
 - **Known Debt/Issues**: 4 item(s) logged
 
-### 3.30 React Frontend SPA
+### 3.29 React Frontend SPA
 
 #### [FastAPI Bookings — Frontend Application & PWA](frontend/README.md) (`frontend`)
 The frontend provides the complete client and administrative interface across multiple operational surfaces: 1. **Admin Workspace** (`/admin`, `/admin/dashboard`, `/admin/calendar`, `/admin/bookings`, etc.): Comprehensive staff and management control...
@@ -418,7 +409,7 @@ This directory contains shared browser utilities: the authenticated API client a
 - **Verification**: `npm test`
 - **Known Debt/Issues**: 3 item(s) logged
 
-### 3.31 Routing & Geospatial Engine
+### 3.30 Routing & Geospatial Engine
 
 #### [Routing & Geospatial Services](app/services/routing/README.md) (`app/services/routing`)
 The **Routing & Geospatial Services** subsystem provides decoupled dual-route calculations, geographic coordinate resolution, and address standardization for FastAPI Bookings: - **Commercial Travel Calculation (Chargeable Travel)**: Determines what t...
@@ -426,7 +417,7 @@ The **Routing & Geospatial Services** subsystem provides decoupled dual-route ca
 - **Verification**: `python -m pytest tests/test_distance_calculator.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
-### 3.32 SQLAlchemy ORM Data Models
+### 3.31 SQLAlchemy ORM Data Models
 
 #### [Data Models & Persistence Architecture](app/models/README.md) (`app/models`)
 The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schema for **FastAPI Bookings**....
@@ -434,7 +425,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Verification**: `.\.venv\Scripts\python.exe -m py_compile app/models/*.py`
 - **Known Debt/Issues**: 10 item(s) logged
 
-### 3.33 Scheduling & Slot Allocation
+### 3.32 Scheduling & Slot Allocation
 
 #### [Scheduling Engine & Cal.com Adapter](app/services/scheduling/README.md) (`app/services/scheduling`)
 The Scheduling Engine owns: - Computation of available appointment windows based on provider working hours, shift schedules, custom breaks, and blackout dates. - Service buffer calculation (minimum buffer before and after appointments). - Discrete 15...
@@ -442,7 +433,7 @@ The Scheduling Engine owns: - Computation of available appointment windows based
 - **Verification**: `pytest tests/test_concurrency.py -v`
 - **Known Debt/Issues**: 2 item(s) logged
 
-### 3.34 Semantic Memory Curation
+### 3.33 Semantic Memory Curation
 
 #### [Knowledge Curation](app/services/curation/README.md) (`app/services/curation`)
 `app/services/curation/` governs reusable tenant knowledge for the FastAPI Bookings responder. It owns privacy scrubbing, durable-versus-dynamic classification, proposal generation, operator review and safe retrieval....
@@ -471,4 +462,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 04:51:25Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 05:13:12Z by `scripts/index_living_docs.py`.*

@@ -1,9 +1,9 @@
 """Two-Way Alert Channel & Remote Approval Dispatcher for Resident Autonomous Agent.
 
-Dispatches urgent alerts for CRITICAL issues directly to Chatwoot inboxes and/or SMS,
+Dispatches urgent alerts for CRITICAL issues directly to SMS,
 formatting structured remote action triggers like:
     APPROVE <plan_id>
-allowing operations staff to trigger autonomous remediations remotely from mobile SMS or Chatwoot.
+allowing operations staff to trigger autonomous remediations remotely from mobile SMS.
 """
 
 import os
@@ -16,22 +16,19 @@ logger = logging.getLogger(__name__)
 
 
 class AlertDispatcher:
-    """Dispatches critical alerts across Chatwoot and SMS with remote approval instructions."""
+    """Dispatches critical alerts via SMS with remote approval instructions."""
 
     def __init__(self) -> None:
         self.dispatched_alerts: List[Dict[str, Any]] = []
-        self.chatwoot_enabled: bool = bool(os.getenv("CHATWOOT_ACCESS_TOKEN"))
         self.sms_alerts_enabled: bool = bool(os.getenv("ALERT_SMS_PHONE_NUMBER"))
         self.alert_phone_number: Optional[str] = os.getenv("ALERT_SMS_PHONE_NUMBER")
 
     def get_dispatch_status(self) -> Dict[str, Any]:
         """Return readiness status for two-way alert dispatching."""
         # Re-check environment in case tokens were provided dynamically
-        chatwoot_ready = bool(os.getenv("CHATWOOT_ACCESS_TOKEN"))
         sms_ready = bool(os.getenv("ALERT_SMS_PHONE_NUMBER") or os.getenv("TWILIO_ACCOUNT_SID"))
 
         return {
-            "chatwoot_ready": chatwoot_ready,
             "sms_ready": sms_ready,
             "remote_approval_enabled": True,
             "supported_commands": ["APPROVE <plan_id>", "STATUS", "ROLLBACK <plan_id>"],
@@ -68,30 +65,7 @@ class AlertDispatcher:
         channels_dispatched: List[str] = []
         alert_id = f"alert_{uuid.uuid4().hex[:8]}"
 
-        # 1. Dispatch to Chatwoot if available
-        chatwoot_sent = False
-        chatwoot_token = os.getenv("CHATWOOT_ACCESS_TOKEN")
-        target_account = account_id or int(os.getenv("CHATWOOT_DEFAULT_ACCOUNT_ID", "1"))
-        target_conv = conversation_id or int(os.getenv("CHATWOOT_DEFAULT_CONVERSATION_ID", "1"))
-
-        if chatwoot_token:
-            try:
-                from ...services.chatwoot import chatwoot_client
-                await chatwoot_client.send_message(
-                    account_id=target_account,
-                    conversation_id=target_conv,
-                    message=message_body,
-                    is_private=True,
-                )
-                channels_dispatched.append("chatwoot")
-                chatwoot_sent = True
-            except Exception as cw_err:
-                logger.warning("Failed sending Chatwoot alert for %s: %s", issue_id, cw_err)
-                channels_dispatched.append("chatwoot_simulated")
-        else:
-            channels_dispatched.append("chatwoot_simulated")
-
-        # 2. Dispatch to SMS if configured
+        # Dispatch to SMS if configured
         target_phone = os.getenv("ALERT_SMS_PHONE_NUMBER")
         if target_phone:
             channels_dispatched.append(f"sms:{target_phone}")
@@ -106,7 +80,6 @@ class AlertDispatcher:
             "command": action_command,
             "message": message_body,
             "channels": channels_dispatched,
-            "chatwoot_dispatched": chatwoot_sent,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "DISPATCHED",
         }

@@ -78,7 +78,7 @@ export const HealthSentinels: React.FC<HealthSentinelsProps> = ({
           <div>
             <h2 className="text-sm font-semibold text-foreground">Subsystem Health Sentinels</h2>
             <p className="text-xs text-muted-foreground">
-              Real-time OpenTelemetry baselines, SMS queue safety, and Chatwoot synchronization status.
+              Real-time OpenTelemetry baselines, SMS queue safety, and delivery status.
             </p>
           </div>
         </div>
@@ -136,7 +136,7 @@ export const HealthSentinels: React.FC<HealthSentinelsProps> = ({
             </div>
           </CardContent>
           <CardFooter className="pt-0 text-[11px] text-muted-foreground justify-center border-t py-2 bg-muted/20">
-            Composite score (OTel, Outbox, Chatwoot, Code)
+            Composite score (OTel, Outbox, Code)
           </CardFooter>
         </Card>
 
@@ -221,7 +221,7 @@ export const HealthSentinels: React.FC<HealthSentinelsProps> = ({
           </CardFooter>
         </Card>
 
-        {/* SMS Outbox & Chatwoot Sync Card */}
+        {/* SMS Outbox & Delivery Queues Card */}
         <Card className="shadow-sm border bg-card">
           <CardHeader className="pb-2">
             <CardTitle className="text-xs font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1.5">
@@ -243,10 +243,6 @@ export const HealthSentinels: React.FC<HealthSentinelsProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-muted-foreground">SMS Retry Backlog:</span>
               <span className="font-medium">{statusData?.outbox_status?.retry_backlog ?? 0}</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground">Chatwoot Bindings:</span>
-              <span className="font-medium">{statusData?.chatwoot_status?.active_bindings ?? 0} Active</span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-muted-foreground">Dead Letters:</span>
@@ -276,7 +272,7 @@ export const HealthSentinels: React.FC<HealthSentinelsProps> = ({
               Continuous Autonomous Surveillance
             </h3>
             <p className="text-xs text-muted-foreground mt-1 max-w-2xl leading-relaxed">
-              The Resident Sentinel continuously monitors SMS delivery leases, Chatwoot webhook ciphers,
+              The Resident Sentinel continuously monitors SMS delivery leases, webhook boundaries,
               uncommitted git worktrees, and security boundaries. Trigger a deep sweep anytime to refresh live state.
             </p>
           </div>

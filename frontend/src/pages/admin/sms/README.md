@@ -9,7 +9,6 @@ Key responsibilities:
 - **Draft Triage Queue**: Human-in-the-loop review station for pending AI drafts before message dispatch.
 - **Persona Bootcamp & Prompt Playground**: Fine-tune agent tone, instructions, and business FAQs.
 - **Scenario Simulator**: Execute synthetic customer conversations and arrival sequences without incurring carrier SMS fees.
-- **Chatwoot Staff Messaging Integration**: Map provider lines to Chatwoot inboxes for external agent escalation, with automated 1-click inboxes provisioning.
 
 ---
 
@@ -25,7 +24,6 @@ frontend/src/pages/admin/sms/
 ├── assistant-messages-page.tsx # Dedicated mobile-first messages workspace
 ├── assistant-thread-panel.tsx  # Unified reusable thread workspace component (live messages & bootcamp simulation)
 ├── bootcamp-settings-tab.tsx   # Isolated Bootcamp settings (agent config, system prompts, learned facts, style preview)
-├── chatwoot.tsx                # Chatwoot inbox mappings, webhook sync & token bindings
 ├── diagnostics.tsx             # Carrier latency, webhook health & message delivery telemetry
 ├── inbox.tsx                   # 3-pane SMS triage workspace, timeline stream, context & notes panel
 ├── operations-state.ts         # Pure inbox filter and ordering rules
@@ -37,7 +35,7 @@ frontend/src/pages/admin/sms/
 ```
 
 ### Core Components & Sub-Tabs
-- **SMS Assistant Master Shell ([`../sms-assistant.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms-assistant.tsx))**: Houses the consolidated operational tab navigator (`Messages`, `Inbox`, `Arrivals`, `Draft Triage`, `SMS Lines`, `Chatwoot`, `Diagnostics`, `Simulator`, `Bootcamp`, `Assistant Studio`). Supports event-driven cross-tab switching via the `sms-navigate-tab` custom event. Features an interactive horizontal tabs slider docked flush against the top border with a thin divider (`border-b border-border/80 bg-card/60 backdrop-blur-xs`), equipped with Left and Right slide/scroll buttons, edge gradient fade masks indicating off-screen overflow, strict non-wrapping tabs (`flex-nowrap shrink-0 whitespace-nowrap`), and automatic centering of active tabs. Docks flush within the route-aware operational viewport with zero outer padding (`p-0`) and zero tabs spacing bloat (`space-y-0`). Includes the persistent mobile bottom navigation bar (`data-testid="mobile-bottom-nav"`) spanning 7 operational tabs (`Messages`, `Inbox`, `Arrivals`, `Triage`, `Lines`, `SMS Sim`, `Studio`) docking flush beneath the composer. Legacy dead `console` tab has been removed from the navigation bar.
+- **SMS Assistant Master Shell ([`../sms-assistant.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms-assistant.tsx))**: Houses the consolidated operational tab navigator (`Messages`, `Inbox`, `Arrivals`, `Draft Triage`, `SMS Lines`, `Diagnostics`, `Simulator`, `Bootcamp`, `Assistant Studio`). Supports event-driven cross-tab switching via the `sms-navigate-tab` custom event. Features an interactive horizontal tabs slider docked flush against the top border with a thin divider (`border-b border-border/80 bg-card/60 backdrop-blur-xs`), equipped with Left and Right slide/scroll buttons, edge gradient fade masks indicating off-screen overflow, strict non-wrapping tabs (`flex-nowrap shrink-0 whitespace-nowrap`), and automatic centering of active tabs. Docks flush within the route-aware operational viewport with zero outer padding (`p-0`) and zero tabs spacing bloat (`space-y-0`). Includes the persistent mobile bottom navigation bar (`data-testid="mobile-bottom-nav"`) spanning 7 operational tabs (`Messages`, `Inbox`, `Arrivals`, `Triage`, `Lines`, `SMS Sim`, `Studio`) docking flush beneath the composer. Legacy dead `console` tab has been removed from the navigation bar.
 - **Unified Assistant Thread Workspace ([`assistant-thread-panel.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/assistant-thread-panel.tsx))**: Reusable, theme-aware conversation stream component shared between the live Messages tab and Tori Boot Camp. Provides a unified active conversation workspace:
   - Header bar with title, subtitle, back button, pin/block badges, and AI On/Off takeover toggle with compact vertical padding (`px-3 py-2`).
   - Expandable high-visibility red Information Request Accordion (`bg-red-700 hover:bg-red-800 text-white`) with prompt viewer, staff ground-truth textarea, and "Send reply and save learning" submission.
@@ -80,7 +78,6 @@ frontend/src/pages/admin/sms/
 
 ### External Integrations
 - **SMS Gateways**: Tenant-scoped `simulator`, `mobilemessage` (SMS-only AU), and `android_gateway` (SMS + MMS with `base_url`, optional `sim_number` 1–3, `username`, `password`, and `webhook_secret`) lines registered under `/admin/sms-assistant` (`SMS Lines` tab). Credentials are stored Fernet-encrypted server-side and never returned in plaintext.
-- **Chatwoot Messaging**: [`chatwoot.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/chatwoot.tsx) manages staff-visible configuration and status. Credentials remain server-side; raw tokens and webhook secrets must never be returned to the frontend. Enforces Same-Tenancy Binding Security Lockdown: bindings are locked to `tenant.chatwoot_account_id` (indicated via 🔒 Account header badge and modal notice), manual Account ID/URL/Token inputs are removed from creation dialogs, 1-click Auto-Provisioning triggers automated inbox/binding synchronization (`POST /api/admin/sms/chatwoot/provision`), and manual overrides within the same tenancy remain fully supported (Provider selector, Inbox ID input, and Enable switch).
 
 ### Backend Endpoints
 - `GET /api/admin/sms/conversations`: Lists active SMS threads.
@@ -122,11 +119,6 @@ frontend/src/pages/admin/sms/
 - `POST /api/admin/sms/bootcamp/profile/undo`: Reverts to the previous style calibration.
 - `GET /api/admin/sms/bootcamp/settings`: Fetches isolated Bootcamp agent settings and prompt templates.
 - `PUT /api/admin/sms/bootcamp/settings`: Persists isolated Bootcamp agent settings and prompt templates.
-- `GET /api/admin/sms/chatwoot/bindings`: Lists Chatwoot inbox mappings for current tenant.
-- `POST /api/admin/sms/chatwoot/bindings`: Creates provider Chatwoot binding (locked to tenant account ID).
-- `PUT /api/admin/sms/chatwoot/bindings/{id}`: Updates provider Chatwoot binding (locked to same tenancy).
-- `DELETE /api/admin/sms/chatwoot/bindings/{id}`: Removes provider Chatwoot binding.
-- `POST /api/admin/sms/chatwoot/provision`: Triggers automated tenant inbox and binding synchronization.
 
 ---
 

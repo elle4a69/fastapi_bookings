@@ -84,26 +84,11 @@ async def admin_login(
         "tenant_id": user.tenant_id,
     })
 
-    chatwoot_sso_url = None
-    if tenant.chatwoot_account_id:
-        try:
-            from ...services.auth.chatwoot_sso import sync_user_to_chatwoot_platform, generate_chatwoot_sso_url
-            chatwoot_uid = await sync_user_to_chatwoot_platform(user, tenant.chatwoot_account_id)
-            if chatwoot_uid:
-                if user.chatwoot_user_id != chatwoot_uid:
-                    user.chatwoot_user_id = chatwoot_uid
-                    db.commit()
-                chatwoot_sso_url = await generate_chatwoot_sso_url(chatwoot_uid)
-        except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning("Chatwoot SSO link generation skipped: %s", exc)
-
     return {
         "ok": True,
         "data": {
             "access_token": token,
             "token_type": "bearer",
-            "chatwoot_sso_url": chatwoot_sso_url,
         }
     }
 
@@ -130,7 +115,6 @@ async def google_login(
         )
 
     from ...services.auth.google_oidc import verify_google_id_token
-    from ...services.auth.chatwoot_sso import sync_user_to_chatwoot_platform, generate_chatwoot_sso_url
 
     try:
         claims = verify_google_id_token(body.id_token)
@@ -227,25 +211,11 @@ async def google_login(
         "tenant_id": user.tenant_id,
     })
 
-    chatwoot_sso_url = None
-    if tenant.chatwoot_account_id:
-        try:
-            chatwoot_uid = await sync_user_to_chatwoot_platform(user, tenant.chatwoot_account_id)
-            if chatwoot_uid:
-                if user.chatwoot_user_id != chatwoot_uid:
-                    user.chatwoot_user_id = chatwoot_uid
-                    db.commit()
-                chatwoot_sso_url = await generate_chatwoot_sso_url(chatwoot_uid)
-        except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning("Chatwoot SSO link generation skipped: %s", exc)
-
     return {
         "ok": True,
         "data": {
             "access_token": token,
             "token_type": "bearer",
-            "chatwoot_sso_url": chatwoot_sso_url,
             "user": {
                 "id": user.id,
                 "login": user.login,
@@ -293,7 +263,6 @@ def get_public_auth_config():
         "data": {
             "google_client_id": current_settings.GOOGLE_CLIENT_ID or "",
             "google_sso_enabled": True,
-            "chatwoot_enabled": bool(current_settings.CHATWOOT_BASE_URL),
         },
     }
 
@@ -318,40 +287,8 @@ def get_auth_me(
             "first_name": current_user.first_name,
             "last_name": current_user.last_name,
             "avatar_url": current_user.avatar_url,
-            "chatwoot_user_id": current_user.chatwoot_user_id,
         },
     }
-
-
-@router.get("/admin/auth/chatwoot-sso", tags=["auth"])
-async def get_chatwoot_sso_link(
-    current_user: User = Depends(get_current_user),
-    tenant: Tenant = Depends(get_current_tenant),
-    db: Session = Depends(get_db),
-):
-    """Generate a single-use SSO link for the current authenticated user into Chatwoot."""
-    if not tenant.chatwoot_account_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Chatwoot is not connected for this tenant."
-        )
-    from ...services.auth.chatwoot_sso import sync_user_to_chatwoot_platform, generate_chatwoot_sso_url
-    chatwoot_uid = await sync_user_to_chatwoot_platform(current_user, tenant.chatwoot_account_id)
-    if not chatwoot_uid:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to synchronize user to Chatwoot platform."
-        )
-    if current_user.chatwoot_user_id != chatwoot_uid:
-        current_user.chatwoot_user_id = chatwoot_uid
-        db.commit()
-    url = await generate_chatwoot_sso_url(chatwoot_uid)
-    if not url:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to generate Chatwoot SSO link."
-        )
-    return {"ok": True, "data": {"chatwoot_sso_url": url}}
 
 
 @router.post("/admin/users", response_model=UserResponse, tags=["auth"])

@@ -251,15 +251,6 @@ class Settings(BaseSettings):
     # OSRM Settings
     OSRM_BASE_URL: str = Field("https://router.project-osrm.org", description="OSRM routing base URL")
 
-    # Chatwoot Settings
-    CHATWOOT_BASE_URL: str = Field("http://localhost:4000", description="Chatwoot base URL")
-    CHATWOOT_API_ACCESS_TOKEN: str = Field("", description="Chatwoot API access token")
-    CHATWOOT_PLATFORM_API_TOKEN: str = Field("", description="Chatwoot Platform API access token for account provisioning")
-    CHATWOOT_PLATFORM_ACCESS_TOKEN: str = Field("", description="Chatwoot Platform API access token for account provisioning")
-    AGENT_WEBHOOK_URL: str = Field("http://localhost:7080/api/v1/chatwoot/webhook", description="Agent webhook URL to receive Chatwoot events")
-    CHATWOOT_WEBHOOK_SECRET: str = Field("", description="Chatwoot webhook secret")
-    CHATWOOT_AUTO_PROVISION: bool = Field(False, description="Automatically provision Chatwoot account/inboxes on tenant creation")
-
     # Outbox settings
     OUTBOX_POLL_INTERVAL: float = Field(5.0, description="Outbox worker polling interval in seconds")
     OUTBOX_MAX_RETRIES: int = Field(5, ge=1, le=100, description="Maximum attempts snapshotted on new outbox events")

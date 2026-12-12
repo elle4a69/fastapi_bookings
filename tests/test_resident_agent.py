@@ -83,7 +83,7 @@ def test_resident_agent_status_endpoint(client, resident_agent_admin):
     assert data["status"] in {"HEALTHY", "DEGRADED", "CRITICAL"}
     assert "telemetry_baseline" in data
     assert "outbox_status" in data
-    assert "chatwoot_status" in data
+    assert "chatwoot_status" not in data
     assert "active_issues" in data
     assert isinstance(data["active_issues"], list)
 
@@ -542,6 +542,7 @@ async def test_sentinel_scheduler_sweep(db_session):
     assert "status" in sweep_res
     assert "subsystems" in sweep_res
     assert "sms_outbox" in sweep_res["subsystems"]
-    assert "chatwoot" in sweep_res["subsystems"]
+    assert "conversations" in sweep_res["subsystems"]
+    assert "chatwoot" not in sweep_res["subsystems"]
     assert "database" in sweep_res["subsystems"]
     assert sweep_res["subsystems"]["database"]["healthy"] is True

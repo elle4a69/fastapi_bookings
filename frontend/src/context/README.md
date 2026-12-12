@@ -10,7 +10,7 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 
 | File | Lines | Exported Provider & Hook(s) | Primary Responsibility |
 | :--- | :---: | :--- | :--- |
-| `auth-context.tsx` | 112 | `AuthContext`, `AuthProvider`, `useAuth` (types `UserRole`, `AuthUser`) | Hydrates `/api/admin/auth/me` fail-closed (`user: null`, `role: null` when unauthenticated or on error) and exposes `user`, `role` (`UserRole | null`), `provider_id`, role flags (`isOwner`, `isManager`, `isProvider`, `isPlatformOwner`), `chatwootSsoUrl`, and `refreshUser()`. |
+| `auth-context.tsx` | 106 | `AuthContext`, `AuthProvider`, `useAuth` (types `UserRole`, `AuthUser`) | Hydrates `/api/admin/auth/me` fail-closed (`user: null`, `role: null` when unauthenticated or on error) and exposes `user`, `role` (`UserRole | null`), `provider_id`, role flags (`isOwner`, `isManager`, `isProvider`, `isPlatformOwner`), and `refreshUser()`. |
 | `client-portal-context.tsx` | 222 | `ClientPortalProvider`, `useClientPortal` (type `ClientProfile`) | Manages passwordless OTP authentication (`/api/portal/auth/send-otp`, `/api/portal/auth/verify-otp`), hydrates `/api/portal/me`, resolves `tenantSlug` via `getActiveTenantFromHost()`, and exposes a scoped `clientApi()` fetch wrapper sending `X-Token` and `X-Tenant` headers. |
 | `tenant-modules-context.tsx` | 254 | `TenantModulesProvider`, `useTenantModules` (types `TenantModuleInfo`, `EntitlementSnapshotInfo`, `TenantModulesData`, `TenantModulesContextType`) | Fetches `/api/admin/tenant/modules`, evaluates boolean/numeric/expiring entitlements (`checkEntitlement`), resolves module aliases (`multiple_providers`/`providers`, `addons`/`packages`, `relationship_matrix`/`relationships_matrix`), and exposes `toggleModule()` and `updateTier()`. |
 | `TranslationContext.tsx` | 154 | `TranslationProvider`, `useTranslation`, `useTerminology`, `DEFAULT_TERMINOLOGY` | Fetches `/api/public/translations`, exposes `t(key, fallback?)` for tenant-customized domain nouns (e.g., `client`, `provider`, `booking`, `service`, `location`), and updates settings via `PUT /api/admin/translations`. |
@@ -21,7 +21,6 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 - **Internal Dependencies**:
   - `@/lib/api`: `apiClient`, `getAdminAccessToken`, `getClientAccessToken`, `setClientAccessToken`, `clearClientAccessToken`, `getActiveTenantFromHost`.
 - **Browser Storage Keys Accessed**:
-  - `localStorage.getItem('chatwoot_sso_url')` in `auth-context.tsx`.
   - `localStorage.getItem/setItem('client_portal_client')` in `client-portal-context.tsx` (in addition to token keys managed by `@/lib/api`).
 - **Backend Endpoints Consumed**:
   - `GET /api/admin/auth/me`

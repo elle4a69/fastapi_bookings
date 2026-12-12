@@ -69,13 +69,6 @@ class Provider(Base):
         lazy="selectin",
     )
 
-    chatwoot_bindings = relationship(
-        "SmsChatwootBinding",
-        back_populates="provider",
-        cascade="all, delete-orphan",
-        lazy="selectin",
-    )
-
     @property
     def provider_locations(self):
         return self.location_providers

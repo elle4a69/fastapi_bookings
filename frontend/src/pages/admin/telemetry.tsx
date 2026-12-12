@@ -15,7 +15,6 @@ import {
   Server,
   Zap,
   Lock,
-  MessageSquare,
   Send,
   Bot,
   Globe,
@@ -362,42 +361,6 @@ export default function TelemetryPage() {
         </div>
 
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {/* Chatwoot Integration */}
-          <Card className="hover:border-primary/40 transition-colors">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="p-2 rounded-md bg-blue-500/10 text-blue-500">
-                    <MessageSquare className="h-4 w-4" />
-                  </div>
-                  <CardTitle className="text-base">Chatwoot Integration</CardTitle>
-                </div>
-                <Badge variant="default" className="bg-emerald-600 hover:bg-emerald-700">Monitored</Badge>
-              </div>
-              <CardDescription className="text-xs pt-1">
-                Webhook ingress, conversation mapping, and sync processor
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="text-xs space-y-2 text-muted-foreground">
-              <div className="flex items-center justify-between border-b border-border/50 pb-1.5">
-                <span>Webhook Ingestion</span>
-                <code className="text-foreground font-medium">record_webhook_event</code>
-              </div>
-              <div className="flex items-center justify-between border-b border-border/50 pb-1.5">
-                <span>Allowed Statuses</span>
-                <span className="text-foreground">accepted, rejected, duplicate</span>
-              </div>
-              <div className="flex items-center justify-between border-b border-border/50 pb-1.5">
-                <span>Span Processor</span>
-                <code className="text-foreground font-medium">chatwoot_sync</code>
-              </div>
-              <div className="flex items-center justify-between pt-0.5">
-                <span>Data Protection</span>
-                <span className="text-emerald-600 font-medium">Allowlist attribute filter</span>
-              </div>
-            </CardContent>
-          </Card>
-
           {/* SMS & Outbox Engine */}
           <Card className="hover:border-primary/40 transition-colors">
             <CardHeader className="pb-3">

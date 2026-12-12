@@ -94,51 +94,6 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 db.commit()
                 continue
 
-            # Route Chatwoot-bound outbound messages directly
-            if conversation.chatwoot_conversation_id is not None:
-                try:
-                    from .chatwoot_service import send_chatwoot_message
-                    # Persist a deterministic source ID before the network
-                    # call. Chatwoot echoes it in its webhook, which closes
-                    # the race where the echo can arrive before this worker
-                    # receives Chatwoot's response message ID.
-                    if not message.client_request_id:
-                        message.client_request_id = f"fastapi-chatwoot-message-{message.id}"
-                    message.status = "sending"
-                    db.commit()
-
-                    mock_msg_id = await send_chatwoot_message(
-                        db,
-                        conversation,
-                        message.body,
-                        source_id=message.client_request_id,
-                    )
-
-                    job.status = "SUCCESS"
-                    job.processed_at = datetime.now(timezone.utc)
-                    job.lease_token = None
-                    job.lease_expires_at = None
-                    message.status = "sent"
-                    message.chatwoot_message_id = mock_msg_id
-                    db.commit()
-                    logger.info(f"Successfully sent outbound Chatwoot message (id={message.id}) via send_chatwoot_message")
-                    continue
-                except Exception as ex:
-                    db.rollback()
-                    job.retry_count += 1
-                    job.error_log = f"{type(ex).__name__}: {str(ex)[:200]}"
-                    job.lease_token = None
-                    if job.retry_count >= 5:
-                        job.status = "FAILED"
-                        job.lease_expires_at = None
-                        message.status = "failed"
-                    else:
-                        job.status = "PENDING"
-                        job.lease_expires_at = None
-                        message.status = "queued"
-                    db.commit()
-                    continue
-
             # SMS specific flow requires account
             account = db.query(SmsAccount).filter(SmsAccount.id == job.sms_account_id).first()
             if not account:

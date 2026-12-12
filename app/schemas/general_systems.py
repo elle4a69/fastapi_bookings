@@ -64,16 +64,6 @@ class GdprConsentResponse(BaseModel):
     data: GdprConsentOut
 
 
-# --- Platform Governance ---
-
-class ChatwootGovernanceLinksResponse(BaseModel):
-    ok: bool = True
-    super_admin_url: str
-    account_url: Optional[str] = None
-    chatwoot_account_id: Optional[int] = None
-    base_url: str
-
-
 # --- System Health ---
 
 class ServiceHealthCheck(BaseModel):

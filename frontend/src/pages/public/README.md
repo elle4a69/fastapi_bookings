@@ -64,7 +64,7 @@ frontend/src/pages/
    - 3 Interactive Tier Cards:
      - **Starter** ($29/mo or $23/mo): Solo practitioners, 1 provider, 1 location.
      - **Growth** ($79/mo or $63/mo): Multi-provider (up to 5), 3 locations, 2-way SMS assistant, 3 addon modules, recommended glow border.
-     - **Scale / Unlimited** ($199/mo or $159/mo): Unlimited providers/locations, Autonomous Voice AI Assistant Studio, Chatwoot CRM, white-labeling, priority SLA.
+     - **Scale / Unlimited** ($199/mo or $159/mo): Unlimited providers/locations, Autonomous Voice AI Assistant Studio, native direct 2-way SMS messaging & inbox, white-labeling, priority SLA.
 2. **Step 2: Workspace & Business Details**:
    - Business name with instant slug derivation.
    - Live availability badge (`/api/public/check-subdomain`).

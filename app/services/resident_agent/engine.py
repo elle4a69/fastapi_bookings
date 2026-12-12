@@ -94,7 +94,6 @@ class ResidentAgentEngine:
             "status": self._latest_status_str,
             "telemetry_baseline": sentinel_res["telemetry"],
             "outbox_status": sentinel_res["outbox"],
-            "chatwoot_status": sentinel_res["chatwoot"],
             "latest_code_audit": self._latest_audit,
             "active_issues": list(self._active_issues.values()),
             "alert_dispatch_status": alert_dispatcher.get_dispatch_status(),

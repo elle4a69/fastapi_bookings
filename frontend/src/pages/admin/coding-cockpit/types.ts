@@ -46,11 +46,6 @@ export interface AgentStatusData {
     retry_backlog: number
     dead_letter_deliveries: number
   }
-  chatwoot_status: {
-    active_bindings: number
-    webhook_latency_ms: number
-    inbound_cipher_valid: boolean
-  }
   latest_code_audit?: {
     timestamp: string
     git: {

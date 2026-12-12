@@ -46,9 +46,6 @@ class Location(Base):
     location_products = relationship(
         "LocationProduct", back_populates="location", cascade="all, delete-orphan", lazy="selectin"
     )
-    chatwoot_bindings = relationship(
-        "SmsChatwootBinding", back_populates="location", cascade="all, delete-orphan", lazy="selectin"
-    )
 
     @property
     def provider_ids(self) -> list[int]:

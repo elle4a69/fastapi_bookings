@@ -47,12 +47,9 @@ def enqueue_outbound_message_transactional(
         or account.provider_id != conversation.provider_id
     ):
         raise ValueError("SMS account and conversation scope do not match.")
-    has_chatwoot_delivery = bool(
-        conversation.chatwoot_conversation_id and conversation.chatwoot_inbox_id
-    )
     delivery_unavailable = (
-        (account is None and not has_chatwoot_delivery)
-        or (account is not None and not account.is_enabled)
+        account is None
+        or not account.is_enabled
     )
     if status == "queued" and (
         delivery_unavailable or getattr(conversation, "is_blocked", False)

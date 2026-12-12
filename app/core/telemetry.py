@@ -83,7 +83,7 @@ VALID_REASONS: FrozenSet[str] = frozenset({
     "unauthorized", "validation_failed", "payment_failed", "other",
 })
 VALID_JOB_TYPES: FrozenSet[str] = frozenset({
-    "outbox_sms", "chatwoot_sync", "ai_autopilot",
+    "outbox_sms", "ai_autopilot",
     "arrival_notification", "other",
 })
 
@@ -110,7 +110,7 @@ VALID_LOG_LEVELS: FrozenSet[str] = frozenset({
     "DEBUG", "INFO", "WARNING", "ERROR",
 })
 VALID_MODULES: FrozenSet[str] = frozenset({
-    "app", "chatwoot_service", "sms_service", "ai_service",
+    "app", "sms_service", "ai_service",
     "arrival_service", "link_service", "booking_service",
     "diagnostics", "live_validator",
 })

@@ -189,7 +189,7 @@ def test_dedicated_log_capture():
         record_telemetry_log(
             event_code="WEBHOOK_ACCEPTED",
             level="INFO",
-            module="chatwoot_service",
+            module="sms_service",
             request_id="abc123def456",
             route_template="/api/webhook?token=secret123",
             method="POST",
@@ -199,7 +199,7 @@ def test_dedicated_log_capture():
         assert len(captured) == 1
         rec = captured[0]
         assert rec.event_code == "WEBHOOK_ACCEPTED"
-        assert rec.safe_module == "chatwoot_service"
+        assert rec.safe_module == "sms_service"
         assert rec.method == "POST"
         assert rec.route == "/api/webhook"  # query stripped
         assert rec.duration_ms == 42.5

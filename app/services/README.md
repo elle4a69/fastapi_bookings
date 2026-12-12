@@ -5,15 +5,11 @@ This module contains the core business logic and external service integrations f
 
 ## Architecture & Key Files
 
-### Top-Level Service Modules (`app/services/` — 21 files)
-- `agent_runner.py`: End-to-end background execution of an AI agent's turn (`run_agent_turn`), orchestrating database retrieval, dialogue graph progression, and dispatching responses back to Chatwoot.
+### Top-Level Service Modules (`app/services/` — 17 files)
 - `availability_service.py`: Compatibility re-export for the availability calculation service in `app/services/scheduling/`.
 - `booking_form_resolver.py`: Fixed-point booking-form constraint propagation (`BookingFormResolutionError`).
 - `booking_relationship_resolver.py`: Central tenant-safe relationship compatibility queries (`RelationSpec`) across services, providers, locations, categories, add-ons, and products.
-- `chatwoot.py`: Low-level HTTP client (`ChatwootClient`) for Chatwoot application and platform APIs.
-- `chatwoot_provisioner.py`: Multi-tenant Chatwoot ⇄ FastAPI Booking Engine synchronization (`TenantProvisionResult`, `ChatwootProvisionError`).
 - `clicksend.py`: Legacy ClickSend SMS HTTP client (`ClickSendClient`).
-- `contact_sync.py`: Contact projection synchronization worker syncing FastAPI client records to Chatwoot contacts with `client_id`, `street_address`, `suburb`, and `postcode` in `custom_attributes`.
 - `embed_configuration.py`: Normalization and manifest generation for embedded booking widget surfaces.
 - `fcm.py`: Firebase Cloud Messaging push notification client (`FCMClient`).
 - `geocoding.py`: Server-side geocoding service using the Mapbox Geocoding API.
@@ -29,24 +25,10 @@ This module contains the core business logic and external service integrations f
 - `website_initial_draft.py`: Deterministic initial public website starter draft assembler (`ensure_initial_website_draft`) built strictly from authoritative tenant records with zero hallucinated copy.
 
 ### Domain Subpackages (`app/services/*/`)
-- `assistant/`, `auth/`, `booking/`, `business_assistant/`, `channel/`, `curation/`, `gateway/`, `identity/`, `knowledge/`, `localization/`, `messaging/`, `platform_billing/`, `resident_agent/`, `routing/`, `scheduling/`, `sms/`.
+- `assistant/`, `auth/`, `booking/`, `business_assistant/`, `channel/`, `curation/`, `gateway/`, `identity/`, `knowledge/`, `localization/`, `platform_billing/`, `resident_agent/`, `routing/`, `scheduling/`, `sms/`.
 - Configuration for all services leverages `app/core/config.py` for API tokens, base URLs, and integration parameters.
 
 ## Core Workflows & Contracts
-
-### Tenant Provisioning Flow
-1. Upon creation of a new business/tenant, `provision_chatwoot_tenant` is called with the `business_name`.
-2. The provisioner connects to the Chatwoot Platform API using `CHATWOOT_PLATFORM_ACCESS_TOKEN` (or `CHATWOOT_PLATFORM_API_TOKEN`) and creates a new Chatwoot Account/Tenant.
-3. The provisioner creates a webhook for the newly provisioned Chatwoot Account using the Chatwoot API. The webhook uses the `AGENT_WEBHOOK_URL` endpoint to notify the FastAPI booking engine of events (specifically `message_created` and `conversation_status_changed`).
-4. A `TenantProvisionResult` contract containing `chatwoot_account_id` and `webhook_id` is returned.
-
-### Agent Turn Execution Flow (Work Package 4)
-1. Chatwoot webhook receives an inbound customer message and dispatches the `run_agent_turn` background task.
-2. `run_agent_turn` queries the database for `SmsChatwootBinding`, `Tenant`, and `Provider` records via `async_session_scope`.
-3. Validates tenant and provider existence, enforcing multi-tenant isolation invariants.
-4. Initializes `AgentState` and executes deterministic state machine progression through `process_dialogue_turn`.
-5. Enforces provider `max_char_limit` truncation constraint.
-6. Dispatches the outbound bot reply to Chatwoot conversation REST API via `send_bot_message`.
 
 ### Media Asset Lifecycle & Assistant Projection Flow
 1. Media upload via `MediaService.save_upload`: enforces MIME type allowlist, checks forbidden script/executable extensions, streams chunks up to 25MB, writes into isolated `tenant_{tenant_id}/` storage, and creates DB record with `is_deleted=False`.
@@ -61,31 +43,24 @@ This module contains the core business logic and external service integrations f
 
 ## Setup, Configuration & Dependencies
 Ensure the following configuration variables are set in your environment or `app/core/config.py`:
-- `CHATWOOT_BASE_URL` (default: `http://localhost:4000`)
-- `CHATWOOT_PLATFORM_ACCESS_TOKEN` (or `CHATWOOT_PLATFORM_API_TOKEN`)
-- `CHATWOOT_WEBHOOK_SECRET`
-- `AGENT_WEBHOOK_URL` (default: `http://localhost:7080/api/v1/chatwoot/webhook`)
 - `MEDIA_UPLOAD_DIR` (default: `uploads/media`)
+- `MAPBOX_ACCESS_TOKEN` (server-side geocoding)
+- `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` (payment verification)
 
-These require the `httpx` module for making API calls.
+External HTTP integrations use `httpx` for outbound API calls.
 
 ## Data Safety & Isolation
-- Each provisioned tenant in Chatwoot runs within its own account ID (`chatwoot_account_id`).
-- When setting up webhooks or handling messages, operations strictly enforce tenant boundaries by utilizing the specific `chatwoot_account_id` provided during the provisioning flow.
-- In `agent_runner.py`, queries strictly constrain lookups to the bound `tenant_id` and `provider_id`.
-- Access tokens are never logged or leaked. The services module respects the strictest data isolation principles and handles configuration secrets securely through `app/core/config.py`.
+- All service queries strictly constrain lookups to the resolved `tenant_id` and `provider_id`.
+- Access tokens are never logged or leaked. The services module respects strict data isolation principles and handles configuration secrets securely through `app/core/config.py`.
 - In `media_service.py`, filesystem directories are partitioned by tenant (`uploads/media/tenant_{tenant_id}`) with path traversal prevention asserting that resolved destination paths remain within the upload root. Confidential clinical and booking notes are completely stripped from assistant context projections.
 
 ## Known Issues, Edge Cases & Outstanding Work
-- Network timeouts or platform API degradations will raise `ChatwootProvisionError`, meaning tenant creation should be handled gracefully by calling services (potentially via a retry queue or dead-letter mechanism).
-- Future additions may include automatic inbox and user agent creation immediately following tenant provisioning.
-- If `CHATWOOT_PLATFORM_ACCESS_TOKEN` is misconfigured, the provisioner will fail immediately before executing requests.
+- `clicksend.py` remains as a legacy client module while active direct SMS transports are handled by `app/services/sms/transports/` (`mobilemessage`, `android_gateway`).
+- Outbox webhook delivery retries rely on transactional claims in `outbox_worker.py` and require a running background worker loop in production deployments.
 
 ## Verification & Testing Commands
 ```bash
-python -m pytest tests/test_chatwoot_provisioner.py -v
-python -m pytest tests/test_contact_sync.py -v
-python -m pytest tests/test_agent_runner.py -v
 python -m pytest tests/test_media_backend.py -v
 python -m pytest tests/test_website_initial_draft_service.py -v
+python -m pytest tests/test_generic_outbox_safety.py -v
 ```

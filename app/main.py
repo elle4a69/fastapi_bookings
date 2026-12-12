@@ -133,8 +133,6 @@ from .api.routers import (
     sms_conversations,
     sms_settings,
     sms_arrivals,
-    sms_chatwoot,
-    chatwoot_agentbot,
     website,
     calcom,
     tenant_modules,
@@ -592,10 +590,7 @@ app.include_router(sms_accounts.router, prefix="/api/admin")
 app.include_router(sms_conversations.router, prefix="/api/admin")
 app.include_router(sms_settings.router, prefix="/api/admin")
 app.include_router(sms_arrivals.router, prefix="/api/admin")
-app.include_router(sms_chatwoot.router, prefix="/api/admin")
-app.include_router(sms_chatwoot.router, prefix="/api")
 app.include_router(sms_webhooks.router, prefix="/api")
-app.include_router(chatwoot_agentbot.router)
 app.include_router(website.router)
 app.include_router(calcom.router)
 app.include_router(tenant_modules.router)

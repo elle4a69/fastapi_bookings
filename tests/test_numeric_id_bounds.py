@@ -45,7 +45,6 @@ ADMIN_GET_ID_ROUTES = [
     "/api/admin/sms/conversations/{id}",
     "/api/admin/sms/settings/knowledge/{id}",
     "/api/admin/sms/settings/prompts/{id}",
-    "/api/admin/sms/chatwoot/bindings/{id}",
 ]
 
 # Database-backed numeric path parameter mutating (PUT/POST/DELETE) routes

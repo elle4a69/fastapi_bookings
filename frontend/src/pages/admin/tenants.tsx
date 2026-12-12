@@ -67,7 +67,6 @@ export interface TenantRecord {
   allow_in_call: boolean
   allow_out_call: boolean
   travel_charge_origin: string
-  chatwoot_account_id?: number | null
   status: "active" | "suspended" | string
   suspended_at?: string | null
   suspension_reason?: string | null

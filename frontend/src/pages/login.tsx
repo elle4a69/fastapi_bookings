@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState, useCallback } from "react"
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom"
-import { ShieldCheck, MessageSquare, ChevronDown, ChevronUp, KeyRound, Loader2 } from "lucide-react"
+import { ShieldCheck, ChevronDown, ChevronUp, KeyRound, Loader2 } from "lucide-react"
 
 import {
   apiClient,
@@ -18,7 +18,6 @@ type AdminAuthResponse = {
   ok: boolean
   data?: {
     access_token?: string
-    chatwoot_sso_url?: string | null
     user?: {
       id: number
       login: string
@@ -34,7 +33,6 @@ type AdminAuthResponse = {
 type PublicAuthConfig = {
   google_client_id: string
   google_sso_enabled: boolean
-  chatwoot_enabled: boolean
 }
 
 function requestedAdminPath(state: unknown): unknown {
@@ -93,9 +91,6 @@ export default function LoginPage() {
       throw new Error("Missing access token in authentication response")
     }
     setAdminAccessToken(data.access_token)
-    if (data.chatwoot_sso_url) {
-      localStorage.setItem("chatwoot_sso_url", data.chatwoot_sso_url)
-    }
     navigate(returnPath, { replace: true })
   }, [navigate, returnPath])
 
@@ -168,7 +163,7 @@ export default function LoginPage() {
       })
       .catch(() => {
         if (isMounted) {
-          setAuthConfig({ google_client_id: "", google_sso_enabled: true, chatwoot_enabled: true })
+          setAuthConfig({ google_client_id: "", google_sso_enabled: true })
         }
       })
     return () => {
@@ -232,12 +227,6 @@ export default function LoginPage() {
               ? `Signing in to ${tenant}.`
               : "Use your company’s tenant-specific address to sign in."}
           </CardDescription>
-          {authConfig?.chatwoot_enabled && (
-            <div className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-              <MessageSquare className="h-3 w-3" />
-              <span>Chatwoot Enterprise SSO Ready</span>
-            </div>
-          )}
         </CardHeader>
         <CardContent className="space-y-4">
           {/* Google SSO Action Button */}

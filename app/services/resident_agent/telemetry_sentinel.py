@@ -1,8 +1,7 @@
 """Telemetry and Service Sentinel for Resident Autonomous Agent.
 
 Queries local telemetry pipeline status, inspects SMS outbox queues and retry
-backlogs, validates Chatwoot webhook sync configurations, and computes a composite
-Health Score (0-100%).
+backlogs, and computes a composite Health Score (0-100%).
 """
 
 import logging
@@ -14,7 +13,6 @@ from ...core.telemetry import get_telemetry_status_data
 from ...models.sms_outbox import SmsOutboundJob, SmsAiJob
 from ...models.outbox import OutboxEvent
 from ...models.webhook import WebhookDelivery
-from ...models.sms_chatwoot import SmsChatwootBinding
 
 logger = logging.getLogger(__name__)
 
@@ -88,35 +86,10 @@ class TelemetrySentinel:
                 "dead_letter_deliveries": 0,
             }
 
-    def inspect_chatwoot_sync(self, db: Session) -> Dict[str, Any]:
-        """Verify Chatwoot bindings and webhook security configurations."""
-        try:
-            bindings = db.query(SmsChatwootBinding).all()
-            total_bindings = len(bindings)
-            active_bindings = sum(1 for b in bindings if b.is_enabled)
-            missing_secret_count = sum(1 for b in bindings if not b._webhook_secret)
-
-            return {
-                "total_bindings": total_bindings,
-                "active_bindings": active_bindings,
-                "missing_webhook_secrets": missing_secret_count,
-                "healthy": (missing_secret_count == 0),
-            }
-        except Exception as exc:
-            logger.warning("Failed to inspect Chatwoot sync: %s", exc)
-            return {
-                "error": str(exc),
-                "total_bindings": 0,
-                "active_bindings": 0,
-                "missing_webhook_secrets": 0,
-                "healthy": False,
-            }
-
     def compute_health(self, db: Session) -> Dict[str, Any]:
         """Run sentinel inspection, identify issues, and compute composite Health Score (0-100%)."""
         telemetry = self.inspect_telemetry_pipeline()
         outbox = self.inspect_sms_outbox_queue(db)
-        chatwoot = self.inspect_chatwoot_sync(db)
 
         score = 100
         detected_issues: List[Dict[str, Any]] = []
@@ -169,18 +142,6 @@ class TelemetrySentinel:
                 "description": f"SMS worker is experiencing delivery delays across {retry_backlog} jobs.",
             })
 
-        # 3. Chatwoot sync scoring (Max 20 pts)
-        missing_sec = chatwoot.get("missing_webhook_secrets", 0)
-        if missing_sec > 0:
-            score -= 15
-            detected_issues.append({
-                "id": "ISSUE-CW-001",
-                "category": "chatwoot",
-                "title": f"Chatwoot Bindings Missing Webhook Secret ({missing_sec})",
-                "severity": "WARNING",
-                "description": f"{missing_sec} Chatwoot binding(s) lack a configured webhook secret cipher.",
-            })
-
         composite_score = max(0, min(100, score))
 
         return {
@@ -188,7 +149,6 @@ class TelemetrySentinel:
             "status": "HEALTHY" if composite_score >= 80 else ("DEGRADED" if composite_score >= 50 else "CRITICAL"),
             "telemetry": telemetry,
             "outbox": outbox,
-            "chatwoot": chatwoot,
             "detected_issues": detected_issues,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }

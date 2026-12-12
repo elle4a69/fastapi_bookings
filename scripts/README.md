@@ -25,7 +25,6 @@ The operational scripts suite owns:
 - **Living Documentation Engine** (`index_living_docs.py`, `verify_living_docs.py`, `query_docs.py`): Rule 10 living documentation indexing, SQLite FTS5 search generation, compliance linter, and fast agent orientation tooling.
 - **Production Security Auditing** (`verify_production_secrets.py`): Validates cryptographic secrets, production database URLs, and dev OTP bypass toggles without disclosing secret values.
 - **Unified Release Gate Verification** (`verify_all_release_gates.py`): Multi-stage release verification executing syntax checks, backend unit tests, concurrency suites, API fuzzing, and frontend bundle validation.
-- **External Integration Syncing** (`sync_mock_to_chatwoot.py`): Idempotent seeding and synchronization of contacts, inboxes, and conversations with local or staging Chatwoot instances.
 - **Asset Generation** (`generate_pwa_icons.py`): Automated generation of high-resolution PWA icons and maskable web app graphics.
 - **Automated Browser Console & Network Gate** (`verify_zero_console_errors.py`): Headless Playwright suite asserting zero console errors, zero uncaught page exceptions, and zero 4xx/5xx network failures across key administrative and public frontend routes.
 
@@ -46,7 +45,6 @@ scripts/
 ├── reconcile_saas_control_plane.py   # Flexprice subscription reconciliation and dead-letter webhook replay CLI
 ├── seed_clean_numbered_data.py       # Deterministic test database seeder (Client 1..5, Provider 1..2, Service 1..5)
 ├── seed_demo_structured_catalog.py   # Full structured demo catalog and lifecycle booking seeder for simplydemo
-├── sync_mock_to_chatwoot.py          # Pushes mock contacts and conversations into local Chatwoot API (port 4000)
 ├── verify_all_release_gates.py       # Unified release gate verification runner (pytest + build checks)
 ├── verify_db_parity.py               # Schema and row-count parity checker across PostgreSQL ports 5432 and 5433
 ├── verify_living_docs.py             # Living Documentation compliance release gate verifier
@@ -76,7 +74,6 @@ scripts/
 ### Key Environment Settings
 - `DATABASE_URL`: Target database connection string (defaults to SQLite `fastapi_bookings.db`).
 - `APP_ENV`: Execution environment (`development`, `staging`, `production`).
-- `CHATWOOT_BASE_URL` & `CHATWOOT_API_ACCESS_TOKEN`: Required for Chatwoot sync script.
 
 ---
 
@@ -124,7 +121,6 @@ scripts/query_docs.py (Fast CLI orientation: --boot-snapshot, --test-command, --
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
 - **SQLite Lock Contention**: Running heavy seeders or migration scripts concurrently with active backend dev servers can trigger temporary SQLite locks; shut down the dev server before major seed runs.
-- **Chatwoot Offline Resilience**: `sync_mock_to_chatwoot.py` will fail with connection errors if the local Chatwoot Docker instance is not running on port 4000.
 - **Cross-Platform Path Separators**: Scripts normalize Windows backslashes (`\`) to standard forward slashes (`/`) for consistent Markdown and JSON index generation.
 
 ---

@@ -17,7 +17,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
 - **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
-- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsChatwootBinding`, `SmsQuickTool`.
+- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
 - **Business Assistant**: `BusinessAssistantConversation`, `BusinessAssistantMessage`, `BusinessAssistantToolRun`, `BusinessAssistantMemory`, `BusinessAssistantOnboardingProgress`, `SupportTicketDeduplicationClaim`, `SupportTicketEvent`, `AssistantErrorLog`.
@@ -28,7 +28,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 ## 2. Architecture & Key Files
 
 ```text
-app/models/                   # 56 domain model modules + __init__.py (57 files total)
+app/models/                   # 55 domain model modules + __init__.py (56 files total)
 ├── __init__.py               # Re-exports all models and populates Base.metadata
 ├── additional_field.py       # AdditionalField, AdditionalFieldResponse (intake custom fields)
 ├── addon.py                  # AddOn, ServiceAddOn (service add-ons and mappings)
@@ -41,7 +41,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── calendar_note.py          # CalendarNote (calendar annotations partitioned by tenant_id and provider_id)
 ├── category.py               # Category, ServiceCategory (service taxonomy)
 ├── checkout.py               # Invoice, InvoiceLine, PromotionCode, TaxRate, Tip, PaymentProcessorConfig
-├── client.py                 # Client (customer directory, contact details, geo/address, Chatwoot link)
+├── client.py                 # Client (customer directory, contact details, geo/address)
 ├── client_dispute.py         # ClientDispute (self-service client disputes and resolutions)
 ├── conversation.py           # ChannelType, MessageDirection, MessageSource, DeliveryStatus, ChannelAccount, Conversation
 ├── curated_memory.py         # CuratedMemory (active durable facts with pgvector) and KnowledgeProposal queue
@@ -61,7 +61,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── payment.py                # Payment (recorded payment transactions)
 ├── platform_billing.py       # BillingAccount, SubscriptionProjection, EntitlementSnapshot, ProviderEventInbox, UsageEventOutbox, PlatformEntitlementGrant (WP2/WP3)
 ├── product.py                # Product, ServiceProduct (retail and booking-attached products)
-├── provider.py               # Provider (practitioners, bios, Chatwoot inbox, in-call/out-call travel config)
+├── provider.py               # Provider (practitioners, bios, in-call/out-call travel config)
 ├── provider_category.py      # ProviderCategory (tenant-scoped provider/category restrictions)
 ├── provider_knowledge.py     # ProviderKnowledge (active provider facts with supersession index)
 ├── resource.py               # Resource, ServiceResourceRequirement, BookingResourceAllocation
@@ -71,8 +71,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode)
 ├── sms_arrival.py            # SmsArrivalSession (booking-linked hashed-token arrival check-ins)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
-├── sms_chatwoot.py           # SmsChatwootBinding (1-to-1 provider/inbox Chatwoot sync binding)
-├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls, Chatwoot sync)
+├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls)
 ├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)
 ├── sms_message.py            # SmsMessage (individual inbound/outbound/draft SMS records)
 ├── sms_outbox.py             # SmsOutboundJob, SmsAiJob, SmsConversationEvent, SmsNote
@@ -141,7 +140,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 4. **GDPR Consent Partitioning**: `gdpr_consents` is explicitly partitioned by `tenant_id` (`ForeignKey('tenants.id', ondelete='CASCADE')`).
 5. **Bootcamp Settings Scoping**: `sms_bootcamp_settings` enforces `UniqueConstraint('tenant_id', 'provider_id', name='uq_sms_bootcamp_settings_tenant_provider')`.
 6. **Bootcamp Message Status Invariant**: `sms_bootcamp_messages.status` enforces `nullable=False`, `default="pending"`, and `server_default="pending"`, ensuring structural integrity across simulations and migrations.
-7. **Cryptographic Token Cipher Isolation (IDOR-08)**: `SmsChatwootBinding` and `SmsAccount` derive Fernet cryptographic ciphers strictly from `settings.SECRET_KEY` (never from `PUBLIC_API_KEY`), ensuring sensitive carrier credentials and Chatwoot access tokens cannot be decrypted using public widget credentials.
+7. **Cryptographic Token Cipher Isolation (IDOR-08)**: `SmsAccount` derives Fernet cryptographic ciphers strictly from `settings.SECRET_KEY` (never from `PUBLIC_API_KEY`), ensuring sensitive carrier credentials cannot be decrypted using public widget credentials.
 8. **Support Ticket Idempotency & Creator Scoping**: `support_tickets` enforces `UniqueConstraint('tenant_id', 'idempotency_key', name='uq_support_tickets_tenant_idempotency')` and indexes `('tenant_id', 'status')`. All ticket audit records and messages are cascade-deleted when the parent ticket is purged.
 9. **Media Asset Partitioning & Context Isolation**: `media_items` strictly partitions by `tenant_id` (`ForeignKey('tenants.id', ondelete='CASCADE')`). Physical storage paths are scoped to `tenant_{tenant_id}`. Ingestion into Business Assistant context (`MediaService.get_assistant_media_context`) strictly filters on `is_public_website_eligible=True` and completely strips the confidential `notes` field to prevent sensitive clinical or staff notes from leaking into AI or public surfaces.
 10. **Platform Ownership, Tenant Suspension & Cryptographic Invitations (WP0)**: `users.is_platform_owner` and `users.is_superuser` decouple global control-plane rights from tenant `role='owner'`. `users.tenant_id` is nullable for cross-tenant operators. `tenants.status` (`active` | `suspended`), `tenants.suspended_at`, and `tenants.suspension_reason` enforce absolute data-plane suspension containment. Single-use `tenant_invitations` enforce token uniqueness, expiration (7-day lifecycle), and explicit email-matching onboarding.
@@ -191,8 +190,8 @@ python -m alembic heads
 python -m pytest tests/test_sms_bootcamp.py -v
 ```
 
-## 8. Chatwoot ⇄ FastAPI Booking Engine Synchronization (WP1)
-- **Client**: Added \chatwoot_contact_id\ (unique) for routing ingress messages to specific clients. Added explicitly named geo/address fields: \street_address\, \suburb\, \latitude\, \longitude\.
-- **Provider**: Added \chatwoot_inbox_id\ (unique) and \system_persona\ & \max_char_limit\ to support direct ingress routing and agent profiling.
-- **ProviderKnowledge**: New schema representing facts about a provider (identified via \	enant_id\ and \act_key\). Includes \idx_active_knowledge\ to allow fast filtering of active facts (\superseded_at IS NULL\).
+## 8. Provider Knowledge & Geo-Address Schema
+- **Client**: Includes explicitly named geo/address fields: `street_address`, `suburb`, `latitude`, `longitude`.
+- **Provider**: Includes `system_persona` and `max_char_limit` to support direct ingress routing and agent profiling.
+- **ProviderKnowledge**: Represents facts about a provider (identified via `tenant_id` and `fact_key`). Includes `idx_active_knowledge` to allow fast filtering of active facts (`superseded_at IS NULL`).
 

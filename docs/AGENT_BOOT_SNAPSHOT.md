@@ -16,7 +16,6 @@ fastapi_bookings/
 │       ├── business_assistant/# Business Assistant [.\.venv\Scripts\python.exe -m pytest tests/test...]
 │       ├── curation/          # Memory Curator & PII Scrubber [.\.venv\Scripts\python.exe -m py_compile app/mo...]
 │       ├── knowledge/         # Knowledge & pgvector Client [python -m pytest tests/test_knowledge_phase1_ga...]
-│       ├── messaging/         # Chatwoot & Omnichannel [python -m pytest tests/test_chatwoot_agentbot.p...]
 │       ├── resident_agent/    # Autonomous Resident Sentinel [.venv\Scripts\python.exe -m pytest tests/test_r...]
 │       ├── routing/           # Routing & Geospatial [python -m pytest tests/test_distance_calculator...]
 │       ├── scheduling/        # Scheduling & Slot Allocation [pytest tests/test_concurrency.py -v]
@@ -36,4 +35,4 @@ fastapi_bookings/
 - **Known Debt/Issues**: `python scripts/query_docs.py --known-issues`
 - **Rule 10 Gate**: `python scripts/verify_living_docs.py`
 
-*Generated automatically on 2026-12-12 04:51:25Z by scripts/index_living_docs.py*
+*Generated automatically on 2026-12-12 05:13:12Z by scripts/index_living_docs.py*

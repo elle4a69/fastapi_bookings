@@ -11,7 +11,6 @@ from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
 from ...models.sms_outbox import SmsAiJob, SmsConversationEvent
 from ...models.sms_knowledge import SmsKnowledgeEntry, SmsPromptProfile
-from ...models.sms_chatwoot import SmsChatwootBinding
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.sms_bootcamp import SmsBootcampSettings
@@ -50,43 +49,24 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
 
             account = None
             ai_mode = "autopilot"
-            if conversation.sms_account_id is not None:
-                account = db.query(SmsAccount).filter(
-                    SmsAccount.id == conversation.sms_account_id,
-                    SmsAccount.tenant_id == conversation.tenant_id,
-                    SmsAccount.provider_id == conversation.provider_id,
-                    SmsAccount.is_enabled.is_(True),
-                ).first()
-                if not account or not account.ai_enabled or account.ai_mode not in {"draft", "autopilot"}:
-                    job.status = "PROCESSED"
-                    job.run_at = datetime.now(timezone.utc)
-                    db.commit()
-                    continue
-                ai_mode = account.ai_mode
-            else:
-                # Chatwoot-bound conversation without dedicated SmsAccount
-                binding = db.query(SmsChatwootBinding).filter(
-                    SmsChatwootBinding.tenant_id == conversation.tenant_id,
-                    SmsChatwootBinding.provider_id == conversation.provider_id,
-                    SmsChatwootBinding.is_enabled.is_(True),
-                ).first()
-                if not binding:
-                    job.status = "PROCESSED"
-                    job.run_at = datetime.now(timezone.utc)
-                    db.commit()
-                    continue
-                binding_meta = binding.channel_metadata or {}
-                if not binding_meta.get("ai_enabled", True):
-                    job.status = "PROCESSED"
-                    job.run_at = datetime.now(timezone.utc)
-                    db.commit()
-                    continue
-                ai_mode = binding_meta.get("ai_mode", "autopilot")
-                if ai_mode not in {"draft", "autopilot"}:
-                    job.status = "PROCESSED"
-                    job.run_at = datetime.now(timezone.utc)
-                    db.commit()
-                    continue
+            if conversation.sms_account_id is None:
+                job.status = "PROCESSED"
+                job.run_at = datetime.now(timezone.utc)
+                db.commit()
+                continue
+
+            account = db.query(SmsAccount).filter(
+                SmsAccount.id == conversation.sms_account_id,
+                SmsAccount.tenant_id == conversation.tenant_id,
+                SmsAccount.provider_id == conversation.provider_id,
+                SmsAccount.is_enabled.is_(True),
+            ).first()
+            if not account or not account.ai_enabled or account.ai_mode not in {"draft", "autopilot"}:
+                job.status = "PROCESSED"
+                job.run_at = datetime.now(timezone.utc)
+                db.commit()
+                continue
+            ai_mode = account.ai_mode
 
             # Run orchestrator logic; commit PROCESSED only after orchestration succeeds
             succeeded = await run_ai_orchestration(
@@ -114,7 +94,7 @@ async def run_ai_orchestration(
     turn_ref: str,
     ai_mode: str = "autopilot"
 ) -> bool:
-    """Core AI processing turn. Routes to AssistantRuntimeService or OpenAI and fails closed on errors."""
+    """Core AI processing turn. Routes to OpenAI and fails closed on errors."""
     # 1. Fetch conversation history for this turn
     history_query = db.query(SmsMessage).filter(
         SmsMessage.conversation_id == conversation.id,
@@ -160,61 +140,21 @@ async def run_ai_orchestration(
     from ...core.config import settings
     openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")
     ai_reply = None
-    
-    if conversation.sms_account_id is None:
-        # Route Chatwoot-bound conversation into channel-neutral AssistantRuntimeService
-        try:
-            from ..assistant.runtime_service import AssistantRuntimeService
-            from ..assistant.runtime_context import RuntimeContext
-            from ...models.conversation import ChannelType
 
-            runtime_context = RuntimeContext(
-                tenant_id=conversation.tenant_id,
-                provider_id=conversation.provider_id,
-                channel=ChannelType.CHATWOOT if hasattr(ChannelType, "CHATWOOT") else ChannelType.SMS,
-                conversation_id=str(conversation.id),
-            )
-            # Prior messages for context
-            prior_query = db.query(SmsMessage).filter(
-                SmsMessage.conversation_id == conversation.id,
-                SmsMessage.tenant_id == conversation.tenant_id,
-                SmsMessage.provider_id == conversation.provider_id,
-                SmsMessage.sms_account_id.is_(None),
-                SmsMessage.direction.in_(("inbound", "outbound", "draft")),
-                SmsMessage.status.notin_(("failed", "discarded")),
-            ).order_by(SmsMessage.occurred_at.asc()).all()
-            for pm in prior_query:
-                if pm.customer_turn_ref != turn_ref:
-                    role = "assistant" if pm.direction in ("outbound", "draft") else "user"
-                    runtime_context.add_turn(role=role, content=pm.body or "")
-
-            turn_res = AssistantRuntimeService.execute_turn(
-                db=db,
-                runtime_context=runtime_context,
-                user_message=combined_body,
-            )
-            ai_reply = turn_res.reply_text
-        except Exception:
-            logger.exception(
-                "AssistantRuntimeService failed for Chatwoot conversation %s; failing closed to staff review.",
-                conversation.id,
-            )
-            return _fail_closed("assistant_runtime_failed")
-    else:
-        if not openai_key or not str(openai_key).strip():
-            logger.error(
-                "OPENAI_API_KEY is not configured for SMS conversation %s; failing closed to staff review.",
-                conversation.id,
-            )
-            return _fail_closed("openai_api_key_missing")
-        try:
-            ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref)
-        except Exception:
-            logger.exception(
-                "OpenAI completion failed for SMS conversation %s; failing closed to staff review.",
-                conversation.id,
-            )
-            return _fail_closed("openai_completion_failed")
+    if not openai_key or not str(openai_key).strip():
+        logger.error(
+            "OPENAI_API_KEY is not configured for SMS conversation %s; failing closed to staff review.",
+            conversation.id,
+        )
+        return _fail_closed("openai_api_key_missing")
+    try:
+        ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref)
+    except Exception:
+        logger.exception(
+            "OpenAI completion failed for SMS conversation %s; failing closed to staff review.",
+            conversation.id,
+        )
+        return _fail_closed("openai_completion_failed")
 
     if not ai_reply:
         return True

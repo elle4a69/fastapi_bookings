@@ -42,7 +42,7 @@ async def inbound_webhook_generic(
     if transport_type in LEGACY_CARRIER_TRANSPORTS:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
-            detail="Legacy direct carrier webhook routes are permanently deactivated. All carrier traffic must route through Chatwoot omnichannel inboxes.",
+            detail="Legacy direct carrier webhook routes are permanently deactivated. Configure a direct mobilemessage or android_gateway SMS account instead.",
         )
 
     if not account_public_id:
@@ -82,7 +82,7 @@ async def inbound_webhook(
     if (transport_type or "").lower() in LEGACY_CARRIER_TRANSPORTS:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
-            detail="Legacy direct carrier webhook routes are permanently deactivated. All carrier traffic must route through Chatwoot omnichannel inboxes.",
+            detail="Legacy direct carrier webhook routes are permanently deactivated. Configure a direct mobilemessage or android_gateway SMS account instead.",
         )
 
     try:
@@ -115,7 +115,7 @@ async def delivery_receipt_webhook(
     if (transport_type or "").lower() in LEGACY_CARRIER_TRANSPORTS:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
-            detail="Legacy direct carrier delivery receipt routes are permanently deactivated. All carrier traffic must route through Chatwoot omnichannel inboxes.",
+            detail="Legacy direct carrier delivery receipt routes are permanently deactivated. Configure a direct mobilemessage or android_gateway SMS account instead.",
         )
 
     # 1. Resolve SMS Account

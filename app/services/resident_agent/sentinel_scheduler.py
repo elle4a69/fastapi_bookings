@@ -2,7 +2,7 @@
 
 Runs continuous lightweight background sweeps monitoring:
 1. SMS Outbox queues (stalled pending jobs, failed retries > 3).
-2. Chatwoot sync and orphaned client conversations.
+2. Orphaned client conversations.
 3. Database connectivity, connection pool saturation, and latency.
 
 Automatically registers issues into ResidentAgentEngine and triggers two-way alerts
@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 
 from ...db.database import SessionLocal, engine
 from ...models.sms_outbox import SmsOutboundJob
-from ...models.sms_chatwoot import SmsChatwootBinding
 from ...models.sms_conversation import SmsConversation
 from .event_broker import event_broker
 from .alert_dispatcher import alert_dispatcher
@@ -91,8 +90,8 @@ class SentinelScheduler:
             # 1. Check SMS Outbox Queue
             sms_check = self._check_sms_outbox(db, now_utc)
 
-            # 2. Check Chatwoot & Conversations
-            cw_check = self._check_chatwoot_and_conversations(db)
+            # 2. Check Conversations
+            conv_check = self._check_conversations(db)
 
             # 3. Check Database Health & Latency
             db_check = self._check_database_health(db)
@@ -101,8 +100,8 @@ class SentinelScheduler:
             sweep_issues: List[Dict[str, Any]] = []
             if sms_check.get("issue"):
                 sweep_issues.append(sms_check["issue"])
-            if cw_check.get("issue"):
-                sweep_issues.append(cw_check["issue"])
+            if conv_check.get("issue"):
+                sweep_issues.append(conv_check["issue"])
             if db_check.get("issue"):
                 sweep_issues.append(db_check["issue"])
 
@@ -128,7 +127,7 @@ class SentinelScheduler:
                 "duration_ms": duration_ms,
                 "subsystems": {
                     "sms_outbox": sms_check,
-                    "chatwoot": cw_check,
+                    "conversations": conv_check,
                     "database": db_check,
                 },
                 "anomalies_detected": len(sweep_issues),
@@ -192,12 +191,9 @@ class SentinelScheduler:
             logger.warning("Error checking SMS outbox in sentinel sweep: %s", err)
             return {"healthy": True, "error": str(err)}
 
-    def _check_chatwoot_and_conversations(self, db: Session) -> Dict[str, Any]:
-        """Check Chatwoot webhook secrets and orphaned client conversations."""
+    def _check_conversations(self, db: Session) -> Dict[str, Any]:
+        """Check for orphaned client conversations."""
         try:
-            bindings = db.query(SmsChatwootBinding).all()
-            missing_secrets = sum(1 for b in bindings if not getattr(b, "webhook_secret", None))
-
             # Orphaned conversations (no client or recipient phone)
             orphaned = (
                 db.query(SmsConversation)
@@ -208,32 +204,22 @@ class SentinelScheduler:
             )
 
             issue = None
-            if missing_secrets > 0:
+            if orphaned > 50:
                 issue = {
-                    "id": "ISSUE-SENTINEL-CW-001",
-                    "category": "chatwoot",
-                    "title": f"Missing Webhook Secret on {missing_secrets} Chatwoot Inboxes",
-                    "severity": "WARNING",
-                    "description": f"{missing_secrets} Chatwoot binding(s) lack configured webhook signature secrets.",
-                }
-            elif orphaned > 50:
-                issue = {
-                    "id": "ISSUE-SENTINEL-CW-002",
-                    "category": "chatwoot",
+                    "id": "ISSUE-SENTINEL-CONV-001",
+                    "category": "conversations",
                     "title": f"High Orphaned Conversation Volume ({orphaned} unlinked threads)",
                     "severity": "WARNING",
                     "description": f"{orphaned} conversations lack client associations or thread identifiers.",
                 }
 
             return {
-                "total_bindings": len(bindings),
-                "missing_secrets": missing_secrets,
                 "orphaned_conversations": orphaned,
                 "healthy": issue is None,
                 "issue": issue,
             }
         except Exception as err:
-            logger.warning("Error checking Chatwoot in sentinel sweep: %s", err)
+            logger.warning("Error checking conversations in sentinel sweep: %s", err)
             return {"healthy": True, "error": str(err)}
 
     def _check_database_health(self, db: Session) -> Dict[str, Any]:

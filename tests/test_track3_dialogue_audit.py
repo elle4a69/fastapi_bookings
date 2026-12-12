@@ -5,23 +5,15 @@ Audits:
 2. State machine resilience to out-of-order user inputs, nonsensical texts, and rapid turns.
 3. Draping and medical contraindication guardrail adherence in prompt templates.
 4. LangGraph state serialization, deserialization, and state persistence roundtrips.
-5. Chatwoot AgentBot webhook boundary isolation and error handling.
 """
 
 from datetime import datetime, timezone
 import json
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, HumanMessage, messages_from_dict, messages_to_dict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.api.routers.chatwoot_agentbot import (
-    ChatwootAgentBotPayload,
-    ConversationCompletionHookPayload,
-    requires_human_handoff,
-)
-from app.db.async_session import get_async_db
 from app.db.database import Base
 from app.engine.dialogue_graph import dialogue_graph, process_dialogue_turn
 from app.engine.prompt_assembler import (
@@ -31,12 +23,10 @@ from app.engine.prompt_assembler import (
     retrieve_curated_memories,
 )
 from app.engine.state import AgentState, CustomerLocation, DialogueTurn
-from app.main import app
 from app.models.curated_memory import CuratedMemory
 from app.models.provider import Provider
 from app.models.service import Service
 from app.models.service_provider import ServiceProvider
-from app.models.sms_chatwoot import SmsChatwootBinding
 from app.models.tenant import Tenant
 
 
@@ -195,27 +185,6 @@ async def audit_session():
             confidence_score=0.99,
         )
         session.add(memory2)
-
-        # Bindings for Chatwoot
-        binding1 = SmsChatwootBinding(
-            tenant_id=tenant1.id,
-            provider_id=provider1.id,
-            chatwoot_account_id=101,
-            chatwoot_inbox_id=1,
-            chatwoot_base_url="https://app.chatwoot.com",
-            chatwoot_api_token="dummy_token_1",
-            is_enabled=True,
-        )
-        binding2 = SmsChatwootBinding(
-            tenant_id=tenant2.id,
-            provider_id=provider2.id,
-            chatwoot_account_id=202,
-            chatwoot_inbox_id=2,
-            chatwoot_base_url="https://app.chatwoot.com",
-            chatwoot_api_token="dummy_token_2",
-            is_enabled=True,
-        )
-        session.add_all([binding1, binding2])
         await session.commit()
 
         yield session
@@ -694,73 +663,3 @@ def test_agent_state_full_serialization_roundtrip():
     assert reconstituted_state["dialogue_turn"].extracted_service == "Swedish Relaxation"
     assert reconstituted_state["customer_email"] == "jane@example.com"
     assert reconstituted_state["tenant_id"] == 1
-
-
-# ==============================================================================
-# AUDIT 5: CHATWOOT AGENTBOT WEBHOOK MULTI-TENANT ROUTING
-# ==============================================================================
-
-@pytest.mark.asyncio
-async def test_chatwoot_webhook_resolves_correct_tenant_binding(audit_session: AsyncSession):
-    """Verify Chatwoot webhook deconflicts mirror-bound inboxes and resolves unbound inboxes correctly."""
-    app.dependency_overrides[get_async_db] = lambda: audit_session
-    transport = ASGITransport(app=app)
-
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Invariant 4 (AgentBot Deconfliction): Message to mirror-bound inbox (inbox_id=1) must be ignored
-        resp_deconflict = await client.post(
-            "/api/v1/chatwoot/webhook",
-            json={
-                "event": "message_created",
-                "id": 5000,
-                "content": "What treatments do you offer?",
-                "message_type": "incoming",
-                "conversation": {"id": 1000, "inbox_id": 1, "status": "pending"},
-                "account": {"id": 101, "name": "Aura Chatwoot"},
-                "sender": {"id": 11, "name": "Sarah", "type": "contact"},
-            },
-        )
-        assert resp_deconflict.status_code == 200
-        data_deconflict = resp_deconflict.json()
-        assert data_deconflict["status"] == "ignored"
-        assert data_deconflict["reason"] == "inbox_managed_by_canonical_mirror_webhook"
-
-        # 2. Non-mirror-bound inbox (inbox_id=999) to Account 101 (Binds to Tenant 1: Aura)
-        resp1 = await client.post(
-            "/api/v1/chatwoot/webhook",
-            json={
-                "event": "message_created",
-                "id": 5001,
-                "content": "What treatments do you offer?",
-                "message_type": "incoming",
-                "conversation": {"id": 1001, "inbox_id": 999, "status": "pending"},
-                "account": {"id": 101, "name": "Aura Chatwoot"},
-                "sender": {"id": 11, "name": "Sarah", "type": "contact"},
-            },
-        )
-        assert resp1.status_code == 200
-        data1 = resp1.json()
-        assert data1["status"] == "handled"
-        assert "Aura Relaxation Massage" in data1["reply_sent"] or "Aura Remedial" in data1["reply_sent"]
-        assert "Shiatsu" not in data1["reply_sent"]
-
-        # 3. Non-mirror-bound inbox (inbox_id=998) to Account 202 (Binds to Tenant 2: Bonsai)
-        resp2 = await client.post(
-            "/api/v1/chatwoot/webhook",
-            json={
-                "event": "message_created",
-                "id": 5002,
-                "content": "What treatments do you offer?",
-                "message_type": "incoming",
-                "conversation": {"id": 2001, "inbox_id": 998, "status": "pending"},
-                "account": {"id": 202, "name": "Bonsai Chatwoot"},
-                "sender": {"id": 22, "name": "Kenji", "type": "contact"},
-            },
-        )
-        assert resp2.status_code == 200
-        data2 = resp2.json()
-        assert data2["status"] == "handled"
-        assert "Bonsai Shiatsu Acupressure" in data2["reply_sent"]
-        assert "Aura Relaxation" not in data2["reply_sent"]
-
-    app.dependency_overrides.clear()

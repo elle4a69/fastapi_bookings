@@ -1,170 +1,27 @@
 """Security and Isolation Hardening Verification Suite.
 
-Validates the 5 critical security and tenant isolation remediations:
-1. Chatwoot AgentBot account ID mapping to internal tenant ID
-2. Website public chat transcript endpoint tenant-scoped HMAC protection
-3. Public timeline company-wide workdays query scoped to current_tenant.id
-4. Admin GDPR consent query isolation scoped to current_tenant.id
-5. Booking idempotency key composite constraint scoped to (tenant_id, idempotency_key)
+Validates the critical security and tenant isolation remediations:
+1. Website public chat transcript endpoint tenant-scoped HMAC protection
+2. Public timeline company-wide workdays query scoped to current_tenant.id
+3. Admin GDPR consent query isolation scoped to current_tenant.id
+4. Booking idempotency key composite constraint scoped to (tenant_id, idempotency_key)
 """
 
 from datetime import datetime, timezone, timedelta
 import pytest
-import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.main import app
-from app.db.database import Base, get_db
-from app.db.async_session import get_async_db
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.models.client import Client
 from app.models.provider import Provider
 from app.models.service import Service
-from app.models.schedule import ProviderWorkDay, ProviderSpecialDay
-from app.models.general_systems import GdprConsent
+from app.models.schedule import ProviderWorkDay
 from app.models.booking import Booking, BookingStatus
 from app.models.sms_conversation import SmsConversation
 from app.models.sms_message import SmsMessage
-from app.models.sms_chatwoot import SmsChatwootBinding
-from app.core.config import settings
 from app.core.security import create_access_token
 from app.api.routers.website import generate_chat_session_token
-from app.api.routers.chatwoot_agentbot import resolve_chatwoot_tenant
-
-
-@pytest_asyncio.fixture
-async def async_test_db():
-    """Provides an isolated in-memory SQLite database session for async router testing."""
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    session_maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with session_maker() as session:
-        yield session
-    await engine.dispose()
-
-
-# ─── Fix 1: Chatwoot AgentBot Account Mapping ─────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_chatwoot_account_mapping_resolves_authentic_tenant(async_test_db):
-    """Chatwoot account ID must resolve to the authentic internal tenant ID via resolve_chatwoot_tenant."""
-    t1 = Tenant(name="Tenant One", subdomain="tenant-one", chatwoot_account_id=101)
-    t2 = Tenant(name="Tenant Two", subdomain="tenant-two", chatwoot_account_id=202)
-    async_test_db.add_all([t1, t2])
-    await async_test_db.commit()
-
-    # 1. Query with account_id 101 resolves to t1.id
-    res_id_1, _, _ = await resolve_chatwoot_tenant(async_test_db, account_id=101)
-    assert res_id_1 == t1.id
-
-    # 2. Query with account_id 202 resolves to t2.id
-    res_id_2, _, _ = await resolve_chatwoot_tenant(async_test_db, account_id=202)
-    assert res_id_2 == t2.id
-
-    # 3. SmsChatwootBinding takes precedence if configured
-    p = Provider(tenant_id=t2.id, name="Dr. Binding", active=True)
-    async_test_db.add(p)
-    await async_test_db.flush()
-
-    binding = SmsChatwootBinding(
-        tenant_id=t2.id,
-        provider_id=p.id,
-        chatwoot_account_id=505,
-        chatwoot_inbox_id=606,
-        chatwoot_base_url="https://app.chatwoot.com",
-        _chatwoot_api_token="test_token",
-        is_enabled=True,
-    )
-    async_test_db.add(binding)
-    await async_test_db.commit()
-
-    res_binding_tenant, res_provider, binding_obj = await resolve_chatwoot_tenant(
-        async_test_db, account_id=505, inbox_id=606
-    )
-    assert res_binding_tenant == t2.id
-    assert res_provider == p.id
-    assert binding_obj is not None
-
-
-@pytest.mark.asyncio
-async def test_chatwoot_agentbot_resolved_curation_uses_mapped_tenant(async_test_db):
-    """Resolved conversation event must curate against resolved internal tenant_id, not raw Chatwoot account_id."""
-    tenant = Tenant(name="Alpha Clinic", subdomain="alphaclinic", chatwoot_account_id=9999)
-    async_test_db.add(tenant)
-    await async_test_db.commit()
-
-    async def override_get_async_db():
-        yield async_test_db
-
-    app.dependency_overrides[get_async_db] = override_get_async_db
-    try:
-        headers = {"X-Chatwoot-Token": settings.CHATWOOT_WEBHOOK_SECRET} if getattr(settings, "CHATWOOT_WEBHOOK_SECRET", "") else {}
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            payload = {
-                "event": "conversation_resolved",
-                "conversation": {
-                    "id": 555,
-                    "status": "resolved",
-                },
-                "account": {
-                    "id": 9999,
-                },
-                "transcript": [
-                    {"sender": "customer", "text": "I need to book a session"},
-                    {"sender": "agent", "text": "Sure, here are available slots"},
-                ],
-            }
-            resp = await ac.post("/api/v1/chatwoot/webhook", json=payload, headers=headers)
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "handled"
-            assert data["action"] == "conversation_curation_enqueued"
-            assert data["conversation_id"] == 555
-            assert data["account_id"] == 9999
-            # Crucial security assertion: tenant_id MUST be the authentic internal tenant.id, NOT 9999!
-            assert data["tenant_id"] == tenant.id
-            assert data["tenant_id"] != 9999
-    finally:
-        app.dependency_overrides.pop(get_async_db, None)
-
-
-@pytest.mark.asyncio
-async def test_chatwoot_agentbot_unmapped_account_in_production(async_test_db, monkeypatch):
-    """In production mode, unmapped Chatwoot account must be rejected."""
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-
-    async def override_get_async_db():
-        yield async_test_db
-
-    app.dependency_overrides[get_async_db] = override_get_async_db
-    try:
-        headers = {"X-Chatwoot-Token": settings.CHATWOOT_WEBHOOK_SECRET} if getattr(settings, "CHATWOOT_WEBHOOK_SECRET", "") else {}
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            payload = {
-                "event": "conversation_resolved",
-                "conversation": {
-                    "id": 666,
-                    "status": "resolved",
-                },
-                "account": {
-                    "id": 77777,  # Non-existent account
-                },
-                "transcript": [{"sender": "customer", "text": "hello"}],
-            }
-            resp = await ac.post("/api/v1/chatwoot/webhook", json=payload, headers=headers)
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["status"] == "ignored"
-            assert data["reason"] == "unmapped_chatwoot_account"
-    finally:
-        app.dependency_overrides.pop(get_async_db, None)
 
 
 # ─── Fix 2: Website Chat Transcript Endpoint Security ─────────────────────────

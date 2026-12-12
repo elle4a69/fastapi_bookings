@@ -3,22 +3,17 @@
 from datetime import datetime, timezone
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import HumanMessage
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.api.routers.chatwoot_agentbot import requires_human_handoff
-from app.db.async_session import get_async_db
 from app.db.database import Base
 from app.engine.dialogue_graph import dialogue_graph, process_dialogue_turn
 from app.engine.prompt_assembler import assemble_system_prompt
 from app.engine.state import AgentState, CustomerLocation, DialogueTurn
-from app.main import app
 from app.models.curated_memory import CuratedMemory
 from app.models.provider import Provider
 from app.models.service import Service
 from app.models.service_provider import ServiceProvider
-from app.models.sms_chatwoot import SmsChatwootBinding
 from app.models.tenant import Tenant
 
 
@@ -340,50 +335,3 @@ async def test_zero_tolerance_boundary_violation(async_test_session: AsyncSessio
     assert turn.booking_status == "escalated"
     assert "boundary" in (turn.escalation_reason or "").lower()
     assert "zero-tolerance" in result.get("reply_text", "").lower() or "terminated" in result.get("reply_text", "").lower()
-
-
-@pytest.mark.asyncio
-async def test_chatwoot_agentbot_webhook_integration(async_test_session: AsyncSession):
-    """Verify Chatwoot AgentBot webhook invokes dialogue engine and handles escalation."""
-    app.dependency_overrides[get_async_db] = lambda: async_test_session
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Normal customer message
-        payload_normal = {
-            "event": "message_created",
-            "id": 1001,
-            "content": "Hi! What massage treatments do you offer?",
-            "message_type": "incoming",
-            "conversation": {"id": 501, "inbox_id": 1, "status": "pending"},
-            "account": {"id": 1, "name": "Serenity Wellness"},
-            "sender": {"id": 42, "name": "Emma Watson", "type": "contact"},
-        }
-
-        resp = await client.post("/api/v1/chatwoot/webhook", json=payload_normal)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "handled"
-        assert data["action"] == "agent_execution"
-        assert "reply_sent" in data
-        assert len(data["reply_sent"]) > 0
-
-        # 2. Prohibited message -> triggers escalation
-        payload_violation = {
-            "event": "message_created",
-            "id": 1002,
-            "content": "Do you provide sensual happy finish services?",
-            "message_type": "incoming",
-            "conversation": {"id": 501, "inbox_id": 1, "status": "pending"},
-            "account": {"id": 1, "name": "Serenity Wellness"},
-            "sender": {"id": 42, "name": "Emma Watson", "type": "contact"},
-        }
-
-        resp_viol = await client.post("/api/v1/chatwoot/webhook", json=payload_violation)
-        assert resp_viol.status_code == 200
-        data_viol = resp_viol.json()
-        assert data_viol["status"] == "handled"
-        assert data_viol["action"] == "human_handoff"
-        assert "Zero-tolerance" in data_viol["reason"]
-
-    app.dependency_overrides.clear()

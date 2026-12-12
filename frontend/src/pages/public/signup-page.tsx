@@ -99,7 +99,7 @@ const PLANS: PlanOption[] = [
       "Unlimited Providers & Unlimited Locations",
       "Real-Time Voice AI Assistant Studio (LiveKit)",
       "Full SMS Curator & Intelligent Multi-Turn Routing",
-      "Omnichannel Chatwoot CRM Bridge",
+      "Native Direct 2-Way SMS Messaging & Inbox",
       "All Add-On Modules & Unlimited Relationships",
       "Dedicated Enterprise Onboarding & 24/7 Priority SLA",
       "Custom Telemetry & Granular Audit Logging",
@@ -266,9 +266,7 @@ export default function SignupPage({ defaultTab }: { defaultTab?: "pricing" | "s
         }
         setLaunchSuccess(true)
         toast.success("Workspace claimed successfully! Redirecting...")
-        setTimeout(() => {
-          navigate("/admin/dashboard", { replace: true })
-        }, 1200)
+        navigate("/admin/dashboard", { replace: true })
       } else {
         throw new Error(res?.detail || "Invitation acceptance failed")
       }
@@ -336,9 +334,7 @@ export default function SignupPage({ defaultTab }: { defaultTab?: "pricing" | "s
         }
         setLaunchSuccess(true)
         toast.success("Workspace created! Welcome aboard.")
-        setTimeout(() => {
-          navigate("/admin/dashboard", { replace: true })
-        }, 1400)
+        navigate("/admin/dashboard", { replace: true })
       } else {
         throw new Error(res?.detail || "Registration failed")
       }

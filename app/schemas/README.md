@@ -2,13 +2,13 @@
 
 ## 1. Purpose & Scope
 
-The `app/schemas/` package defines the Pydantic v2 request, response, and domain-contract data models for the FastAPI Bookings backend. Every HTTP boundary—admin management APIs, public booking and portal endpoints, Business Assistant workflows, SMS assistant pipelines, platform billing, and webhook registrations—serializes and validates payloads through the 53 schema modules in this directory.
+The `app/schemas/` package defines the Pydantic v2 request, response, and domain-contract data models for the FastAPI Bookings backend. Every HTTP boundary—admin management APIs, public booking and portal endpoints, Business Assistant workflows, SMS assistant pipelines, platform billing, and webhook registrations—serializes and validates payloads through the 52 schema modules in this directory.
 
 This package is strictly responsible for structural validation, input sanitization, ORM-to-DTO projection (`ConfigDict(from_attributes=True)`), and response envelope consistency. It does not perform database I/O, authentication checks, or business-rule orchestration; those concerns live in `app/api/routers/`, `app/services/`, and `app/models/`.
 
 ## 2. Architecture & Key Files
 
-`app/schemas/` is organized as a PEP 420 implicit namespace package (53 `.py` files, no `__init__.py`) grouped by domain surface:
+`app/schemas/` is organized as a PEP 420 implicit namespace package (52 `.py` files, no `__init__.py`) grouped by domain surface:
 
 | Domain Group | Key Files | Representative Schemas |
 | :--- | :--- | :--- |
@@ -17,7 +17,7 @@ This package is strictly responsible for structural validation, input sanitizati
 | **Clients, Identity & Tenant Governance** | `tenant.py`, `user.py`, `client.py`, `client_portal.py`, `identity.py`, `invitation.py`, `tenant_modules.py`, `business_profile.py`, `translation.py`, `audit.py` | `TenantCreate`, `UserCreate`, `ClientCreate`, `ClientOtpVerifyRequest`, `IdentityMeResponse`, `TenantModulesResponse`, `PublicBusinessProfileOut`, `AuditLog` |
 | **Website, Embeds & Public Discovery** | `website.py`, `embed_configuration.py`, `media.py`, `umbrella_directory.py`, `general_systems.py` | `WebsiteConfigSchema`, `WebsitePublishRequest`, `EmbedConfiguration`, `MediaItemResponse`, `DirectorySearchResponse`, `PluginStateOut` |
 | **Business Assistant & Knowledge** | `business_assistant.py`, `curated_memory.py`, `learning_event.py`, `message_style_example.py`, `management_review_request.py`, `conversation.py` | `BusinessAssistantConversationCreate`, `BusinessAssistantTextTurnCreate`, `CuratedMemoryCreate`, `LearningEventRead`, `MessageStyleExampleRead` |
-| **SMS Assistant & Chatwoot** | `sms_account.py`, `sms_arrival.py`, `sms_bootcamp.py`, `sms_chatwoot.py`, `sms_conversation.py`, `sms_message.py`, `sms_settings.py`, `channel.py` | `SmsAccountCreate`, `ArrivalCheckInRequest`, `BootcampRunCreate`, `SmsChatwootBindingCreate`, `SmsConversationResponse`, `SmsPromptProfileCreate` |
+| **SMS Assistant & Channels** | `sms_account.py`, `sms_arrival.py`, `sms_bootcamp.py`, `sms_conversation.py`, `sms_message.py`, `sms_settings.py`, `channel.py` | `SmsAccountCreate`, `ArrivalCheckInRequest`, `BootcampRunCreate`, `SmsConversationResponse`, `SmsPromptProfileCreate` |
 | **Billing, Checkout, Notifications & Ops** | `checkout.py`, `payment.py`, `platform_billing.py`, `notification.py`, `webhook.py`, `platform_health.py` | `QuoteRequest`, `InvoiceLineOut`, `BillingAccountRead`, `TenantSubscriptionOverview`, `NotificationCreate`, `WebhookCreate`, `WebhookOut`, `PlatformReadinessResponse` |
 
 ## 3. Setup, Configuration & Dependencies

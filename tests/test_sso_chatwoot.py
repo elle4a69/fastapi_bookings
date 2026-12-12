@@ -1,6 +1,6 @@
-"""Tests for Google OIDC SSO and Chatwoot Platform API integration."""
+"""Tests for Google OIDC SSO and tenant-scoped JWT authentication."""
 import pytest
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch
 from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -132,33 +132,3 @@ def test_google_login_provisions_user_and_session(client: TestClient, db_session
         assert user.google_sub == "google-oauth2|987654321"
         assert user.first_name == "Sarah"
         assert user.last_name == "Smith"
-
-
-def test_google_login_with_chatwoot_sso_link(client: TestClient, db_session: Session):
-    """Verify that when tenant has chatwoot_account_id, chatwoot_sso_url is returned."""
-    t = Tenant(name="Chatwoot SSO Tenant", subdomain="cw-sso", chatwoot_account_id=99)
-    db_session.add(t)
-    db_session.commit()
-    db_session.refresh(t)
-
-    mock_claims = {
-        "sub": "google-oauth2|123456789",
-        "email": "agent@example.com",
-        "name": "Agent Cooper",
-        "iss": "https://accounts.google.com",
-    }
-
-    sso_link = "https://chatwoot.example.com/app/login?email=agent%40example.com&sso_auth_token=abcdef123456"
-
-    with patch("app.services.auth.google_oidc.id_token.verify_oauth2_token", return_value=mock_claims), \
-         patch("app.services.auth.chatwoot_sso.sync_user_to_chatwoot_platform", new_callable=AsyncMock, return_value=42), \
-         patch("app.services.auth.chatwoot_sso.generate_chatwoot_sso_url", new_callable=AsyncMock, return_value=sso_link):
-
-        resp = client.post(
-            "/api/admin/auth/google",
-            json={"id_token": "valid.mock.token"},
-            headers={"X-Tenant": "cw-sso"},
-        )
-        assert resp.status_code == 200, resp.text
-        data = resp.json()["data"]
-        assert data["chatwoot_sso_url"] == sso_link

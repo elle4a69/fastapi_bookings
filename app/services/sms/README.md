@@ -1,6 +1,6 @@
 # SMS Assistant & Autonomous Dialogue Engine (`app/services/sms`)
 
-This module houses the SMS/MMS conversational dialogue engine, transactional outbox dispatcher, OpenAI function calling orchestrator, Chatwoot sync bridge, and Lobby Arrival chime system for **FastAPI Bookings**.
+This module houses the SMS/MMS conversational dialogue engine, transactional outbox dispatcher, OpenAI function calling orchestrator, and Lobby Arrival chime system for **FastAPI Bookings**.
 
 ---
 
@@ -10,11 +10,9 @@ The SMS Assistant module owns:
 - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication.
 - Tenant-scoped direct SMS/MMS transports: `MobileMessageAdapter` (`mobilemessage`, SMS-only AU carrier) and `AndroidSmsGatewayAdapter` (`android_gateway`, SMS + MMS via self-hosted gateway) with fail-closed Fernet credential encryption (`settings.SECRET_KEY`).
 - Decommissioned legacy direct carrier routes (`telstra`, `twilio`, `sinch`, `direct`, `carrier`, `clicksend`, `click_send`) returning `HTTP 410 GONE`.
-- Secured Chatwoot webhook ingress accepting header-first authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free callback URLs.
 - Customer burst turn consolidation and debounce scheduling.
 - Review-first and safety-gated AI reply generation with tenant, provider, and SMS-account prompt/context isolation.
 - Fail-closed AI orchestration: when `OPENAI_API_KEY` is missing or OpenAI / `AssistantRuntimeService` fails, conversations transition to `needs-review`, an `ai_orchestration_failed` audit event is recorded, `SmsAiJob` is marked `FAILED`, and no `author_type="ai"` message is enqueued.
-- Bi-directional synchronization with Chatwoot omnichannel inboxes.
 - Human takeover state management (`auto-reply` vs `human-takeover`).
 - Contactless self-arrival check-in chime and continuous background arrival alert chime worker (`start_arrival_alert_worker_loop`, polling every 60s).
 - Sanitized transactional outbox worker error logging preventing persistence of stack traces, paths, or secrets.
@@ -53,22 +51,17 @@ flowchart TD
         Transports --> Carrier
     end
 
-    subgraph Integrations["Chatwoot & Lobby Arrivals"]
-        InboundSvc -.-> ChatwootBridge["chatwoot_service.py"]
-        ChatwootBridge <--> ChatwootAPI["Chatwoot Server"]
+    subgraph Integrations["Lobby Arrivals"]
         ArrivalSvc["arrival_service.py"] --> ArrivalTable["SmsArrivalSession"]
     end
 ```
 
-### Key Files (16 Python modules + `transports/`)
+### Key Files (13 Python modules + `transports/`)
 - [ai_orchestrator.py](file:///F:/Projects/fastapi_bookings/app/services/sms/ai_orchestrator.py): Burst turn aggregation, account-safe prompt composition, review/autopilot gating, and fail-closed `needs-review` / `SmsAiJob.status="FAILED"` handling on LLM errors.
 - [arrival_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_service.py): Self-service lobby arrival token creation, arrival check-in, repeating staff chime alerts (`process_repeated_arrival_alerts`), and continuous 60-second background runner (`start_arrival_alert_worker_loop`) wired into lifespan.
 - [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
 - [bootcamp.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp.py): Isolated storage, calibrated traits, personas, and orchestration primitives (`BootcampRunner`) for SMS Bootcamp.
 - [bootcamp_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp_service.py): AI Bootcamp simulation service for Tori reply generation and information request resolution.
-- [chatwoot_industry_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_industry_service.py): Automated provisioning of industry-tailored custom attribute definitions and canned response macros for Chatwoot accounts.
-- [chatwoot_provisioning_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_provisioning_service.py): Automated idempotent multi-tenant pipeline provisioning Chatwoot accounts, provider inboxes, bindings, webhooks, and staff memberships.
-- [chatwoot_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/chatwoot_service.py): Bi-directional synchronization bridge linking conversations to Chatwoot contacts and messages; provides header-first webhook authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free `generate_webhook_url()`.
 - [curator_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/curator_service.py): Master Spec Autonomous Knowledge Curator Service processing learning events, managing supersession lifecycles, deriving canonical behavioural rules, and enforcing fail-closed safety boundaries.
 - [inbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/inbound_service.py): Webhook signature check, non-`sms:received` event ignore handling, tenant self-sender loop protection, atomic savepoint idempotency receipts (`begin_nested()` + `IntegrityError`), conversation resolution, and turn debouncing.
 - [operations_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/operations_service.py): Tenant/account-scoped staff lifecycle transitions, structural audit events, draft selection, and sanitized timeline assembly.
@@ -95,13 +88,6 @@ CLICKSEND_API_KEY=key_abcdef123456
 # OpenAI Assistant
 OPENAI_API_KEY=sk-proj-...
 
-# Chatwoot Multi-Tenant Sync & Provisioning
-CHATWOOT_BASE_URL=http://localhost:4000
-CHATWOOT_API_ACCESS_TOKEN=4ULEfYYtAJAbPZmZYaVcr9Lb
-CHATWOOT_PLATFORM_API_TOKEN=ReqRYyswSvVB8nVktQrZP1zg
-CHATWOOT_WEBHOOK_SECRET=webhook_secret_123
-CHATWOOT_AUTO_PROVISION=false
-
 # Outbox Worker Configuration
 OUTBOX_POLL_INTERVAL=5.0
 OUTBOX_LEASE_SECONDS=120
@@ -111,7 +97,6 @@ OUTBOX_BATCH_SIZE=20
 ### Models & Schema Dependencies
 Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/):
 - `sms_accounts`: Gateway credentials, transport type, prompt profiles, AI mode (`off`, `draft`, `autopilot`).
-- `sms_chatwoot_bindings`: 1-to-1 tenant/provider Chatwoot account/inbox binding, encrypted tokens, and timing-safe webhook secrets.
 - `sms_conversations`: Thread state, customer phone number, active client link, `unread_count`, `state`.
 - `sms_messages`: Individual SMS messages with direction, status, and `customer_turn_ref`.
 - `sms_inbound_receipts`: Event key deduplication receipts.
@@ -153,10 +138,6 @@ Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_booking
    - `POST /api/sms/webhooks/incoming` restricts omitted `account_public_id` lookups strictly to `"simulator"` accounts and never falls back to live tenant carrier accounts.
 2. **Legacy Direct Carrier Deactivation**:
    - Webhook endpoints `/api/sms/webhooks/{transport}/{public_id}`, `/api/sms/webhooks/incoming`, and delivery receipt endpoints permanently reject decommissioned legacy carrier traffic (`clicksend`, `click_send`, `telstra`, `twilio`, `sinch`, `direct`, `carrier`) returning `HTTP 410 GONE`.
-2. **Chatwoot Webhook Authentication Hardening**:
-   - Webhook intake at `/api/sms/chatwoot/webhook` enforces header-based authentication: `X-Chatwoot-Token`, `Authorization` (`Bearer <token>`), or `X-Chatwoot-Signature` (HMAC-SHA256 with 300-second replay window).
-   - Passing secret tokens in query parameters (`?token=...`) is deprecated; requests trigger explicit deprecation warnings and are contained.
-   - `generate_webhook_url(base_url)` generates canonical webhook callback URLs (`{base_url}/api/sms/chatwoot/webhook`) without embedding raw secrets into query parameters.
 
 ### 4.4 Native Staff Operations & Draft Moderation Contracts
 
@@ -257,60 +238,6 @@ To protect tenant security and PII, structural audit events in `sms_conversation
   - Production `POST /seed-scenarios` is rejected with `HTTP 409 Conflict` before any mutation.
   - Retrying failed outbound jobs requires an enabled line and unblocked conversation; raw provider error text is withheld from client responses.
 
-### 4.5 Automated Chatwoot Multi-Tenant Provisioning Pipeline (`chatwoot_provisioning_service.py`)
-
-FastAPI Bookings owns the multi-tenant source of truth. The automated provisioning pipeline ensures that whenever a new tenant is onboarded or triggered via `POST /api/sms/chatwoot/provision`, the corresponding Chatwoot infrastructure is automatically and idempotently provisioned:
-
-1. **Account Provisioning**:
-   - Matches existing Chatwoot accounts by name via the Platform API (`GET /platform/api/v1/accounts`) or provisions a new Account (`POST /platform/api/v1/accounts`).
-   - Binds the resulting Account ID 1-to-1 onto `Tenant.chatwoot_account_id` and commits to PostgreSQL/SQLite.
-   - Links the configured SuperAdmin / agent user to the account as an administrator (`POST /platform/api/v1/accounts/{id}/account_users`).
-2. **Inbox Provisioning**:
-   - Discovers or creates API Channel Inboxes for the tenant's primary/default and active providers (`name=f"{tenant.name} - {provider.name}"`).
-   - Configures the inbound webhook endpoint URL on the channel.
-3. **Binding Provisioning**:
-   - Creates or updates `SmsChatwootBinding` records linking `(tenant_id, provider_id, chatwoot_account_id, chatwoot_inbox_id)`.
-   - Generates cryptographically strong, timing-safe 32-byte `webhook_secret` tokens stored encrypted with Fernet.
-4. **Webhook Subscription**:
-   - Subscribes the FastAPI webhook endpoint (`/api/sms/chatwoot/webhook?token={webhook_secret}`) to `message_created` and `message_updated` events on the Chatwoot account.
-5. **Staff Provisioning**:
-   - Maps FastAPI staff/admin users (`User.role in ("admin", "owner", "staff")`) to Chatwoot Agents (`POST /api/v1/accounts/{id}/agents`).
-   - Automatically enrolls staff agents as members of all provisioned tenant inboxes (`POST /api/v1/accounts/{id}/inbox_members`).
-6. **Idempotency & Fail-Safe Resiliency**:
-   - Repeated runs detect existing accounts, inboxes, bindings, webhooks, and agents, skipping already-created resources without side-effects.
-   - If Chatwoot is offline or unreachable, the service gracefully logs a warning and returns `status="pending"`, ensuring tenant creation and onboarding never fail due to upstream Chatwoot unavailability.
-
-### 4.6 Chatwoot Industry Automation, Custom Attributes & Macro Provisioning (`chatwoot_industry_service.py`)
-
-FastAPI Bookings configures Chatwoot's native engine per tenant industry without modifying upstream Chatwoot source code.
-
-1. **Automated Custom Attribute Definitions**:
-   - Scoped strictly to `account_id` via Chatwoot API (`/api/v1/accounts/{account_id}/custom_attribute_definitions`).
-   - Supports 4 pre-packaged industry presets:
-     * **Allied Health & Medical (`allied_health`)**: `gp_referral_number`, `health_fund`, `injury_type`.
-     * **Automotive & Mechanical (`automotive`)**: `vehicle_vin`, `vehicle_rego`, `service_mileage`.
-     * **Wellness & Salon (`wellness_salon`)**: `preferred_practitioner`, `hair_length`, `patch_test_date`.
-     * **Professional Services & Advisory (`professional_services`)**: `client_company`, `case_reference`, `billing_reference`.
-   - Provisioning is fully idempotent: pre-existing attribute definitions are detected and preserved.
-
-2. **Canned Response Macros**:
-   - Pushes industry-tailored canned responses (`/api/v1/accounts/{account_id}/canned_responses`) for staff rapid response:
-     * E.g. `directions` (parking/arrival guidance), `late_policy` (grace period and adjustment policy), `cancellation` (24h rescheduling terms), `post_treatment` / `aftercare` / `service_ready` / `meeting_prep`.
-   - Idempotently resolves existing `short_code`s before creating new macros.
-
-3. **Webhook Triage & Human Takeover Handshake**:
-   - Inbound webhook processing in `chatwoot_service.py` inspects conversation labels and assignees:
-     * **Label-Based Takeover**: If conversation labels contain `human-intervention-required` or `needs-human`, autonomous AI replies are immediately paused (`conversation.state = "taken-over"`), pending `SmsAiJob`s are cancelled, and a takeover audit event is recorded.
-     * **Assignee-Based Takeover**: If `assignee_id` is set to a human staff agent, the conversation is marked `taken-over` and autonomous AI replies are suppressed.
-   - **Ingress HMAC-SHA256 Signature Verification**:
-     * Verifies `X-Chatwoot-Signature` (`sha256=<hex>` or `t=<timestamp>,sha256=<hex>`) computed over `{timestamp}.{raw_body}` using the binding's `webhook_secret`.
-     * Enforces a strict 300-second timestamp replay defense guard, rejecting stale or future-drifted payloads.
-     * Preserves backward compatibility with legacy token authentication for testing environments.
-
-4. **Fail-Closed Direct Carrier Containment**:
-   - Legacy direct carrier webhook endpoints (`/api/sms/webhooks/{transport}/{public_id}`, `/api/sms/webhooks/incoming`, and `/delivery`) return `HTTP 410 Gone` on legacy direct carrier transports (e.g. `mobilemessage`, `telstra`).
-   - `MobileMessageAdapter` implements strict fail-closed lockout across `send()`, `verify_webhook()`, `parse_inbound()`, and `parse_delivery_receipt()`, preventing split-brain bypass of Chatwoot.
-
 ---
 
 ## 5. Data Safety, Multi-Tenancy & PII Isolation
@@ -328,8 +255,6 @@ FastAPI Bookings configures Chatwoot's native engine per tenant industry without
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
 - **Carrier Inbound Retries**: Some carriers retry webhooks if processing exceeds 3000ms. Because signature check and DB insert are sub-50ms and AI generation is asynchronous, timeouts are prevented.
-- **Chatwoot Outage Resiliency**: If Chatwoot API experiences downtime, inbound SMS processing continues unhindered; Chatwoot sync jobs back off exponentially.
-- **Chatwoot Token Query Param Deprecation**: Query param token fallback `?token=...` on `/api/sms/chatwoot/webhook` is deprecated and emits runtime warnings; integrations should migrate to `X-Chatwoot-Token`, `Authorization`, or `X-Chatwoot-Signature` headers.
 - **Legacy Carrier Lockout**: Decommissioned legacy carrier webhooks (`clicksend`, `click_send`, `telstra`, `twilio`, `sinch`, `direct`, `carrier`) permanently return `HTTP 410 GONE`. Active direct transports are `mobilemessage` (SMS-only) and `android_gateway` (SMS + MMS).
 - **Migration blocker**: the `is_pinned`, `is_blocked`, and `ai_enabled` conversation columns currently lack a committed migration. A migration must be added only after the concurrent migration branch is reconciled to one clean Alembic head. This slice is not deployable before that migration lands.
 - **Concurrency hardening pending migration**: application-level manual-send and draft-approval checks are idempotent for repeated requests, but database uniqueness for scoped `client_request_id` and one outbound job per message must be added by the migration owner to close concurrent races.
@@ -344,8 +269,8 @@ Run the SMS test suite:
 # 0. Test tenant-scoped direct SMS/MMS transports (MobileMessage + Android SMS Gateway)
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v
 
-# 1. Test SMS chatwoot, arrivals, bootcamp, and webhook 410 containment (WP3 Suite)
-python -m pytest tests/test_sms_chatwoot.py tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/test_sms_webhooks.py -v
+# 1. Test SMS arrivals, bootcamp, and webhook 410 containment (WP3 Suite)
+python -m pytest tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/test_sms_webhooks.py -v
 
 # 2. Test SMS foundation and outbox queuing
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_foundation.py -v
@@ -356,17 +281,14 @@ python -m pytest tests/test_sms_chatwoot.py tests/test_sms_arrivals.py tests/tes
 # 4. Test prompt hierarchy and persona overrides
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_prompt_hierarchy.py -v
 
-# 5. Test Chatwoot synchronization and agentbot binding
-.\.venv\Scripts\python.exe -m pytest tests/test_sms_chatwoot.py tests/test_chatwoot_agentbot.py -v
-
-# 6. Test Lobby Arrival chime and repeated alerts
+# 5. Test Lobby Arrival chime and repeated alerts
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_arrivals.py -v
 
 # 6. Test SMS rate limiting
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_rate_limiting.py -v
 
 # 7. Test native staff lifecycle, account isolation, idempotency and fail-closed AI
-.\.venv\Scripts\python.exe -m pytest tests/test_sms_foundation.py tests/test_sms_integration.py tests/test_sms_openai.py tests/test_sms_prompt_hierarchy.py tests/test_sms_chatwoot.py tests/test_sms_rate_limiting.py tests/test_sms_assistant_ui_controls.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_sms_foundation.py tests/test_sms_integration.py tests/test_sms_openai.py tests/test_sms_prompt_hierarchy.py tests/test_sms_rate_limiting.py tests/test_sms_assistant_ui_controls.py -v
 ```
 
 ---
@@ -1197,106 +1119,6 @@ The `booking_facade.py` module exposes narrow, provider/tenant-isolated tools ca
 ```powershell
 # Run SMS prompt builder and booking facade test suite:
 python -m pytest tests/test_sms_prompt_builder.py -v
-```
-
----
-
-## 16. Chatwoot Tenant Binding, Canonical Mirror Path & Channel-Neutral AI (`chatwoot_service.py`, `ai_orchestrator.py`)
-
-### Purpose & Scope
-This module provides a production-grade, bi-directional Chatwoot synchronization slice:
-- FastAPI `Tenant` is the single source of truth for accounts, users, providers, services, bookings, prompts, and policies.
-- One Chatwoot Account maps to one FastAPI tenant (`Tenant.chatwoot_account_id` with unique constraint).
-- `SmsChatwootBinding` maps provider communication channels to Chatwoot inboxes, storing Fernet-encrypted API tokens and webhook secrets with secret masking in API responses.
-- Inbound Chatwoot messages trigger transactional `SmsAiJob` records debounced for 5 seconds.
-- Channel-neutral AI orchestration executes without requiring an `SmsAccount` (`sms_account_id=None`), resolving the legacy mirror-path dead end.
-- Outbound AI replies are dispatched exclusively via Chatwoot outbox; outbound echoes from Chatwoot are deduplicated via `client_request_id` (`fastapi-chatwoot-message-{id}`).
-- Human staff replies sent directly inside Chatwoot switch conversation state to `taken-over` and cancel any pending debounced `SmsAiJob`.
-
-### Architecture & Data Flow
-
-```mermaid
-flowchart TD
-    Chatwoot["Docker Chatwoot (Port 4000)"] -->|POST /api/sms/chatwoot/webhook| Webhook["chatwoot_service.py\nprocess_chatwoot_webhook()"]
-    
-    subgraph WebhookIntake["Inbound Scoping & Verification"]
-        Webhook --> VerifyToken["Verify webhook_secret"]
-        VerifyToken --> ScopeCheck["Validate Account & Inbox Mappings\nEnsure provider belongs to Tenant"]
-        ScopeCheck --> InsertMsg["Insert SmsConversation & SmsMessage\n(sms_account_id=None, direction='inbound')"]
-        InsertMsg --> EnqueueJob["Enqueue SmsAiJob\n(run_at = now + 5s)"]
-    end
-
-    subgraph ChannelNeutralAI["Channel-Neutral AI Orchestration"]
-        Worker["ai_orchestrator.py\nprocess_pending_sms_ai_jobs()"] --> QueryJob["Query SmsAiJob (run_at <= now)"]
-        QueryJob --> ResolveBinding["Resolve SmsChatwootBinding\nfor (tenant_id, provider_id)"]
-        ResolveBinding --> ExecRuntime["AssistantRuntimeService.execute_turn()\n(Fail-Closed to needs-review on error)"]
-        ExecRuntime --> QueueOutbox["enqueue_outbound_message_transactional()\n(queued in sms_outbound_jobs)"]
-    end
-
-    subgraph OutboundDispatch["Outbox Delivery & Echo Deduplication"]
-        OutboxWorker["outbox_worker.py"] --> SendChatwoot["send_chatwoot_message()\nvia Chatwoot REST API"]
-        SendChatwoot -->|Assign client_request_id| RemoteMsg["Chatwoot Message Created"]
-        RemoteMsg -.->|Chatwoot Webhook Echo| Webhook
-        Webhook -->|Detect source_id / client_request_id| DedupeEcho["Mark duplicate=True\nPreserve auto-reply state"]
-    end
-
-    subgraph HumanTakeover["Staff Takeover Safety"]
-        Chatwoot -->|Staff Agent Outgoing Webhook| Webhook
-        Webhook --> CheckHuman{"Is Staff Reply?"}
-        CheckHuman -->|Yes| SetTakenOver["Set state = 'taken-over'"]
-        SetTakenOver --> CancelJob["Cancel pending SmsAiJob"]
-        SetTakenOver --> LogEvent["Log SmsConversationEvent\n(type='takeover')"]
-    end
-
-    EnqueueJob -.-> QueryJob
-```
-
-### Key Workflows & Contracts
-
-1. **Unique Tenant Binding & 3-Tier Granularities**:
-   - `Tenant.chatwoot_account_id` enforces a strict 1-to-1 relationship between a FastAPI tenant and a Chatwoot account.
-   - `SmsChatwootBinding` supports 3 distinct inbox binding granularities:
-     - **Tenant Default Inbox**: `provider_id IS NULL`, `location_id IS NULL`. Used for general clinic inquiries.
-     - **Provider-Dedicated Inbox**: `provider_id IS NOT NULL`, `location_id IS NULL`. Scoped to individual practitioner communications.
-     - **Location-Dedicated Inbox**: `location_id IS NOT NULL`, `provider_id IS NULL`. Scoped to specific clinic locations/branches.
-   - `resolve_chatwoot_binding(db, tenant_id, provider_id=None, location_id=None)` resolves the most specific matching inbox: Provider-dedicated -> Location-dedicated -> Tenant default.
-   - Multi-tenant boundary checks strictly enforce that any linked provider or location belongs to the target tenant.
-2. **Channel-Neutral Dialogue Execution**:
-   - For Chatwoot conversations where `conversation.sms_account_id is None`, `ai_orchestrator.py` queries `SmsChatwootBinding` for `(tenant_id, provider_id)` or `(tenant_id, location_id)` to evaluate `ai_enabled` and `ai_mode` (defaulting to autopilot).
-   - Message history queries scope with `(SmsMessage.sms_account_id.is_(None) | (SmsMessage.sms_account_id == conv.sms_account_id))`, eliminating the legacy dead end where Chatwoot turns were silently dropped.
-   - Evaluates `AssistantRuntimeService.execute_turn` or `_safe_local_reply` with provider profile context.
-3. **Automated Location & Provider Provisioning (`chatwoot_provisioning_service.py`)**:
-   - `provision_chatwoot_for_tenant` supports optional `location_ids: Optional[List[int]]` alongside `provider_ids`.
-   - `provision_location_chatwoot(db, tenant_id, location_id)` provisions dedicated API channel inboxes named `"{tenant.name} - {location.name}"`, creating the corresponding `SmsChatwootBinding` with encrypted credentials and webhook registration.
-4. **Industry Custom Attributes & Canned Responses (`chatwoot_industry_service.py`)**:
-   - Provisions tailored custom attribute definitions (e.g. medical intake flags, client preferences) and pre-packaged canned response macros into the Chatwoot account.
-5. **AgentBot De-confliction & Human Handoff**:
-   - `chatwoot_agentbot.py` checks whether incoming webhook events belong to an inbox managed by `SmsChatwootBinding`.
-   - If bound, AgentBot yields: `{"status": "ignored", "reason": "inbox_managed_by_canonical_mirror_webhook"}`.
-   - Human agent handoff operations and bot message dispatches use the dedicated external client in [`app/services/messaging/chatwoot_handoff.py`](file:///f:/Projects/fastapi_bookings/app/services/messaging/chatwoot_handoff.py).
-   - Prevents duplicate replies or conflicting state machines when both webhooks are active.
-6. **Outbox Echo Deduplication & Staff Takeover**:
-   - Internal outbound AI messages carry `client_request_id = fastapi-chatwoot-message-{id}`.
-   - When Chatwoot emits an outgoing message webhook, the canonical receiver inspects `source_id` / `client_request_id`. Internal echoes are acknowledged as duplicates (`duplicate=True, reason="internal_outbound_echo"`) without triggering takeover.
-   - Genuine human staff replies trigger instant conversation takeover (`state="taken-over"`) and mark all pending `SmsAiJob`s as `CANCELLED`.
-7. **Legacy File Status & Test Data Sync**:
-   - **Orphaned Legacy Module**: Note that [`app/services/chatwoot.py`](file:///f:/Projects/fastapi_bookings/app/services/chatwoot.py) is unreferenced dead code; active operations use `app/services/sms/chatwoot_service.py` and `app/services/messaging/chatwoot_handoff.py`.
-   - **Synthetic Fixture Synchronization**: [`scripts/sync_mock_to_chatwoot.py`](file:///f:/Projects/fastapi_bookings/scripts/sync_mock_to_chatwoot.py) synchronizes synthetic numbered scenario fixtures (`Client 1..5`) from `scripts/seed_clean_numbered_data.py` into a live Chatwoot instance. It does not contain stub code.
-
-### Verification & Testing Commands
-
-```powershell
-# 1. Run the Multi-Location and Chatwoot inbox binding suite:
-python -m pytest tests/test_multi_location_availability.py tests/test_sms_chatwoot.py -v
-
-# 2. Run the Docker-backed Chatwoot End-to-End Integration Suite:
-python -m pytest tests/test_chatwoot_docker_e2e.py -v
-
-# 3. Run Chatwoot provisioning and industry customization tests:
-python -m pytest tests/test_chatwoot_provisioning.py tests/test_chatwoot_industry_service.py -v
-
-# 4. Run all Chatwoot and AgentBot unit and integration tests:
-python -m pytest tests/test_sms_chatwoot.py tests/test_chatwoot_agentbot.py tests/test_sync_mock_to_chatwoot.py -v
 ```
 
 ---

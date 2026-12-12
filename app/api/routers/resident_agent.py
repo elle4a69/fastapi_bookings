@@ -300,7 +300,7 @@ async def trigger_sentinel_sweep(
     current_admin: User = Depends(require_platform_owner),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Trigger an immediate autonomous health sweep across SMS queues, Chatwoot, and database."""
+    """Trigger an immediate autonomous health sweep across SMS queues and database."""
     return await sentinel_scheduler.run_sweep(db=db)
 
 

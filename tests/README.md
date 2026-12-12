@@ -33,7 +33,6 @@ The automated test framework owns:
 - Cal.com headless scheduling federation and event type synchronization.
 - Website builder, draft saving, and live publishing regression tests.
 - Autonomous SMS/MMS dialogue engine, debouncing, prompt hierarchy, and outbox delivery.
-- Chatwoot webhook intake, contact mapping, and human takeover handshakes.
 - Multi-tier role hierarchy (`owner`, `manager`, `provider`) and RBAC permissions.
 - Client self-service portal, OTP authentication, and dispute lodging.
 - Umbrella directory, geocoding fast-paths, and geo-radius Haversine calculation.
@@ -51,7 +50,7 @@ tests/                                   # 171 Python files total (168 test_*.py
 ├── conftest.py                          # Pytest fixtures, isolated SQLite setup, socket blocking guards
 ├── fixtures/
 │   ├── __init__.py                      # Shared fixture exports
-│   └── channel_fixtures.py              # Omnichannel / Chatwoot / SMS shared synthetic fixtures
+│   └── channel_fixtures.py              # Omnichannel / SMS shared synthetic fixtures
 └── test_*.py                            # 168 automated test suites grouped by domain below
 ```
 
@@ -67,9 +66,9 @@ tests/                                   # 171 Python files total (168 test_*.py
   - `test_platform_owner_authority.py`, `test_platform_owner_authority_migration.py`, `test_tenant_modules.py`, `test_public_onboarding_and_invitation_contract.py`
 - **Support Tickets, Resident Agent & Codex Supervisor / CCC Bridge (7 suites)**:
   - `test_support_ticket_models.py`, `test_support_ticket_workflow.py`, `test_admin_support_tickets.py`, `test_ccc_bridge.py`, `test_codex_backend_mount.py`, `test_codex_end_to_end_integration.py`, `test_resident_agent.py`
-- **SMS Assistant, Bootcamp, Chatwoot & Omnichannel Messaging (29 suites)**:
-  - `test_sms_arrivals.py`, `test_sms_assistant_ui_controls.py`, `test_sms_bootcamp.py`, `test_sms_chatwoot.py`, `test_sms_curator_service.py`, `test_sms_foundation.py`, `test_sms_import_assistant_ui.py`, `test_sms_integration.py`, `test_sms_learning_events.py`, `test_sms_openai.py`, `test_sms_prompt_builder.py`, `test_sms_prompt_hierarchy.py`, `test_sms_rate_limiting.py`, `test_sms_webhooks.py`
-  - `test_bootcamp_style_and_tool_audit.py`, `test_bootcamp_tool_integration.py`, `test_agent_runner.py`, `test_channel_neutral.py`, `test_channel_neutral_auditor_edge_cases.py`, `test_channel_neutral_foundation.py`, `test_chatwoot_agentbot.py`, `test_chatwoot_docker_e2e.py`, `test_chatwoot_industry_service.py`, `test_chatwoot_provisioner.py`, `test_chatwoot_provisioning.py`, `test_contact_sync.py`, `test_sso_chatwoot.py`, `test_sync_mock_to_chatwoot.py`, `test_assistant_tools_and_prompts.py`
+- **SMS Assistant, Bootcamp & Omnichannel Messaging (19 suites)**:
+  - `test_sms_arrivals.py`, `test_sms_assistant_ui_controls.py`, `test_sms_bootcamp.py`, `test_sms_curator_service.py`, `test_sms_direct_transports.py`, `test_sms_foundation.py`, `test_sms_import_assistant_ui.py`, `test_sms_integration.py`, `test_sms_learning_events.py`, `test_sms_openai.py`, `test_sms_prompt_builder.py`, `test_sms_prompt_hierarchy.py`, `test_sms_rate_limiting.py`, `test_sms_webhooks.py`
+  - `test_bootcamp_style_and_tool_audit.py`, `test_bootcamp_tool_integration.py`, `test_channel_neutral.py`, `test_channel_neutral_auditor_edge_cases.py`, `test_channel_neutral_foundation.py`, `test_assistant_tools_and_prompts.py`
 - **Knowledge Architecture (`pgvector`), Assistant Studio & Curation**:
   - `test_assistant_studio_api.py`, `test_assistant_studio_policy_and_scoping.py`, `test_curator_import_safety.py`, `test_curator_unified_learning.py`, `test_knowledge_classifier_typed_variables.py`, `test_knowledge_curator_api.py`, `test_knowledge_curator_safety.py`, `test_knowledge_phase1_gateway.py`, `test_knowledge_phase2_curator.py`, `test_knowledge_phase3_worker.py`, `test_knowledge_phase7_phase8_retrieval.py`, `test_knowledge_phase11_phase14_cutover.py`, `test_rule_compiler.py`
   - `test_track1_foundation.py`, `test_track1_vector_audit.py`, `test_track3_dialogue_audit.py`, `test_track3_dialogue_engine.py`, `test_track4_adversarial_audit.py`, `test_track4_curator_background.py`, `test_track4_memory_curator.py`, `test_track4_pii_scrubber.py`
@@ -108,7 +107,7 @@ tests/                                   # 171 Python files total (168 test_*.py
 3. **HTTP Client Fixture**: Provides FastAPI `TestClient` pre-configured with default tenant headers (`X-Tenant: simplydemo`).
 
 ### 4.2 Network Isolation Guard (Socket Blocker)
-- During test execution, standard socket connections to external hosts (OpenAI, ClickSend, Chatwoot, Cal.com) are intercepted and blocked by `conftest.py`.
+- During test execution, standard socket connections to external hosts (OpenAI, SMS carriers, Cal.com) are intercepted and blocked by `conftest.py`.
 - Any unexpected live network call immediately triggers a test failure, guaranteeing 100% offline determinism and eliminating flaky test runs.
 
 ---

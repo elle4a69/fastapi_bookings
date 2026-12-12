@@ -213,8 +213,6 @@ def infer_domain(rel_path: str) -> str:
         return "Knowledge Subsystems & pgvector"
     if "app/services/routing" in p:
         return "Routing & Geospatial Engine"
-    if "app/services/messaging" in p:
-        return "Chatwoot & Omnichannel Messaging"
     if "app/services/localization" in p:
         return "Dynamic Localization & Terminology"
     if "app/services/booking" in p or "booking" in p:
@@ -891,7 +889,6 @@ def generate_agent_boot_snapshot(modules: List[ModuleDoc], snapshot_path: Path) 
         f"│       ├── business_assistant/# Business Assistant [{_cmd('app/services/business_assistant', 'pytest')}]",
         f"│       ├── curation/          # Memory Curator & PII Scrubber [{_cmd('app/services/curation', 'pytest')}]",
         f"│       ├── knowledge/         # Knowledge & pgvector Client [{_cmd('app/services/knowledge', 'pytest')}]",
-        f"│       ├── messaging/         # Chatwoot & Omnichannel [{_cmd('app/services/messaging', 'pytest')}]",
         f"│       ├── resident_agent/    # Autonomous Resident Sentinel [{_cmd('app/services/resident_agent', 'pytest')}]",
         f"│       ├── routing/           # Routing & Geospatial [{_cmd('app/services/routing', 'pytest')}]",
         f"│       ├── scheduling/        # Scheduling & Slot Allocation [{_cmd('app/services/scheduling', 'pytest')}]",
