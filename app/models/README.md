@@ -71,13 +71,13 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── service.py                # Service (treatments, durations, pricing, buffers, in-call/out-call flags)
 ├── service_provider.py       # ServiceProvider (service-to-provider assignments)
 ├── short_link.py             # ShortLink (native Postgres general & Fernet-encrypted arrival short URLs)
-├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode)
+├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode, debounce/cooldown/AU mobile controls)
 ├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal (hashed-token arrival check-ins, live chat & WebRTC call signals)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
-├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls)
+├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls, deleted_at soft-delete)
 ├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)
 ├── sms_message.py            # SmsMessage (individual inbound/outbound/draft SMS records)
-├── sms_outbox.py             # SmsOutboundJob, SmsAiJob, SmsConversationEvent, SmsNote
+├── sms_outbox.py             # SmsOutboundJob, SmsAiJob (job_type, source_message_id), SmsConversationEvent, SmsNote
 ├── sms_quick_tool.py         # SmsQuickTool (5-slot tenant/user quick-response macro configurations)
 ├── sms_receipt.py            # SmsInboundReceipt, SmsDeliveryReceipt (idempotent carrier/webhook receipts)
 ├── support_ticket.py         # SupportTicket, SupportTicketMessage, SupportTicketAuditEvent (UUID PKs)

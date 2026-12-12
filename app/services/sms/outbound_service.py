@@ -1,6 +1,7 @@
 import logging
+import re
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, List, Optional
 from sqlalchemy.orm import Session
 
 from ...models.sms_account import SmsAccount
@@ -24,6 +25,197 @@ OUTBOUND_SAFETY_BLOCKLIST = (
 )
 
 
+OUTGOING_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z]{2,})+(?:/[^\s<>\"']*)?",
+    re.IGNORECASE,
+)
+URL_TRAILING_PUNCTUATION_RE = re.compile(
+    r"((?:https?://|www\.)[^\s<>\"']+?)[.,;:!?]+(?=\s|$)",
+    re.IGNORECASE,
+)
+
+INTERNAL_INSTRUCTION_REPLY_PATTERNS = (
+    r"\bdo not reveal\b",
+    r"\bsystem prompt\b",
+    r"\binternal instruction",
+    r"\bunder platform rules\b",
+    r"\bas an ai\b",
+    r"\blanguage model\b",
+    r"\btier \d+\b",
+    r"\btool_calls?\b",
+    r"\bpropose_booking\b",
+    r"\bcheck_availability\b",
+)
+
+UNSAFE_HOLDING_REPLY_PATTERNS = (
+    r"^(?:just a moment|one moment|hang on|hold on|let me check|checking now|i(?:'ll| will) check and get back to you)[\s.!]*$",
+)
+
+
+def strip_url_scheme_for_message(url: str) -> str:
+    return re.sub(r"^https?://", "", url, flags=re.IGNORECASE)
+
+
+def sanitize_outgoing_urls(text: Optional[str]) -> Optional[str]:
+    """Apply final SMS typography and URL safety rules (strip https:// scheme, fix em-dashes, trim trailing punct)."""
+    if not text:
+        return text
+    cleaned = re.sub(r"\s*—\s*", ", ", text).replace("–", "-")
+    cleaned = URL_TRAILING_PUNCTUATION_RE.sub(r"\1", cleaned)
+    return OUTGOING_URL_RE.sub(lambda m: strip_url_scheme_for_message(m.group(0)), cleaned)
+
+
+def _normalise_url_for_comparison(url: str) -> str:
+    cleaned = URL_TRAILING_PUNCTUATION_RE.sub(r"\1", url).strip()
+    cleaned = re.sub(r"^https?://", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.rstrip("/").lower()
+
+
+def customer_explicitly_requests_link(message: str) -> bool:
+    """Allow repeating a link only when the customer explicitly asks for one."""
+    normalised = str(message or "").lower()
+    return bool(
+        re.search(
+            r"\b(?:send|share|give|need|want|where(?:'s| is)|what(?:'s| is)).{0,40}\b(?:link|url|website|web\s*site|page)\b"
+            r"|\b(?:link|url|website|web\s*site|page).{0,40}\b(?:again|please)\b",
+            normalised,
+        )
+    )
+
+
+def customer_explicitly_requests_payment_details(message: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:cash|deposit|payment|payid|bank\s*transfer|card|how\s+(?:do|can)\s+i\s+pay|payment\s+method)\b",
+            str(message or ""),
+            re.IGNORECASE,
+        )
+    )
+
+
+def suppress_unrequested_payment_details(reply: str, customer_message: str) -> str:
+    """Do not volunteer payment method or deposit terms unless the customer asked."""
+    if customer_explicitly_requests_payment_details(customer_message):
+        return reply
+    cleaned = re.sub(
+        r"\s*,?\s*cash(?:\s+on\s+arrival)?(?:\s+only)?\s+and\s+no\s+deposit\b",
+        "",
+        reply,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\s*,?\s*(?:cash(?:\s+on\s+arrival)?(?:\s+only)?|no\s+deposit)\b",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r",\s*,", ",", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip(" ,")
+
+
+def suppress_recently_sent_links(
+    reply: str,
+    history_messages: List[Any],
+    customer_message: str,
+) -> str:
+    """Remove URLs already sent in this conversation unless customer explicitly requested them again."""
+    if customer_explicitly_requests_link(customer_message):
+        return reply
+    prior_urls = set()
+    for msg in history_messages[-100:]:
+        direction = getattr(msg, "direction", None)
+        status_val = getattr(msg, "status", None)
+        if direction == "outbound" and status_val not in {"failed", "discarded", "cancelled"}:
+            body_text = str(getattr(msg, "body", "") or "")
+            for url in OUTGOING_URL_RE.findall(body_text):
+                prior_urls.add(_normalise_url_for_comparison(url))
+    if not prior_urls:
+        return reply
+    repeated_urls = {
+        url for url in OUTGOING_URL_RE.findall(reply)
+        if _normalise_url_for_comparison(url) in prior_urls
+    }
+    for url in repeated_urls:
+        reply = reply.replace(url, "")
+    reply = re.sub(r"[ \t]+\n", "\n", reply)
+    reply = re.sub(r"\n{3,}", "\n\n", reply)
+    return reply.strip()
+
+
+def contains_verbatim_internal_instruction(reply: str, internal_instructions: str) -> bool:
+    """Detect a model copying a complete internal instruction line into its reply."""
+    if not internal_instructions:
+        return False
+    normalized_reply = " ".join((reply or "").casefold().replace("’", "'").split())
+    for raw_line in internal_instructions.splitlines():
+        normalized_line = " ".join(
+            raw_line.lstrip(" -*\t").casefold().replace("’", "'").split()
+        )
+        instruction_words = normalized_line.split()
+        if len(instruction_words) >= 6 and normalized_line in normalized_reply:
+            return True
+        if len(instruction_words) >= 10 and any(
+            " ".join(instruction_words[idx : idx + 10]) in normalized_reply
+            for idx in range(len(instruction_words) - 9)
+        ):
+            return True
+    return False
+
+
+def unsafe_ai_reply_reason(
+    reply: str,
+    *,
+    requested_booking_confirmed: bool = False,
+    internal_instructions: str = "",
+) -> Optional[str]:
+    """Reject low-information, leaked-instruction, or contradictory AI replies before queuing."""
+    normalized = " ".join((reply or "").casefold().replace("’", "'").split())
+    if not normalized:
+        return "empty-reply"
+    if (
+        any(re.search(pattern, normalized) for pattern in INTERNAL_INSTRUCTION_REPLY_PATTERNS)
+        or contains_verbatim_internal_instruction(reply, internal_instructions)
+    ):
+        return "internal-instruction-leak"
+    if any(re.search(pattern, normalized) for pattern in UNSAFE_HOLDING_REPLY_PATTERNS):
+        return "generic-holding-reply"
+    if requested_booking_confirmed and re.search(
+        r"\b(?:no longer available|been taken|isn't available|not available)\b",
+        normalized,
+    ):
+        return "contradicts-customer-booking"
+    return None
+
+
+def normalized_reply_fingerprint(text: str) -> str:
+    """Normalize harmless formatting differences for same-turn reply deduplication."""
+    return re.sub(r"\W+", " ", (text or "").casefold()).strip()
+
+
+def identical_ai_reply_exists_for_customer_turn(
+    db: Session,
+    conversation_id: int,
+    received_at: datetime,
+    reply: str,
+) -> bool:
+    """Return True when an identical AI reply already exists for the active customer turn."""
+    fingerprint = normalized_reply_fingerprint(reply)
+    if not fingerprint:
+        return False
+    prior_replies = (
+        db.query(SmsMessage.body)
+        .filter(
+            SmsMessage.conversation_id == conversation_id,
+            SmsMessage.author_type == "ai",
+            SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+            SmsMessage.occurred_at >= received_at,
+        )
+        .all()
+    )
+    return any(normalized_reply_fingerprint(row.body) == fingerprint for row in prior_replies)
+
+
 def is_outbound_body_safe(body: str) -> bool:
     normalized = body.strip().lower()
     return bool(normalized) and not any(term in normalized for term in OUTBOUND_SAFETY_BLOCKLIST)
@@ -40,6 +232,7 @@ def enqueue_outbound_message_transactional(
     customer_turn_ref: Optional[str] = None,
     client_request_id: Optional[str] = None,
     allow_opted_out_confirmation: bool = False,
+    ai_metadata: Optional[dict[str, Any]] = None,
 ) -> SmsMessage:
     """Creates an SmsMessage and enqueues a delivery job in one transaction."""
     if account is not None and (
@@ -144,6 +337,10 @@ def enqueue_outbound_message_transactional(
         logger.warning("Outbound SMS safety policy blocked delivery.")
         return message
 
+    merged_metadata = dict(ai_metadata) if isinstance(ai_metadata, dict) else {}
+    if allow_opted_out_confirmation:
+        merged_metadata["opt_out_confirmation"] = True
+
     # 4. Create SmsMessage record
     message = SmsMessage(
         tenant_id=account.tenant_id if account else conversation.tenant_id,
@@ -159,7 +356,7 @@ def enqueue_outbound_message_transactional(
         parent_message_id=parent_message_id,
         client_request_id=client_request_id,
         customer_turn_ref=customer_turn_ref,
-        ai_metadata={"opt_out_confirmation": True} if allow_opted_out_confirmation else None,
+        ai_metadata=merged_metadata if merged_metadata else None,
         occurred_at=datetime.now(timezone.utc),
         received_at=datetime.now(timezone.utc)
     )

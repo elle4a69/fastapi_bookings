@@ -35,7 +35,9 @@ class SmsAiJob(Base):
     tenant_id = Column(Integer, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True, index=True)
     conversation_id = Column(Integer, ForeignKey("sms_conversations.id", ondelete="CASCADE"), nullable=False, index=True)
     customer_turn_ref = Column(String, nullable=False, index=True)
-    status = Column(String, default="PENDING", nullable=False, index=True)  # 'PENDING', 'CANCELLED', 'PROCESSED'
+    job_type = Column(String(32), default="ai_reply", nullable=False)  # 'ai_reply', 'first_contact_autoresponder'
+    source_message_id = Column(Integer, ForeignKey("sms_messages.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String, default="PENDING", nullable=False, index=True)  # 'PENDING', 'PROCESSING', 'CANCELLED', 'PROCESSED', 'FAILED'
     
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     run_at = Column(DateTime(timezone=True), nullable=True)

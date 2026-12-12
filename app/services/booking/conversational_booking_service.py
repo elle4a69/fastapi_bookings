@@ -563,6 +563,7 @@ def confirm_sms_booking_proposal(
     conversation_id: int,
     proposal_id: int,
     current_turn_ref: str,
+    require_cross_turn: bool = True,
 ) -> Dict[str, Any]:
     """Stage 2: Atomically confirm a persisted ``SmsBookingProposal`` into a ``Booking``."""
     proposal = (
@@ -606,8 +607,8 @@ def confirm_sms_booking_proposal(
             "error": f"Booking proposal is not awaiting confirmation (status={proposal.status}).",
         }
 
-    # Physical cross-turn guard: same-turn confirmation is forbidden
-    if proposal.created_turn_ref == str(current_turn_ref).strip():
+    # Physical cross-turn guard: same-turn confirmation is forbidden unless explicitly overridden by autopilot
+    if require_cross_turn and proposal.created_turn_ref == str(current_turn_ref).strip():
         return {
             "success": False,
             "status": "same_turn_rejected",

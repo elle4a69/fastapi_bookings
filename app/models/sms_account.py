@@ -79,11 +79,16 @@ class SmsAccount(Base):
     # Autoresponder config
     autoresponder_enabled = Column(Boolean, default=False, nullable=False)
     autoresponder_text = Column(Text, nullable=True)
+    autoresponder_cooldown_days = Column(Integer, default=30, nullable=False)
+    autoresponder_delay_seconds = Column(Integer, default=0, nullable=False)
     
     # AI controls
     ai_enabled = Column(Boolean, default=False, nullable=False)
     ai_mode = Column(String, default="off", nullable=False)  # off, draft, autopilot, paused
     line_prompt = Column(Text, nullable=True)
+    ai_debounce_min_seconds = Column(Integer, default=30, nullable=False)
+    ai_debounce_max_seconds = Column(Integer, default=120, nullable=False)
+    restrict_au_mobile_only = Column(Boolean, default=True, nullable=False)
     
     catchup_cutoff_days = Column(Integer, default=30, nullable=False)
     

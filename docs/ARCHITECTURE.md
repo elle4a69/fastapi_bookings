@@ -453,3 +453,11 @@ graph LR
 - The `diagnostic_report` tool evaluates the live 8-step runbook (session configuration, attached tool inventory, recent tool logs, client state, route allowlist, onboarding plan, error logs, user permissions).
 - Formats structured 5-part verdicts (Verdict, Working, Not working, Cannot do, Next step) persisted directly into `conversation_messages` with expandable `<details>`.
 
+---
+
+## 13. Production SMS Worker & Persistent MMS Media Storage (`docker-compose.prod.yml`)
+
+- **`sms-worker` Container**: Runs `python -m app.worker sms` (`stop_grace_period: 30s`) on the private `fastapi_bookings_internal` network alongside `web`, `curator-worker`, `postgres`, and `redis`. Executes outbound SMS dispatch (`SmsOutboundJob`), debounced live SMS AI orchestration (`SmsAiJob` with `PROCESSING` claim + `use_tool_runtime=True`), repeating arrival chime alerts, and rate-limited bulk SMS campaigns on every tick.
+- **Persistent MMS Media Volume**: Named volume `mms_media_data` (`fastapi_bookings_prod_mms_media_data`) is mounted at `/app/data/mms_media` (`MMS_MEDIA_DIR=/app/data/mms_media`, local default `data/mms_media` in `.env.example`) on both `web` and `sms-worker`. Validated JPEG/PNG/WebP images (<=5 MB) are stored under UUID filenames on disk and loaded at dispatch time so Postgres JSON never bloats with base64 blobs.
+
+

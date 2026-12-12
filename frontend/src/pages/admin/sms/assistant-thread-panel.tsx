@@ -13,8 +13,11 @@ import {
   ChevronDown,
   ChevronUp,
   Flag,
+  ImagePlus,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { authenticatedAdminFetch } from "@/lib/api";
 import { QuickToolsSheet } from "./quick-tools-sheet";
 import {
   Dialog,
@@ -24,6 +27,13 @@ import {
   DialogFooter,
   DialogDescription,
 } from "@/components/ui/dialog";
+
+export interface ThreadAttachment {
+  content_type?: string;
+  filename?: string;
+  size_bytes?: number;
+  media_url: string;
+}
 
 export interface ThreadMessage {
   id: string | number;
@@ -35,6 +45,64 @@ export interface ThreadMessage {
   status?: "draft" | "queued" | "sent" | "delivered" | "received" | "discarded";
   occurredAt: string;
   meta?: Record<string, unknown>;
+  attachments?: ThreadAttachment[];
+}
+
+function AuthenticatedMmsImage({ mediaUrl, alt }: { mediaUrl: string; alt?: string }) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+
+    const load = async () => {
+      try {
+        const res = await authenticatedAdminFetch(mediaUrl);
+        if (!res.ok) {
+          if (active) setFailed(true);
+          return;
+        }
+        const blob = await res.blob();
+        createdUrl = URL.createObjectURL(blob);
+        if (active) {
+          setObjectUrl(createdUrl);
+        } else {
+          URL.revokeObjectURL(createdUrl);
+        }
+      } catch {
+        if (active) setFailed(true);
+      }
+    };
+
+    load();
+    return () => {
+      active = false;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [mediaUrl]);
+
+  if (failed) {
+    return (
+      <div className="mt-1.5 rounded border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
+        [Image unavailable]
+      </div>
+    );
+  }
+  if (!objectUrl) {
+    return (
+      <div className="mt-1.5 h-24 w-36 animate-pulse rounded-md bg-muted/40" />
+    );
+  }
+  return (
+    <img
+      src={objectUrl}
+      alt={alt || "MMS attachment"}
+      className="mt-1.5 max-h-56 max-w-full rounded-lg border border-black/10 object-contain"
+    />
+  );
 }
 
 export interface AssistantThreadPanelProps {
@@ -55,6 +123,8 @@ export interface AssistantThreadPanelProps {
   onSubmitInfoAnswer?: (answer: string) => Promise<void>;
   onDismissInfoRequest?: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
+  onSendMms?: (file: File, caption: string) => Promise<void>;
+  onDeleteThread?: () => Promise<void>;
   onToggleAi?: () => Promise<void>;
   onTogglePin?: () => Promise<void>;
   onToggleBlock?: () => Promise<void>;
@@ -95,6 +165,8 @@ export function AssistantThreadPanel({
   onSubmitInfoAnswer,
   onDismissInfoRequest,
   onSendMessage,
+  onSendMms,
+  onDeleteThread,
   onToggleAi,
   onTogglePin,
   onToggleBlock,
@@ -111,7 +183,11 @@ export function AssistantThreadPanel({
   // Composer State
   const [composeText, setComposeText] = useState("");
   const [isSending, setIsSending] = useState(false);
+  const [uploadingMms, setUploadingMms] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingThread, setDeletingThread] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Quick Tools Sheet State
@@ -179,6 +255,46 @@ export function AssistantThreadPanel({
       setComposeText(textToSend);
     } finally {
       setIsSending(false);
+    }
+  };
+
+  // Dispatch manual MMS photo
+  const handleMmsFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !onSendMms || isBlocked || uploadingMms) return;
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error("MMS image must be no larger than 5 MB.");
+      return;
+    }
+    const caption = composeText.trim();
+    setUploadingMms(true);
+    try {
+      await onSendMms(file, caption);
+      if (caption) {
+        setComposeText("");
+        if (textareaRef.current) {
+          textareaRef.current.style.height = "auto";
+        }
+      }
+    } catch {
+      // Error toast already shown by handler
+    } finally {
+      setUploadingMms(false);
+    }
+  };
+
+  // Confirm soft-delete thread
+  const handleConfirmDeleteThread = async () => {
+    if (!onDeleteThread || deletingThread) return;
+    setDeletingThread(true);
+    try {
+      await onDeleteThread();
+      setConfirmDeleteOpen(false);
+    } catch {
+      // Error toast shown by handler
+    } finally {
+      setDeletingThread(false);
     }
   };
 
@@ -307,41 +423,56 @@ export function AssistantThreadPanel({
           </div>
         </div>
 
-        {/* Thread AI Status Pill */}
-        {onToggleAi ? (
-          <button
-            type="button"
-            onClick={onToggleAi}
-            disabled={actionInFlight}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold transition-all cursor-pointer border shrink-0 ${
-              aiActive
-                ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
-                : "bg-muted text-muted-foreground border-border"
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                aiActive ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/50"
+        {/* Header Right Controls: AI Pill + Optional Delete Thread */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onToggleAi ? (
+            <button
+              type="button"
+              onClick={onToggleAi}
+              disabled={actionInFlight}
+              className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold transition-all cursor-pointer border shrink-0 ${
+                aiActive
+                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                  : "bg-muted text-muted-foreground border-border"
               }`}
-            />
-            <span>{aiActive ? "AI On" : "AI Off"}</span>
-          </button>
-        ) : (
-          <div
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold border shrink-0 ${
-              aiActive
-                ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
-                : "bg-muted text-muted-foreground border-border"
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                aiActive ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/50"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  aiActive ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/50"
+                }`}
+              />
+              <span>{aiActive ? "AI On" : "AI Off"}</span>
+            </button>
+          ) : (
+            <div
+              className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold border shrink-0 ${
+                aiActive
+                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                  : "bg-muted text-muted-foreground border-border"
               }`}
-            />
-            <span>{aiActive ? "AI On" : "AI Off"}</span>
-          </div>
-        )}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  aiActive ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/50"
+                }`}
+              />
+              <span>{aiActive ? "AI On" : "AI Off"}</span>
+            </div>
+          )}
+
+          {onDeleteThread && (
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteOpen(true)}
+              disabled={actionInFlight || deletingThread}
+              title="Delete conversation"
+              aria-label="Delete conversation"
+              className="grid h-8 w-8 place-items-center rounded-full border border-border bg-muted/40 text-muted-foreground hover:bg-red-500/10 hover:text-red-600 hover:border-red-500/30 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </header>
 
       {/* 2. CHAT TIMELINE VIEWPORT WITH ACCORDION & BANNERS */}
@@ -601,6 +732,13 @@ export function AssistantThreadPanel({
                       </div>
                     </div>
                     <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
+                    {msg.attachments?.map((att, idx) => (
+                      <AuthenticatedMmsImage
+                        key={`${msg.id}-att-${idx}`}
+                        mediaUrl={att.media_url}
+                        alt={att.filename || "MMS Photo"}
+                      />
+                    ))}
                   </div>
                 );
               }
@@ -620,6 +758,13 @@ export function AssistantThreadPanel({
                       </div>
                     </div>
                     <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
+                    {msg.attachments?.map((att, idx) => (
+                      <AuthenticatedMmsImage
+                        key={`${msg.id}-att-${idx}`}
+                        mediaUrl={att.media_url}
+                        alt={att.filename || "MMS Photo"}
+                      />
+                    ))}
                   </div>
                 );
               }
@@ -659,6 +804,28 @@ export function AssistantThreadPanel({
         <div className="border-t border-border bg-card p-2 shrink-0 space-y-1">
           {/* Input Row */}
           <div className="flex items-end gap-2">
+            {onSendMms && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleMmsFileSelected}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isBlocked || uploadingMms || isSending}
+                  title="Attach MMS photo (JPEG, PNG, WebP up to 5 MB)"
+                  aria-label="Attach MMS photo"
+                  className="grid h-[38px] w-[38px] shrink-0 place-items-center rounded-full border border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  <ImagePlus className="h-4 w-4" />
+                </button>
+              </>
+            )}
+
             <textarea
               ref={textareaRef}
               value={composeText}
@@ -879,6 +1046,44 @@ export function AssistantThreadPanel({
               className="px-3 py-1.5 text-xs font-bold text-primary-foreground bg-primary hover:bg-primary/90 disabled:opacity-50 rounded-md shadow-xs transition-colors cursor-pointer"
             >
               {submittingCorrection ? "Submitting..." : "Save Correction"}
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Thread Confirmation Dialog */}
+      <Dialog
+        open={confirmDeleteOpen}
+        onOpenChange={(open) => {
+          if (!open && !deletingThread) setConfirmDeleteOpen(false);
+        }}
+      >
+        <DialogContent className="max-w-sm bg-card text-card-foreground border-border">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-bold flex items-center gap-1.5 text-foreground">
+              <Trash2 className="h-4 w-4 text-red-500" /> Delete Conversation
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Remove this conversation from the inbox and cancel any pending AI replies? If the customer texts again
+              later, the thread will automatically reopen.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-1">
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteOpen(false)}
+              disabled={deletingThread}
+              className="px-3 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground bg-card dark:bg-muted/20 border border-border rounded-md hover:bg-muted transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deletingThread}
+              onClick={handleConfirmDeleteThread}
+              className="px-3 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md shadow-xs transition-colors cursor-pointer"
+            >
+              {deletingThread ? "Deleting..." : "Delete"}
             </button>
           </DialogFooter>
         </DialogContent>

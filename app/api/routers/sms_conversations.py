@@ -2,7 +2,7 @@ import hashlib
 import logging
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,7 @@ from ...schemas.sms_conversation import (
     SmsQuickToolItem,
     SmsQuickToolCreate,
     SmsAnswerInfoRequest,
+    SmsCatchUpRequest,
     SmsDraftReviewRequest,
     SmsConversationActionRequest,
     SmsInternalNoteCreate,
@@ -35,14 +36,20 @@ from ...schemas.sms_conversation import (
 from ...schemas.sms_message import SmsMessageCreate, SmsMessageResponse
 from ...services.sms.outbound_service import enqueue_outbound_message_transactional
 from ...services.sms.operations_service import (
+    MMS_MAX_BYTES,
     SmsOperationConflict,
     cancel_pending_ai_jobs,
+    find_oldest_catch_up_candidate,
     get_scoped_account,
     get_scoped_conversation,
+    list_catch_up_candidates,
+    load_mms_image_bytes,
     record_event,
     scoped_drafts,
+    soft_delete_conversation,
     timeline_items,
     transition_conversation,
+    validate_and_save_mms_image,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,7 +97,10 @@ async def list_conversations(
     _admin: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    query = db.query(SmsConversation).filter(SmsConversation.tenant_id == tenant.id)
+    query = db.query(SmsConversation).filter(
+        SmsConversation.tenant_id == tenant.id,
+        SmsConversation.deleted_at.is_(None),
+    )
 
     if provider_id is not None:
         query = query.filter(SmsConversation.provider_id == provider_id)
@@ -141,6 +151,114 @@ async def list_conversations(
             )
         )
     return result
+
+
+@router.post("/catch-up")
+async def catch_up_missed_messages(
+    payload: Optional[SmsCatchUpRequest] = None,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Run one safe AI catch-up turn for the oldest unanswered recent conversation."""
+    target_account_id = payload.sms_account_id if payload else None
+    account_query = db.query(SmsAccount).filter(
+        SmsAccount.tenant_id == tenant.id,
+        SmsAccount.is_enabled.is_(True),
+    )
+    if target_account_id is not None:
+        account_query = account_query.filter(SmsAccount.id == target_account_id)
+    accounts = account_query.order_by(SmsAccount.id.asc()).all()
+    if not accounts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No enabled SMS line is available for Catch-up.",
+        )
+
+    ai_accounts = [a for a in accounts if a.ai_enabled and a.ai_mode in {"draft", "autopilot"}]
+    if not ai_accounts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Turn AI on before catching up missed messages.",
+        )
+
+    autopilot_accounts = [a for a in ai_accounts if a.ai_mode == "autopilot"]
+    if not autopilot_accounts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Turn draft/training mode off (switch to autopilot) before running Catch-up.",
+        )
+
+    candidate = find_oldest_catch_up_candidate(
+        db,
+        tenant_id=tenant.id,
+        sms_account_id=target_account_id,
+    )
+    if candidate is None:
+        return {"processed": False, "outcome": "complete", "remaining": 0}
+
+    conv, latest_msg, account = candidate
+    from ...services.sms.ai_orchestrator import run_ai_orchestration
+
+    turn_ref = latest_msg.customer_turn_ref or f"catchup_{latest_msg.id}"
+    try:
+        succeeded = await run_ai_orchestration(
+            db=db,
+            account=account,
+            conversation=conv,
+            turn_ref=turn_ref,
+            ai_mode=account.ai_mode,
+            use_tool_runtime=True,
+            source_message_id=latest_msg.id,
+        )
+    except Exception as exc:
+        logger.exception("Catch-up orchestration failed for conversation_id=%s", conv.id)
+        db.rollback()
+        conv_ref = get_scoped_conversation(db, tenant_id=tenant.id, conversation_id=conv.id)
+        if conv_ref is not None:
+            conv_ref.state = "needs-review"
+            record_event(
+                db,
+                conversation_id=conv_ref.id,
+                event_type="catch_up_failed",
+                actor_id=admin_user.id,
+                metadata={"reason": f"{type(exc).__name__}"},
+            )
+            db.commit()
+        remaining = len(
+            list_catch_up_candidates(db, tenant_id=tenant.id, sms_account_id=target_account_id)
+        )
+        return {
+            "processed": True,
+            "conversation_id": conv.id,
+            "outcome": "needs-review",
+            "remaining": remaining,
+        }
+
+    latest_after = (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == conv.id,
+            SmsMessage.tenant_id == tenant.id,
+            SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+        )
+        .order_by(SmsMessage.occurred_at.desc(), SmsMessage.id.desc())
+        .first()
+    )
+    outcome = (
+        "sent"
+        if succeeded and latest_after is not None and latest_after.direction == "outbound"
+        else "needs-review"
+    )
+    remaining = len(
+        list_catch_up_candidates(db, tenant_id=tenant.id, sms_account_id=target_account_id)
+    )
+    return {
+        "processed": True,
+        "conversation_id": conv.id,
+        "outcome": outcome,
+        "remaining": remaining,
+    }
 
 
 @router.get("/jobs", response_model=List[dict])
@@ -1370,6 +1488,49 @@ async def answer_info_request(
         from app.services.knowledge.curator import unified_curator
         curator_decision = unified_curator.process_learning_event(db, learning_event)
 
+    reply_message = None
+    should_send_reply = payload.send_reply is not False
+    if should_send_reply and answer:
+        if conv.is_blocked:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot send reply: conversation is blocked.",
+            )
+        account = get_scoped_account(db, conversation=conv, require_enabled=True)
+        if account is None or not account.is_enabled:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot send reply: bound SMS account is missing or disabled.",
+            )
+        reply_status = "draft" if account.ai_mode == "draft" else "queued"
+        try:
+            reply_message = enqueue_outbound_message_transactional(
+                db=db,
+                account=account,
+                conversation=conv,
+                body=answer,
+                author_type="staff",
+                author_id=admin_user.id,
+                status=reply_status,
+            )
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        if reply_message.status == "failed":
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Reply was blocked by outbound safety policy.",
+            )
+        cancel_pending_ai_jobs(db, conv.id)
+        if conv.state == "needs-review":
+            conv.state = "auto-reply" if conv.ai_enabled else "paused"
+
     record_event(
         db,
         conversation_id=conv.id,
@@ -1379,6 +1540,7 @@ async def answer_info_request(
             "proposal_id": proposal.id,
             "proposal_type": proposal.proposal_type,
             "category": proposal.category,
+            "reply_message_id": reply_message.id if reply_message else None,
         },
     )
     db.commit()
@@ -1390,6 +1552,8 @@ async def answer_info_request(
         "proposal_type": proposal.proposal_type,
         "learning_event_id": learning_event.id,
         "curated_memory_id": curator_decision.memory_id if curator_decision else None,
+        "reply_message_id": reply_message.id if reply_message else None,
+        "reply_status": reply_message.status if reply_message else None,
         "detail": "Knowledge answered and curated into memory." if curator_decision else "Knowledge proposal created and queued for curator review.",
     }
 
@@ -1440,12 +1604,13 @@ async def list_conversation_messages(
     _admin: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    # Verify conversation belongs to tenant
+    # Verify conversation belongs to tenant and is not soft-deleted
     conv = (
         db.query(SmsConversation)
         .filter(
             SmsConversation.id == conversation_id,
             SmsConversation.tenant_id == tenant.id,
+            SmsConversation.deleted_at.is_(None),
         )
         .first()
     )
@@ -1527,11 +1692,9 @@ async def send_manual_reply(
         )
 
     # 2. Cancel pending AI jobs (since staff took action, current turn is resolved)
-    db.query(SmsAiJob).filter(
-        SmsAiJob.conversation_id == conv.id, SmsAiJob.status == "PENDING"
-    ).update({"status": "CANCELLED"})
+    cancel_pending_ai_jobs(db, conv.id)
 
-    # 3. Log event
+    # 3. Log event (preserve conv.ai_enabled and conv.state; no forced auto-takeover)
     record_event(
         db,
         conversation_id=conv.id,
@@ -1540,21 +1703,163 @@ async def send_manual_reply(
         metadata={"message_id": msg.id},
     )
 
-    # 4. Takeover automatically if not already
-    if conv.state != "taken-over":
-        transition_conversation(
-            db,
-            conversation=conv,
-            action="takeover",
-            actor_id=admin_user.id,
-            reason=None,
-        )
-    else:
-        conv.ai_enabled = False
-
     db.commit()
     db.refresh(msg)
     return msg
+
+
+@router.post("/{conversation_id}/messages/mms", response_model=SmsMessageResponse)
+async def send_manual_mms_reply(
+    conversation_id: DatabaseId,
+    file: UploadFile = File(...),
+    caption: Optional[str] = Form(None),
+    client_request_id: Optional[str] = Form(None),
+    tenant: Tenant = Depends(get_current_tenant),
+    admin_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Upload a validated MMS image (<=5MB, JPEG/PNG/WebP) and enqueue outbound MMS."""
+    conv = get_scoped_conversation(
+        db, tenant_id=tenant.id, conversation_id=conversation_id
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    if conv.is_blocked:
+        raise HTTPException(status_code=409, detail="Unblock this contact before sending.")
+
+    account = get_scoped_account(db, conversation=conv, require_enabled=True)
+    if not account or not account.is_enabled:
+        raise HTTPException(
+            status_code=400, detail="SMS account is disabled or missing."
+        )
+
+    # Read bounded bytes (+1 byte to detect > 5MB before writing to disk)
+    raw_bytes = await file.read(MMS_MAX_BYTES + 1)
+    if len(raw_bytes) > MMS_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="MMS image must be no larger than 5 MB.",
+        )
+
+    try:
+        saved_meta = validate_and_save_mms_image(raw_bytes)
+    except OverflowError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    body_text = (caption or "").strip() or "[MMS Photo]"
+    try:
+        msg = enqueue_outbound_message_transactional(
+            db=db,
+            account=account,
+            conversation=conv,
+            body=body_text,
+            author_type="staff",
+            author_id=admin_user.id,
+            status="queued",
+            client_request_id=(client_request_id or "").strip() or None,
+            ai_metadata={"attachments": [saved_meta]},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if msg.status == "failed":
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail="The message was blocked by the outbound safety policy.",
+        )
+
+    cancel_pending_ai_jobs(db, conv.id)
+    record_event(
+        db,
+        conversation_id=conv.id,
+        event_type="staff_replied",
+        actor_id=admin_user.id,
+        metadata={"message_id": msg.id, "mms": True},
+    )
+    db.commit()
+    db.refresh(msg)
+    return msg
+
+
+@router.get("/{conversation_id}/messages/{message_id}/media")
+async def get_message_mms_media(
+    conversation_id: DatabaseId,
+    message_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Serve a tenant-scoped MMS image with Cache-Control: no-store and nosniff."""
+    conv = get_scoped_conversation(
+        db, tenant_id=tenant.id, conversation_id=conversation_id
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    msg = (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.id == message_id,
+            SmsMessage.conversation_id == conv.id,
+            SmsMessage.tenant_id == tenant.id,
+        )
+        .first()
+    )
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found.")
+
+    raw_meta = msg.ai_metadata if isinstance(msg.ai_metadata, dict) else {}
+    attachments = raw_meta.get("attachments")
+    if not isinstance(attachments, list) or not attachments:
+        raise HTTPException(status_code=404, detail="No media attachment found on this message.")
+
+    first_att = attachments[0] if isinstance(attachments[0], dict) else {}
+    media_rel_path = first_att.get("media_rel_path")
+    content_type = first_att.get("content_type") or "application/octet-stream"
+    if not media_rel_path:
+        raise HTTPException(status_code=404, detail="Media file reference missing.")
+
+    try:
+        raw_bytes = load_mms_image_bytes(str(media_rel_path))
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="MMS media file not found.") from exc
+
+    return Response(
+        content=raw_bytes,
+        media_type=str(content_type),
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.delete("/{conversation_id}", status_code=status.HTTP_200_OK)
+async def delete_conversation(
+    conversation_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Soft-delete a tenant-owned SMS conversation and cancel any pending AI jobs."""
+    conv = get_scoped_conversation(
+        db, tenant_id=tenant.id, conversation_id=conversation_id
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    soft_delete_conversation(db, conversation=conv, actor_id=admin_user.id)
+    db.commit()
+    return {"status": "success", "deleted_conversation_id": conv.id}
 
 
 @router.post("/{conversation_id}/takeover", response_model=SmsConversationResponse)

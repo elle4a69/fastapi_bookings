@@ -1,3 +1,4 @@
+import base64
 import logging
 import traceback
 import uuid
@@ -38,14 +39,6 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
             query = query.with_for_update(skip_locked=True)
 
         jobs = query.all()
-
-        if not jobs:
-            try:
-                from .bulk_campaign_service import process_bulk_sms_campaigns
-                await process_bulk_sms_campaigns(db)
-            except Exception as bulk_ex:
-                logger.error(f"Error in bulk SMS campaign processing: {bulk_ex}")
-            return
 
         # 2. Acquire leases for processing (lock database rows atomically)
         leased_jobs = []
@@ -168,7 +161,24 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
 
                 # Prepare command (including optional MMS attachments from ai_metadata)
                 raw_attachments = (message.ai_metadata or {}).get("attachments") or []
-                attachments = raw_attachments if isinstance(raw_attachments, list) else []
+                attachments = []
+                if isinstance(raw_attachments, list):
+                    from .operations_service import load_mms_image_bytes
+
+                    for att in raw_attachments:
+                        if not isinstance(att, dict):
+                            continue
+                        if att.get("media_rel_path"):
+                            raw_bytes = load_mms_image_bytes(str(att["media_rel_path"]))
+                            attachments.append(
+                                {
+                                    "contentType": str(att.get("content_type") or att.get("contentType") or "image/jpeg"),
+                                    "name": str(att.get("filename") or att.get("name") or att["media_rel_path"]),
+                                    "data": base64.b64encode(raw_bytes).decode("ascii"),
+                                }
+                            )
+                        elif att.get("data"):
+                            attachments.append(att)
                 command = OutboundSmsCommand(
                     to=clean_to,
                     body=message.body,

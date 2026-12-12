@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 import logging
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.orm import Session
 
@@ -26,12 +27,29 @@ ALLOWED_READ_ONLY_TOOL_NAMES = {
     "service_lookup",
     "provider_lookup",
     "address_validation",
+    "get_current_time",
+    "list_booking_services",
+    "get_times_today",
+    "get_times_tomorrow",
+    "get_next_available",
+    "check_exact_time",
 }
 
-# Permitted server-gated booking mutation tools (Stage 1 proposal ONLY; never confirm_booking)
+# Permitted server-gated live SMS mutation tools
 MUTATING_TOOL_NAMES = {
     "propose_booking",
+    "signal_customer_arrival",
 }
+
+AVAILABILITY_EVIDENCE_TOOL_NAMES = frozenset(
+    {
+        "check_availability",
+        "get_times_today",
+        "get_times_tomorrow",
+        "get_next_available",
+        "check_exact_time",
+    }
+)
 
 ALLOWED_TOOL_NAMES = ALLOWED_READ_ONLY_TOOL_NAMES | MUTATING_TOOL_NAMES
 
@@ -437,6 +455,474 @@ def address_validation_tool(
     }
 
 
+def _resolve_tenant_tz(db: Session, tenant_id: int) -> Tuple[ZoneInfo, str]:
+    from ...models.tenant import Tenant
+
+    row = db.query(Tenant.timezone).filter(Tenant.id == tenant_id).first()
+    tz_name = (row[0] if row and row[0] else None) or "Australia/Sydney"
+    try:
+        return ZoneInfo(tz_name), tz_name
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("Australia/Sydney"), "Australia/Sydney"
+
+
+def _resolve_scoped_service_and_provider(
+    db: Session,
+    context: RuntimeContext,
+    service_id: Union[int, str],
+) -> Tuple[Optional[Any], Optional[Any], Optional[str]]:
+    from ...models.provider import Provider
+    from ...models.service import Service
+
+    try:
+        sid = int(str(service_id).strip())
+    except (TypeError, ValueError):
+        return None, None, f"Invalid service_id: {service_id}"
+
+    service = (
+        db.query(Service)
+        .filter(
+            Service.id == sid,
+            Service.tenant_id == context.tenant_id,
+            Service.active.is_(True),
+            Service.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if not service:
+        return None, None, f"Service id {sid} not found or unauthorized for tenant {context.tenant_id}."
+
+    provider_id = context.provider_id
+    if provider_id is not None:
+        prov = (
+            db.query(Provider)
+            .filter(
+                Provider.id == provider_id,
+                Provider.tenant_id == context.tenant_id,
+                Provider.active.is_(True),
+                Provider.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not prov:
+            return None, None, f"Provider id {provider_id} not found or unauthorized for tenant {context.tenant_id}."
+    else:
+        prov = (
+            db.query(Provider)
+            .filter(
+                Provider.tenant_id == context.tenant_id,
+                Provider.active.is_(True),
+                Provider.deleted_at.is_(None),
+            )
+            .order_by(Provider.id.asc())
+            .first()
+        )
+        if not prov:
+            return None, None, "No active providers configured for this tenant."
+
+    return service, prov, None
+
+
+def _format_local_slot(slot: Dict[str, Any], service: Any, tz: ZoneInfo) -> Dict[str, Any]:
+    raw_start = slot.get("start")
+    raw_end = slot.get("end")
+    if isinstance(raw_start, datetime):
+        start_local = (raw_start if raw_start.tzinfo else raw_start.replace(tzinfo=timezone.utc)).astimezone(tz)
+        start_iso = start_local.isoformat()
+    else:
+        start_iso = str(raw_start)
+    if isinstance(raw_end, datetime):
+        end_local = (raw_end if raw_end.tzinfo else raw_end.replace(tzinfo=timezone.utc)).astimezone(tz)
+        end_iso = end_local.isoformat()
+    else:
+        end_iso = str(raw_end)
+    return {
+        "service_id": str(service.id),
+        "service_name": service.name,
+        "start_time": start_iso,
+        "end_time": end_iso,
+    }
+
+
+def _slots_for_local_date(
+    db: Session,
+    service: Any,
+    prov: Any,
+    local_date: date,
+    tz: ZoneInfo,
+    service_mode: str = "in_call",
+    destination_address: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    from ..booking.availability_service import get_available_slots
+
+    date_dt = datetime.combine(local_date, datetime.min.time()).replace(tzinfo=timezone.utc)
+    raw_slots = get_available_slots(
+        db=db,
+        service_duration=service.duration,
+        provider_id=prov.id,
+        date=date_dt,
+        service_id=service.id,
+        service_mode=service_mode,
+        service_address=destination_address,
+    )
+    return [_format_local_slot(s, service, tz) for s in raw_slots]
+
+
+def get_current_time_tool(
+    context: RuntimeContext,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Return current local business date, time, weekday, and timezone for the tenant."""
+    if db is None:
+        tz, tz_name = ZoneInfo("Australia/Sydney"), "Australia/Sydney"
+    else:
+        tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
+    now_local = datetime.now(timezone.utc).astimezone(tz)
+    return {
+        "success": True,
+        "status": "ok",
+        "timezone": tz_name,
+        "current_time": now_local.isoformat(),
+        "local_date": now_local.date().isoformat(),
+        "weekday": now_local.strftime("%A"),
+    }
+
+
+def list_booking_services_tool(
+    context: RuntimeContext,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """List active customer-visible services for the tenant (and provider if bound)."""
+    if db is None:
+        return {"error": "Database session required for listing services.", "success": False}
+
+    from ...models.service import Service
+    from ...models.service_provider import ServiceProvider
+
+    if context.provider_id is not None:
+        services = (
+            db.query(Service)
+            .join(ServiceProvider, ServiceProvider.service_id == Service.id)
+            .filter(
+                Service.tenant_id == context.tenant_id,
+                Service.active.is_(True),
+                Service.deleted_at.is_(None),
+                ServiceProvider.provider_id == context.provider_id,
+                ServiceProvider.tenant_id == context.tenant_id,
+            )
+            .order_by(Service.id.asc())
+            .all()
+        )
+    else:
+        services = (
+            db.query(Service)
+            .filter(
+                Service.tenant_id == context.tenant_id,
+                Service.active.is_(True),
+                Service.deleted_at.is_(None),
+            )
+            .order_by(Service.id.asc())
+            .all()
+        )
+
+    items = [
+        {
+            "id": str(s.id),
+            "name": s.name,
+            "description": s.description,
+            "duration_minutes": s.duration,
+            "price": float(s.price) if s.price is not None else None,
+            "allow_in_call": getattr(s, "allow_in_call", True),
+            "allow_out_call": getattr(s, "allow_out_call", False),
+            "deposit_amount": float(s.deposit_amount) if getattr(s, "deposit_amount", None) is not None else 0.0,
+        }
+        for s in services
+    ]
+    return {"success": True, "status": "ok", "services": items, "count": len(items)}
+
+
+def get_times_today_tool(
+    context: RuntimeContext,
+    service_id: Union[int, str],
+    service_mode: str = "in_call",
+    limit: int = 8,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Return remaining open appointment slots today in tenant local time."""
+    if db is None:
+        return {"error": "Database session required for availability checking.", "success": False}
+    service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
+    if err or not service or not prov:
+        return {"error": err or "Service or provider unavailable.", "success": False}
+    tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
+    now_local = datetime.now(timezone.utc).astimezone(tz)
+    slots = _slots_for_local_date(db, service, prov, now_local.date(), tz, service_mode=service_mode)
+    future_slots = [
+        s for s in slots
+        if datetime.fromisoformat(s["start_time"]) >= now_local
+    ][: max(1, min(int(limit or 8), 24))]
+    return {
+        "success": True,
+        "status": "ok",
+        "timezone": tz_name,
+        "service_id": str(service.id),
+        "date": now_local.date().isoformat(),
+        "slots": future_slots,
+        "count": len(future_slots),
+    }
+
+
+def get_times_tomorrow_tool(
+    context: RuntimeContext,
+    service_id: Union[int, str],
+    service_mode: str = "in_call",
+    limit: int = 8,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Return open appointment slots tomorrow in tenant local time."""
+    if db is None:
+        return {"error": "Database session required for availability checking.", "success": False}
+    service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
+    if err or not service or not prov:
+        return {"error": err or "Service or provider unavailable.", "success": False}
+    tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
+    tomorrow = (datetime.now(timezone.utc).astimezone(tz) + timedelta(days=1)).date()
+    slots = _slots_for_local_date(db, service, prov, tomorrow, tz, service_mode=service_mode)[
+        : max(1, min(int(limit or 8), 24))
+    ]
+    return {
+        "success": True,
+        "status": "ok",
+        "timezone": tz_name,
+        "service_id": str(service.id),
+        "date": tomorrow.isoformat(),
+        "slots": slots,
+        "count": len(slots),
+    }
+
+
+def get_next_available_tool(
+    context: RuntimeContext,
+    service_id: Union[int, str],
+    after: Optional[str] = None,
+    service_mode: str = "in_call",
+    horizon_days: int = 14,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Return the next open appointment slot for a service after an optional ISO timestamp."""
+    if db is None:
+        return {"error": "Database session required for availability checking.", "success": False}
+    service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
+    if err or not service or not prov:
+        return {"error": err or "Service or provider unavailable.", "success": False}
+    tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
+    now_local = datetime.now(timezone.utc).astimezone(tz)
+
+    search_after = now_local
+    if after:
+        try:
+            norm = after[:-1] + "+00:00" if after.endswith("Z") else after
+            parsed = datetime.fromisoformat(norm)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=tz)
+            search_after = max(parsed.astimezone(tz), now_local)
+        except ValueError as exc:
+            return {"error": f"Invalid 'after' timestamp: {exc}", "success": False}
+
+    max_days = max(1, min(int(horizon_days or 14), 60))
+    next_slot = None
+    for offset in range(max_days):
+        candidate_date = search_after.date() + timedelta(days=offset)
+        day_slots = _slots_for_local_date(db, service, prov, candidate_date, tz, service_mode=service_mode)
+        for s in day_slots:
+            if datetime.fromisoformat(s["start_time"]) >= search_after:
+                next_slot = s
+                break
+        if next_slot is not None:
+            break
+
+    return {
+        "success": True,
+        "status": "ok",
+        "timezone": tz_name,
+        "service_id": str(service.id),
+        "next_available": next_slot,
+    }
+
+
+def check_exact_time_tool(
+    context: RuntimeContext,
+    service_id: Union[int, str],
+    start_time: str,
+    service_mode: str = "in_call",
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Authoritatively evaluate one requested local start time and return nearest alternatives."""
+    if db is None:
+        return {"error": "Database session required for availability checking.", "success": False}
+    service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
+    if err or not service or not prov:
+        return {"error": err or "Service or provider unavailable.", "success": False}
+    tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
+
+    try:
+        norm = start_time[:-1] + "+00:00" if start_time.endswith("Z") else start_time
+        requested = datetime.fromisoformat(norm)
+        if requested.tzinfo is None:
+            requested = requested.replace(tzinfo=tz)
+        else:
+            requested = requested.astimezone(tz)
+    except ValueError as exc:
+        return {"error": f"Invalid start_time format: {exc}", "success": False}
+
+    day_slots = _slots_for_local_date(db, service, prov, requested.date(), tz, service_mode=service_mode)
+    req_min = requested.replace(second=0, microsecond=0)
+    exact_slot = None
+    nearest_before = None
+    nearest_after = None
+
+    for s in day_slots:
+        st = datetime.fromisoformat(s["start_time"]).replace(second=0, microsecond=0)
+        if st == req_min:
+            exact_slot = s
+        elif st < req_min:
+            nearest_before = s
+        elif st > req_min and nearest_after is None:
+            nearest_after = s
+
+    # If no same-day after alternative, look up to 7 days ahead
+    if nearest_after is None:
+        for offset in range(1, 8):
+            ahead_slots = _slots_for_local_date(
+                db, service, prov, requested.date() + timedelta(days=offset), tz, service_mode=service_mode
+            )
+            if ahead_slots:
+                nearest_after = ahead_slots[0]
+                break
+
+    return {
+        "success": True,
+        "status": "ok",
+        "timezone": tz_name,
+        "service_id": str(service.id),
+        "requested_slot": requested.isoformat(),
+        "available": exact_slot is not None,
+        "exact_slot": exact_slot,
+        "nearest_before": nearest_before,
+        "nearest_after": nearest_after,
+    }
+
+
+def signal_customer_arrival_tool(
+    context: RuntimeContext,
+    note: Optional[str] = None,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Signal that the customer has arrived for an upcoming confirmed booking on this conversation."""
+    if db is None:
+        return {"error": "Database session required for signaling arrival.", "success": False}
+    if context.get_flag("is_simulation", False):
+        return {"error": "Arrival signaling is disabled in simulation mode.", "success": False}
+    if context.channel_type != "sms" or context.conversation_id is None:
+        return {"error": "signal_customer_arrival is only permitted for live SMS conversations.", "success": False}
+
+    from ...core.state_machine import BookingStatus
+    from ...models.booking import Booking
+    from ...models.sms_arrival import SmsArrivalSession
+    from ...models.sms_conversation import SmsConversation
+    from ...models.sms_outbox import SmsConversationEvent
+    from ..sms.arrival_service import create_arrival_session, mark_customer_arrived
+
+    try:
+        conv_id = int(context.conversation_id)
+    except (TypeError, ValueError):
+        return {"error": "Invalid conversation_id.", "success": False}
+
+    conversation = (
+        db.query(SmsConversation)
+        .filter(
+            SmsConversation.id == conv_id,
+            SmsConversation.tenant_id == context.tenant_id,
+        )
+        .first()
+    )
+    if not conversation:
+        return {"error": "Conversation not found.", "success": False}
+
+    now_utc = datetime.now(timezone.utc)
+    # 1. Check for existing arrival session on this conversation
+    session = (
+        db.query(SmsArrivalSession)
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .filter(
+            SmsArrivalSession.conversation_id == conversation.id,
+            Booking.tenant_id == context.tenant_id,
+            Booking.status == BookingStatus.CONFIRMED,
+            Booking.end_time >= now_utc - timedelta(hours=2),
+        )
+        .order_by(Booking.start_time.asc())
+        .first()
+    )
+
+    if session is None and conversation.client_id is not None:
+        # Look for an upcoming confirmed booking within [-60m, +4h] and create arrival session
+        booking = (
+            db.query(Booking)
+            .filter(
+                Booking.tenant_id == context.tenant_id,
+                Booking.provider_id == conversation.provider_id,
+                Booking.client_id == conversation.client_id,
+                Booking.status == BookingStatus.CONFIRMED,
+                Booking.start_time >= now_utc - timedelta(hours=2),
+                Booking.start_time <= now_utc + timedelta(hours=4),
+            )
+            .order_by(Booking.start_time.asc())
+            .first()
+        )
+        if booking is not None:
+            invitation = create_arrival_session(
+                db,
+                tenant_id=context.tenant_id,
+                conversation_id=conversation.id,
+                booking_id=booking.id,
+                now=now_utc,
+            )
+            session = invitation.session
+
+    if session is None:
+        return {
+            "success": False,
+            "status": "no_upcoming_booking",
+            "error": "No upcoming confirmed booking found for this customer to mark as arrived.",
+        }
+
+    if session.arrived_at is None:
+        session.arrived_at = now_utc
+        session.last_customer_activity_at = now_utc
+        db.add(
+            SmsConversationEvent(
+                tenant_id=context.tenant_id,
+                conversation_id=conversation.id,
+                type="client_arrived",
+                meta={
+                    "arrival_session_id": session.id,
+                    "booking_id": session.booking_id,
+                    "source": "ai_tool",
+                    "note": (note or "")[:120] if note else None,
+                },
+            )
+        )
+        db.commit()
+
+    return {
+        "success": True,
+        "status": "arrived",
+        "arrival_session_id": session.id,
+        "booking_id": session.booking_id,
+        "arrived_at": session.arrived_at.isoformat() if session.arrived_at else now_utc.isoformat(),
+    }
+
+
 def propose_booking_tool(
     context: RuntimeContext,
     service_id: int,
@@ -448,10 +934,14 @@ def propose_booking_tool(
     location_id: Optional[int] = None,
     db: Optional[Session] = None,
 ) -> Dict[str, Any]:
-    """Stage 1 conversational SMS booking proposal tool (server-enforced scoping).
+    """Conversational SMS booking tool (server-enforced scoping).
 
-    Creates a short-lived SmsBookingProposal awaiting explicit customer
-    confirmation on a subsequent turn. Never writes a Booking row.
+    In draft/two-stage mode: creates a short-lived SmsBookingProposal awaiting explicit
+    customer confirmation on a subsequent turn.
+    In autopilot mode (when context flag ``auto_confirm_in_autopilot`` is True):
+    requires live availability tool evidence in the current turn, then proposes and
+    immediately confirms the booking atomically (still failing closed on deposits,
+    management approval, or slot conflicts).
     """
     if db is None:
         return {"error": "Database session required for booking proposals.", "success": False}
@@ -496,9 +986,27 @@ def propose_booking_tool(
             "success": False,
         }
 
-    from ..booking.conversational_booking_service import propose_sms_booking
+    auto_confirm = bool(context.get_flag("auto_confirm_in_autopilot", False))
+    if auto_confirm:
+        has_live_availability = any(
+            exec_rec.success and exec_rec.tool_name in AVAILABILITY_EVIDENCE_TOOL_NAMES
+            for exec_rec in (context.tool_executions or [])
+        )
+        if not has_live_availability:
+            return {
+                "success": False,
+                "error": (
+                    "Live availability must be checked with an availability tool "
+                    "(e.g. check_exact_time, get_times_today, check_availability) before booking."
+                ),
+            }
 
-    return propose_sms_booking(
+    from ..booking.conversational_booking_service import (
+        confirm_sms_booking_proposal,
+        propose_sms_booking,
+    )
+
+    proposal_result = propose_sms_booking(
         db=db,
         tenant_id=context.tenant_id,
         provider_id=context.provider_id,
@@ -513,6 +1021,39 @@ def propose_booking_tool(
         location_id=int(location_id) if location_id is not None else None,
         sms_account_id=sms_account_id_int,
     )
+
+    if auto_confirm and proposal_result.get("success") and proposal_result.get("proposal_id"):
+        confirm_result = confirm_sms_booking_proposal(
+            db=db,
+            tenant_id=context.tenant_id,
+            provider_id=context.provider_id,
+            conversation_id=conversation_id_int,
+            proposal_id=int(proposal_result["proposal_id"]),
+            current_turn_ref=str(turn_ref),
+            require_cross_turn=False,
+        )
+        if confirm_result.get("success"):
+            return {
+                "success": True,
+                "status": "confirmed",
+                "auto_confirmed": True,
+                "proposal_id": proposal_result["proposal_id"],
+                "booking_id": confirm_result.get("booking_id"),
+                "service_name": proposal_result.get("service_name"),
+                "provider_name": proposal_result.get("provider_name"),
+                "start_time_local": proposal_result.get("start_time_local"),
+                "service_mode": proposal_result.get("service_mode"),
+            }
+        # Propagate escalation or conflict cleanly
+        return {
+            "success": False,
+            "status": confirm_result.get("status", "failed"),
+            "requires_escalation": bool(confirm_result.get("requires_escalation", False)),
+            "escalation_reason": confirm_result.get("escalation_reason"),
+            "error": confirm_result.get("error", "Booking confirmation failed."),
+        }
+
+    return proposal_result
 
 
 # ===========================================================================
@@ -530,9 +1071,16 @@ class AssistantToolEngine:
             "service_lookup": service_lookup_tool,
             "provider_lookup": provider_lookup_tool,
             "address_validation": address_validation_tool,
+            "get_current_time": get_current_time_tool,
+            "list_booking_services": list_booking_services_tool,
+            "get_times_today": get_times_today_tool,
+            "get_times_tomorrow": get_times_tomorrow_tool,
+            "get_next_available": get_next_available_tool,
+            "check_exact_time": check_exact_time_tool,
         }
         if self._allow_booking_mutations:
             self._handlers["propose_booking"] = propose_booking_tool
+            self._handlers["signal_customer_arrival"] = signal_customer_arrival_tool
 
     def execute_tool(
         self,
@@ -759,7 +1307,146 @@ ASSISTANT_TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Return the current local business date, time, weekday, and timezone.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_booking_services",
+            "description": "List all active customer-visible services available to book, with exact service IDs, durations, and prices.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_times_today",
+            "description": "Return open appointment start and end times remaining today for one exact service ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service_id": {
+                        "type": "string",
+                        "description": "The exact service ID to check.",
+                    },
+                    "service_mode": {
+                        "type": "string",
+                        "enum": ["in_call", "out_call"],
+                        "default": "in_call",
+                    },
+                },
+                "required": ["service_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_times_tomorrow",
+            "description": "Return open appointment start and end times tomorrow for one exact service ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service_id": {
+                        "type": "string",
+                        "description": "The exact service ID to check.",
+                    },
+                    "service_mode": {
+                        "type": "string",
+                        "enum": ["in_call", "out_call"],
+                        "default": "in_call",
+                    },
+                },
+                "required": ["service_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_next_available",
+            "description": "Return the next available appointment slot for one exact service ID, optionally after an ISO-8601 timestamp.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service_id": {
+                        "type": "string",
+                        "description": "The exact service ID to check.",
+                    },
+                    "after": {
+                        "type": ["string", "null"],
+                        "description": "Optional ISO-8601 timestamp to search after.",
+                    },
+                    "service_mode": {
+                        "type": "string",
+                        "enum": ["in_call", "out_call"],
+                        "default": "in_call",
+                    },
+                },
+                "required": ["service_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_exact_time",
+            "description": "Authoritatively check one exact requested local appointment start time for a service, returning exact availability and nearest alternatives.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service_id": {
+                        "type": "string",
+                        "description": "The exact service ID to check.",
+                    },
+                    "start_time": {
+                        "type": "string",
+                        "description": "Requested start time in ISO-8601 format.",
+                    },
+                    "service_mode": {
+                        "type": "string",
+                        "enum": ["in_call", "out_call"],
+                        "default": "in_call",
+                    },
+                },
+                "required": ["service_id", "start_time"],
+            },
+        },
+    },
 ]
+
+
+SIGNAL_CUSTOMER_ARRIVAL_TOOL_DEFINITION: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "signal_customer_arrival",
+        "description": "Signal that the customer has arrived for their upcoming confirmed appointment on this SMS conversation so staff are alerted immediately.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "Optional brief arrival note (e.g. waiting outside).",
+                },
+            },
+            "required": [],
+        },
+    },
+}
 
 
 PROPOSE_BOOKING_TOOL_DEFINITION: Dict[str, Any] = {
@@ -767,9 +1454,10 @@ PROPOSE_BOOKING_TOOL_DEFINITION: Dict[str, Any] = {
     "function": {
         "name": "propose_booking",
         "description": (
-            "Create a temporary booking proposal (Stage 1 of 2) for a validated available "
-            "appointment slot. Does NOT confirm or create a booking yet; the customer must "
-            "explicitly confirm in a subsequent message."
+            "Create a booking for a live-verified available appointment slot. "
+            "In autopilot mode, immediately confirms the booking after verifying live availability "
+            "(unless deposit or management approval requires staff review). "
+            "In draft mode, records a Stage 1 proposal awaiting customer confirmation."
         ),
         "parameters": {
             "type": "object",
@@ -819,4 +1507,5 @@ def get_assistant_tool_definitions(allow_booking_mutations: bool = False) -> Lis
     defs = list(ASSISTANT_TOOL_DEFINITIONS)
     if allow_booking_mutations:
         defs.append(PROPOSE_BOOKING_TOOL_DEFINITION)
+        defs.append(SIGNAL_CUSTOMER_ARRIVAL_TOOL_DEFINITION)
     return defs

@@ -1405,3 +1405,49 @@ async def start_appointment_workflow_worker_loop(
             pass
 
     logger.info("Appointment workflow monitor worker stopped gracefully")
+
+
+ACTIVE_APPOINTMENT_WORKFLOW_STATES = frozenset(
+    {
+        "monitoring",
+        "check_in_sent",
+        "confirmed_on_time",
+        "running_late",
+        "late_nudge_sent",
+        "reschedule_requested",
+        "escalated",
+    }
+)
+
+
+def has_active_appointment_workflow_case(
+    db: Session,
+    *,
+    tenant_id: int,
+    conversation_id: Optional[int] = None,
+    client_id: Optional[int] = None,
+) -> bool:
+    """Return True if an active (non-resolved) appointment workflow case exists for this conversation/client.
+
+    Used as a hard-stop guard in the SMS inbound and AI orchestrator pipelines so
+    autonomous AI replies do not collide with live late-client/ETA/check-in workflows.
+    """
+    if conversation_id is None and client_id is None:
+        return False
+
+    query = db.query(AppointmentWorkflowCase.id).filter(
+        AppointmentWorkflowCase.tenant_id == tenant_id,
+        AppointmentWorkflowCase.state.in_(ACTIVE_APPOINTMENT_WORKFLOW_STATES),
+        AppointmentWorkflowCase.resolved_at.is_(None),
+    )
+
+    conditions = []
+    if conversation_id is not None:
+        conditions.append(AppointmentWorkflowCase.conversation_id == conversation_id)
+    if client_id is not None:
+        conditions.append(AppointmentWorkflowCase.client_id == client_id)
+
+    if not conditions:
+        return False
+
+    return query.filter(or_(*conditions)).first() is not None

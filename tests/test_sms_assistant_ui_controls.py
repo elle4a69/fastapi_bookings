@@ -213,10 +213,12 @@ def test_answer_info_request(client, setup_controls_test_data, db_session):
 
     # CRITICAL: live knowledge must NEVER be modified directly
     assert db_session.query(CuratedMemory).count() == memories_before
-    assert db_session.query(SmsMessage).filter(
-        SmsMessage.conversation_id == conv.id,
-        SmsMessage.status == "draft",
-    ).count() == drafts_before
+    # Port 1A: answer-info-request enqueues a real outbound reply (queued in autopilot, draft in draft mode)
+    assert data["reply_message_id"] is not None
+    assert data["reply_status"] in {"queued", "draft"}
+    reply_msg = db_session.query(SmsMessage).filter(SmsMessage.id == data["reply_message_id"]).first()
+    assert reply_msg is not None
+    assert reply_msg.body == payload["answer"]
 
     # Verify KnowledgeProposal created in pending status
     proposal = db_session.query(KnowledgeProposal).filter(KnowledgeProposal.id == proposal_id).first()

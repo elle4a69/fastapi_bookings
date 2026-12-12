@@ -614,8 +614,9 @@ def test_cross_tenant_isolation_and_tool_surface_security(db_session, sms_bookin
     assert "propose_booking" in mut_names
     assert "confirm_booking" not in mut_names
 
-    # Default definitions remain 5 read-only tools
-    assert len(get_assistant_tool_definitions()) == 5
+    # Default definitions contain 11 read-only tools (5 core + 6 Port 1A booking discovery tools)
+    assert len(get_assistant_tool_definitions()) == 11
+    assert "signal_customer_arrival" in mut_names
 
     # Model cannot supply forbidden scoping keys; engine strips them and enforces Tenant 1
     engine = AssistantToolEngine(allow_booking_mutations=True)

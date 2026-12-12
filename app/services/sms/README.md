@@ -10,7 +10,9 @@ The SMS Assistant module owns:
 - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication.
 - Tenant-scoped direct SMS/MMS transports: `MobileMessageAdapter` (`mobilemessage`, SMS-only AU carrier) and `AndroidSmsGatewayAdapter` (`android_gateway`, SMS + MMS via self-hosted gateway) with fail-closed Fernet credential encryption (`settings.SECRET_KEY`).
 - Decommissioned legacy direct carrier routes (`telstra`, `twilio`, `sinch`, `direct`, `carrier`, `clicksend`, `click_send`) returning `HTTP 410 GONE`.
-- Customer burst turn consolidation and debounce scheduling.
+- Customer burst turn consolidation (full consecutive inbound burst merge) and configurable AI debounce bounds (`ai_debounce_min_seconds`..`ai_debounce_max_seconds`, default 30–120s).
+- Live SMS AI orchestration with `use_tool_runtime=True`, `PROCESSING` job claim isolation, `human_replied_after` & `is_latest_customer_turn` pre/post-LLM guards, arrival & active appointment workflow hard-stops, 300-second outbound echo suppression, configurable AU mobile prefix filtering (`restrict_au_mobile_only`), bulk SMS campaign context injection (`recent_bulk_campaign_context` in Tier 9), delayed first-contact autoresponders with cooldown & bulk suppression, and outbound safety filters (`sanitize_outgoing_urls`, `suppress_unrequested_payment_details`, `suppress_recently_sent_links`, `unsafe_ai_reply_reason`, `identical_ai_reply_exists_for_customer_turn`).
+- Persistent disk-backed MMS media storage (`MMS_MEDIA_DIR`, default `data/mms_media`, mounted via `mms_media_data:/app/data/mms_media` on both `web` and `sms-worker` in `docker-compose.prod.yml`) with <=5MB limit, JPEG/PNG/WebP magic-byte validation, UUID filenames, and tenant-scoped media serving (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
 - Review-first and safety-gated AI reply generation with tenant, provider, and SMS-account prompt/context isolation.
 - Native Two-Stage Conversational SMS Booking: Stage 1 LLM tool `propose_booking` validates live availability and persists a short-lived `SmsBookingProposal` (`sms_booking_proposals`, 15-min TTL, zero `Booking` or `ReservedTime` writes); Stage 2 deterministic confirmation in `ai_orchestrator.py` runs BEFORE the LLM on Turn N+1, enforces cross-turn confirmation, strict full-match whitelists, draft-mode safety, and executes the atomic booking transaction (`Booking`, `BookingSlotAllocation`, resources, `OutboxEvent`, itinerary recalculation, and sanitized `SmsConversationEvent`).
 - Fail-closed AI orchestration: when `OPENAI_API_KEY` is missing or OpenAI / `AssistantRuntimeService` fails, conversations transition to `needs-review`, an `ai_orchestration_failed` audit event is recorded, `SmsAiJob` is marked `FAILED`, and no `author_type="ai"` message is enqueued.
@@ -92,20 +94,21 @@ CLICKSEND_API_KEY=key_abcdef123456
 # OpenAI Assistant
 OPENAI_API_KEY=sk-proj-...
 
-# Outbox Worker Configuration
+# Outbox Worker Configuration & MMS Media Storage
 OUTBOX_POLL_INTERVAL=5.0
 OUTBOX_LEASE_SECONDS=120
 OUTBOX_BATCH_SIZE=20
+MMS_MEDIA_DIR=/app/data/mms_media
 ```
 
 ### Models & Schema Dependencies
-Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/):
-- `sms_accounts`: Gateway credentials, transport type, prompt profiles, AI mode (`off`, `draft`, `autopilot`).
-- `sms_conversations`: Thread state, customer phone number, active client link, `unread_count`, `state`.
-- `sms_messages`: Individual SMS messages with direction, status, and `customer_turn_ref`.
+Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/) (latest Port 1A migration `e1b5c7d9f632`):
+- `sms_accounts`: Gateway credentials, transport type, prompt profiles, AI mode (`off`, `draft`, `autopilot`), `autoresponder_cooldown_days`, `autoresponder_delay_seconds`, `ai_debounce_min_seconds`, `ai_debounce_max_seconds`, and `restrict_au_mobile_only`.
+- `sms_conversations`: Thread state, customer phone number, active client link, `unread_count`, `state`, and `deleted_at` (soft-delete with auto-reopen on new inbound SMS).
+- `sms_messages`: Individual SMS/MMS messages with direction, status, `customer_turn_ref`, and lightweight disk-backed `ai_metadata["attachments"]`.
 - `sms_inbound_receipts`: Event key deduplication receipts.
 - `sms_outbound_jobs`: Transactional outbox table for reliable dispatch.
-- `sms_ai_jobs`: Debounced queue of conversation turns requiring AI completion.
+- `sms_ai_jobs`: Debounced queue of conversation turns (`job_type`: `ai_reply` or `first_contact_autoresponder`, `source_message_id`, `status`: `PENDING` -> `PROCESSING` -> `PROCESSED`/`FAILED`/`CANCELLED`).
 - `sms_arrival_sessions`: Tokenized lobby arrival check-in sessions (with `concierge_enabled` and `last_customer_activity_at`).
 - `arrival_messages`: Arrival v2 live customer/concierge/staff chat messages scoped by `arrival_session_id` and `tenant_id`.
 - `arrival_call_signals`: Persisted anonymized WebRTC audio signaling frames (`offer`, `answer`, `ice_candidate`, `hangup`, `reject`, 100 KB cap) scoped by `arrival_session_id` and `tenant_id`.

@@ -388,7 +388,7 @@ def test_customer_frustration_situational_modulation():
 def test_tool_definitions_contain_no_scoping_parameters():
     """Verify OpenAI tool definitions do NOT expose tenant_id or provider_id to the model."""
     tool_defs = get_assistant_tool_definitions()
-    assert len(tool_defs) == 5
+    assert len(tool_defs) == 11
 
     names = [t["function"]["name"] for t in tool_defs]
     assert "check_availability" in names

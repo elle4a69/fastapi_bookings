@@ -43,6 +43,13 @@ TOOL_SERVER_BOUND_KEYS: Dict[str, List[str]] = {
     "quote_travel": ["tenant_id"],
     "provider_lookup": ["tenant_id"],
     "address_validation": ["tenant_id"],
+    "get_current_time": ["tenant_id"],
+    "list_booking_services": ["tenant_id", "provider_id"],
+    "get_times_today": ["tenant_id", "provider_id"],
+    "get_times_tomorrow": ["tenant_id", "provider_id"],
+    "get_next_available": ["tenant_id", "provider_id"],
+    "check_exact_time": ["tenant_id", "provider_id"],
+    "signal_customer_arrival": ["tenant_id", "provider_id", "conversation_id"],
     "propose_booking": ["tenant_id", "provider_id", "conversation_id", "sms_account_id"],
 }
 
@@ -429,7 +436,7 @@ class AssistantRuntimeService:
         executed_tools_audit: List[Dict[str, Any]] = []
         tool_outputs: List[Dict[str, Any]] = []
         turn_count = 0
-        max_tool_turns = 3
+        max_tool_turns = 6
         reply_text = ""
 
         # Determine whether OpenAI execution is available

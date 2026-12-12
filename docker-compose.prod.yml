@@ -5,6 +5,7 @@ version: "3.9"
 #
 # Topology:
 #   - web: FastAPI Application Server (Uvicorn multi-worker)
+#   - sms-worker: Native SMS Outbox, AI Orchestrator, Arrival Alerts & Bulk Campaign Worker
 #   - curator-worker: LearningEvent Curation Daemon
 #   - postgres: Primary Relational & pgvector Data Store (PostgreSQL 16 + pgvector)
 #   - redis: Ephemeral Cache & Distributed Rate Limiter
@@ -49,6 +50,9 @@ services:
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://signoz-otel-collector:4318}
       - CURATOR_WORKER_ENABLED=false
+      - MMS_MEDIA_DIR=/app/data/mms_media
+    volumes:
+      - mms_media_data:/app/data/mms_media
     networks:
       - fastapi_bookings_internal
     depends_on:
@@ -64,7 +68,43 @@ services:
       start_period: 20s
 
   # ----------------------------------------------------------------------------
-  # 2. Curator Background Worker
+  # 2. SMS Background Worker (Outbox, AI Orchestrator, Arrival Alerts, Bulk SMS)
+  # ----------------------------------------------------------------------------
+  sms-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fastapi_bookings_sms_worker
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["python", "-m", "app.worker", "sms"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - APP_ENV=production
+      - PROJECT_NAME=FastAPI Bookings
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
+      - ASYNC_DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - SECRET_KEY=${SECRET_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - CLICKSEND_API_USERNAME=${CLICKSEND_API_USERNAME}
+      - CLICKSEND_API_KEY=${CLICKSEND_API_KEY}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://signoz-otel-collector:4318}
+      - MMS_MEDIA_DIR=/app/data/mms_media
+    volumes:
+      - mms_media_data:/app/data/mms_media
+    networks:
+      - fastapi_bookings_internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ----------------------------------------------------------------------------
+  # 3. Curator Background Worker
   # ----------------------------------------------------------------------------
   curator-worker:
     build:
@@ -147,6 +187,8 @@ volumes:
     name: fastapi_bookings_prod_postgres_data
   redis_data:
     name: fastapi_bookings_prod_redis_data
+  mms_media_data:
+    name: fastapi_bookings_prod_mms_media_data
 
 # ------------------------------------------------------------------------------
 # Network Topology: Strictly Private Internal Docker Network

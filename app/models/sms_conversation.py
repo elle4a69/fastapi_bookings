@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, ForeignKey, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Index, Integer, String, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import relationship
 from ..db.database import Base
 
@@ -27,9 +27,11 @@ class SmsConversation(Base):
 
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("sms_account_id", "customer_address", name="uq_sms_account_customer"),
+        Index("ix_sms_conversations_tenant_deleted", "tenant_id", "deleted_at"),
     )
 
     # Relationships

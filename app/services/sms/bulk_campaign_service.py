@@ -1198,3 +1198,154 @@ async def process_bulk_sms_campaigns(
                 summary["completed"] += 1
 
     return summary
+
+
+_OPT_OUT_FOOTER_STRIP_RE = re.compile(
+    r"(?:\s*[\r\n]+)?\s*Reply\s+STOP\s+to\s+opt\s+out\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_opt_out_footer_for_context(text: Optional[str]) -> str:
+    return _OPT_OUT_FOOTER_STRIP_RE.sub("", str(text or "")).strip()
+
+
+def _format_campaign_timestamp(dt: Optional[datetime], tz_name: str = "Australia/Sydney") -> str:
+    if dt is None:
+        return "recently"
+    utc_dt = _as_utc(dt)
+    if utc_dt is None:
+        return "recently"
+    try:
+        tz = ZoneInfo(tz_name or "Australia/Sydney")
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo("Australia/Sydney")
+    return utc_dt.astimezone(tz).strftime("%A %d %B %Y, %I:%M %p %Z")
+
+
+def has_recent_bulk_sms_sent_to_phone(
+    db: Session,
+    tenant_id: int,
+    sms_account_id: int,
+    customer_phone: str,
+    *,
+    lookback_days: int = 14,
+) -> bool:
+    """Return True if a bulk SMS campaign was recently sent to customer_phone on sms_account_id."""
+    normalized_phone = _normalize_phone(customer_phone) or (customer_phone or "").strip()
+    if not normalized_phone or not sms_account_id:
+        return False
+    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    candidates = {normalized_phone}
+    if not normalized_phone.startswith("+"):
+        candidates.add(f"+{normalized_phone}")
+    else:
+        candidates.add(normalized_phone.lstrip("+"))
+    return (
+        db.query(BulkSmsRecipient.id)
+        .join(BulkSmsCampaign, BulkSmsRecipient.campaign_id == BulkSmsCampaign.id)
+        .filter(
+            BulkSmsCampaign.tenant_id == tenant_id,
+            BulkSmsCampaign.sms_account_id == sms_account_id,
+            BulkSmsRecipient.tenant_id == tenant_id,
+            BulkSmsRecipient.phone_e164.in_(list(candidates)),
+            BulkSmsRecipient.status == "sent",
+            BulkSmsRecipient.sent_at >= cutoff,
+        )
+        .first()
+        is not None
+    )
+
+
+def build_recent_bulk_campaign_context(
+    db: Session,
+    tenant_id: int,
+    sms_account_id: int,
+    customer_phone: str,
+    *,
+    recipient_lookback_days: int = 14,
+    general_lookback_days: int = 7,
+    timezone_name: str = "Australia/Sydney",
+) -> str:
+    """Build prompt context describing recent outbound bulk SMS campaigns for this customer or line."""
+    if not sms_account_id:
+        return ""
+    now_utc = datetime.now(timezone.utc)
+    normalized_phone = _normalize_phone(customer_phone) or (customer_phone or "").strip()
+
+    if normalized_phone:
+        candidates = {normalized_phone}
+        if not normalized_phone.startswith("+"):
+            candidates.add(f"+{normalized_phone}")
+        else:
+            candidates.add(normalized_phone.lstrip("+"))
+        recipient_cutoff = now_utc - timedelta(days=recipient_lookback_days)
+        direct_rows = (
+            db.query(
+                BulkSmsRecipient.rendered_body,
+                BulkSmsCampaign.body_template,
+                BulkSmsRecipient.sent_at,
+                BulkSmsCampaign.timezone,
+            )
+            .join(BulkSmsCampaign, BulkSmsRecipient.campaign_id == BulkSmsCampaign.id)
+            .filter(
+                BulkSmsCampaign.tenant_id == tenant_id,
+                BulkSmsCampaign.sms_account_id == sms_account_id,
+                BulkSmsRecipient.tenant_id == tenant_id,
+                BulkSmsRecipient.phone_e164.in_(list(candidates)),
+                BulkSmsRecipient.status == "sent",
+                BulkSmsRecipient.sent_at >= recipient_cutoff,
+            )
+            .order_by(BulkSmsRecipient.sent_at.desc(), BulkSmsCampaign.created_at.desc())
+            .limit(3)
+            .all()
+        )
+        if direct_rows:
+            lines = [
+                "[Recent Outbound Bulk SMS Campaign Context]",
+                (
+                    "You recently sent this customer the following message (hidden from the inbox thread "
+                    "if hide-from-thread was enabled). Treat their reply as a natural response to it; "
+                    "never refer to it as a 'bulk SMS', 'campaign', or 'blast'."
+                ),
+            ]
+            for rendered_body, raw_template, sent_at, camp_tz in direct_rows:
+                preview = _strip_opt_out_footer_for_context(rendered_body or raw_template)
+                if preview:
+                    ts_label = _format_campaign_timestamp(sent_at, camp_tz or timezone_name)
+                    lines.append(f'- Sent {ts_label}: "{preview}"')
+            return "\n".join(lines) if len(lines) > 2 else ""
+
+    general_cutoff = now_utc - timedelta(days=general_lookback_days)
+    general_rows = (
+        db.query(
+            BulkSmsCampaign.body_template,
+            BulkSmsCampaign.last_dispatched_at,
+            BulkSmsCampaign.timezone,
+        )
+        .filter(
+            BulkSmsCampaign.tenant_id == tenant_id,
+            BulkSmsCampaign.sms_account_id == sms_account_id,
+            BulkSmsCampaign.sent_count > 0,
+            BulkSmsCampaign.last_dispatched_at >= general_cutoff,
+        )
+        .order_by(BulkSmsCampaign.last_dispatched_at.desc(), BulkSmsCampaign.created_at.desc())
+        .limit(2)
+        .all()
+    )
+    if not general_rows:
+        return ""
+
+    lines = [
+        "[Recent Line Broadcast Context]",
+        (
+            "This line recently sent the following general broadcast to customers. "
+            "If the customer's reply references it, respond naturally without calling it a 'bulk SMS', 'campaign', or 'blast'."
+        ),
+    ]
+    for raw_template, last_dispatched_at, camp_tz in general_rows:
+        preview = _strip_opt_out_footer_for_context(raw_template)
+        if preview:
+            ts_label = _format_campaign_timestamp(last_dispatched_at, camp_tz or timezone_name)
+            lines.append(f'- Sent {ts_label}: "{preview}"')
+    return "\n".join(lines) if len(lines) > 2 else ""

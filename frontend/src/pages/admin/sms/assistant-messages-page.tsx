@@ -8,7 +8,7 @@ import {
   BrainCircuit,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { apiClient, authenticatedAdminFetch } from "@/lib/api";
 import { AssistantThreadPanel, type ThreadMessage } from "./assistant-thread-panel";
 
 interface SmsConversation {
@@ -35,6 +35,13 @@ interface SmsConversation {
   needs_review?: boolean;
 }
 
+interface TimelineAttachment {
+  content_type?: string;
+  filename?: string;
+  size_bytes?: number;
+  media_url: string;
+}
+
 interface TimelineItem {
   kind: "message" | "internal_note" | "event";
   id: number;
@@ -46,6 +53,7 @@ interface TimelineItem {
   event_type?: string;
   author_id?: number;
   meta?: Record<string, unknown>;
+  attachments?: TimelineAttachment[] | null;
 }
 
 interface KnowledgeProposal {
@@ -213,6 +221,96 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
       toast.error(err.message || "Failed to send message.");
       setMessages((prev) => prev.filter((m) => m.id !== optimistic.id));
       throw err;
+    }
+  };
+
+  // Send manual MMS photo via authenticatedAdminFetch (FormData)
+  const handleSendMms = async (file: File, caption: string) => {
+    if (!selectedConversationId || !activeConv || actionInFlight) return;
+    if (activeConv.is_blocked) {
+      toast.error("Cannot send MMS: Contact is currently blocked.");
+      return;
+    }
+
+    const convId = selectedConversationId;
+    const formData = new FormData();
+    formData.append("file", file);
+    if (caption.trim()) {
+      formData.append("caption", caption.trim());
+    }
+    formData.append("client_request_id", crypto.randomUUID());
+
+    const response = await authenticatedAdminFetch(
+      `/api/admin/sms/conversations/${convId}/messages/mms`,
+      {
+        method: "POST",
+        body: formData,
+      }
+    );
+
+    if (!response.ok) {
+      let detail = `Failed to send MMS (${response.status})`;
+      try {
+        const errBody = await response.json();
+        if (errBody?.detail) detail = String(errBody.detail);
+      } catch {
+        // Keep status message
+      }
+      toast.error(detail);
+      throw new Error(detail);
+    }
+
+    toast.success("MMS photo queued for delivery.");
+    await loadMessages(convId);
+    await loadConversations();
+  };
+
+  // Real Catch-up: trigger backend AI catch-up for oldest unanswered conversation
+  const handleCatchUp = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const res = await apiClient.post<{
+        processed: boolean;
+        conversation_id?: number;
+        outcome: string;
+        remaining: number;
+      }>("/api/admin/sms/conversations/catch-up", {});
+
+      if (!res.processed) {
+        toast.success("All recent conversations are caught up.");
+      } else if (res.outcome === "sent") {
+        toast.success(
+          res.remaining > 0
+            ? `Catch-up sent (${res.remaining} remaining).`
+            : "Catch-up reply sent."
+        );
+      } else {
+        toast.info("Catch-up flagged conversation for staff review.");
+      }
+      await loadConversations(false);
+    } catch (err: any) {
+      toast.error(err.message || "Catch-up failed.");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  // Soft-delete active conversation thread
+  const handleDeleteThread = async () => {
+    if (!selectedConversationId || actionInFlight) return;
+    const convId = selectedConversationId;
+    setActionInFlight(true);
+    try {
+      await apiClient.delete(`/api/admin/sms/conversations/${convId}`);
+      toast.success("Conversation deleted.");
+      selectConversation(null);
+      setConversations((prev) => prev.filter((c) => c.id !== convId));
+    } catch (err: any) {
+      toast.error(err.message || "Failed to delete conversation.");
+      throw err;
+    } finally {
+      setActionInFlight(false);
     }
   };
 
@@ -430,6 +528,7 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
         status: m.status as any,
         occurredAt: m.occurred_at,
         meta: m.meta,
+        attachments: m.attachments || undefined,
       };
     });
   }, [messages]);
@@ -474,15 +573,12 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
                   )}
                 </div>
 
-                {/* Global Catch-up Refresh Button */}
+                {/* Global Catch-up Button */}
                 <button
                   type="button"
-                  onClick={() => {
-                    setRefreshing(true);
-                    loadConversations(true);
-                  }}
+                  onClick={handleCatchUp}
                   disabled={refreshing}
-                  title="Catch-up and refresh conversations"
+                  title="Process oldest unanswered conversation via AI Catch-up"
                   className="flex items-center gap-1 rounded-full border border-border bg-muted/40 hover:bg-muted px-2 py-1 text-xs font-semibold text-foreground active:scale-95 transition-all shrink-0 cursor-pointer"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 text-indigo-500 ${refreshing ? "animate-spin" : ""}`} />
@@ -633,6 +729,8 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
             onSubmitInfoAnswer={handleSubmitInfoAnswer}
             onDismissInfoRequest={handleRemoveInfoRequest}
             onSendMessage={handleSend}
+            onSendMms={handleSendMms}
+            onDeleteThread={handleDeleteThread}
             onToggleAi={handleToggleAi}
             onTogglePin={handleTogglePin}
             onToggleBlock={handleToggleBlock}

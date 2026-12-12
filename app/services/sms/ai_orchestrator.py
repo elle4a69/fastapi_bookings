@@ -2,11 +2,13 @@ import os
 import json
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ...models.sms_account import SmsAccount
+from ...models.sms_arrival import SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
 from ...models.sms_outbox import SmsAiJob, SmsConversationEvent
@@ -14,8 +16,16 @@ from ...models.sms_knowledge import SmsKnowledgeEntry, SmsPromptProfile
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.sms_bootcamp import SmsBootcampSettings
+from ...models.tenant import Tenant
 from .prompt_builder import UnifiedPromptBuilder
-from .outbound_service import enqueue_outbound_message_transactional
+from .outbound_service import (
+    enqueue_outbound_message_transactional,
+    identical_ai_reply_exists_for_customer_turn,
+    sanitize_outgoing_urls,
+    suppress_recently_sent_links,
+    suppress_unrequested_payment_details,
+    unsafe_ai_reply_reason,
+)
 from ..booking.conversational_booking_service import (
     _ensure_utc,
     confirm_sms_booking_proposal,
@@ -28,25 +38,243 @@ from ..booking.conversational_booking_service import (
 
 logger = logging.getLogger(__name__)
 
+
+def _tenant_timezone(db: Session, tenant_id: int) -> Tuple[ZoneInfo, str]:
+    tenant = db.query(Tenant.timezone).filter(Tenant.id == tenant_id).first()
+    tz_name = (tenant[0] if tenant and tenant[0] else None) or "Australia/Sydney"
+    try:
+        return ZoneInfo(tz_name), tz_name
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("Australia/Sydney"), "Australia/Sydney"
+
+
+def _format_local_timestamp(dt: Optional[datetime], tz: ZoneInfo) -> str:
+    if dt is None:
+        return ""
+    utc_dt = _ensure_utc(dt)
+    return utc_dt.astimezone(tz).strftime("%A %d %B %Y, %I:%M %p %Z")
+
+
+def human_replied_after(
+    db: Session,
+    conversation_id: int,
+    received_at: datetime,
+) -> bool:
+    """Return True when staff replied in this conversation after received_at."""
+    received_utc = _ensure_utc(received_at)
+    staff_msg = (
+        db.query(SmsMessage.id)
+        .filter(
+            SmsMessage.conversation_id == conversation_id,
+            SmsMessage.direction == "outbound",
+            SmsMessage.author_type == "staff",
+            SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+            SmsMessage.occurred_at > received_utc,
+        )
+        .first()
+    )
+    if staff_msg is not None:
+        return True
+    staff_event = (
+        db.query(SmsConversationEvent.id)
+        .filter(
+            SmsConversationEvent.conversation_id == conversation_id,
+            SmsConversationEvent.type == "staff_replied",
+            SmsConversationEvent.created_at > received_utc,
+        )
+        .first()
+    )
+    return staff_event is not None
+
+
+def latest_customer_message(db: Session, conversation_id: int) -> Optional[SmsMessage]:
+    return (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == conversation_id,
+            SmsMessage.direction == "inbound",
+            SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+        )
+        .order_by(SmsMessage.occurred_at.desc(), SmsMessage.id.desc())
+        .first()
+    )
+
+
+def is_latest_customer_turn(
+    db: Session,
+    conversation_id: int,
+    *,
+    source_message_id: Optional[int] = None,
+    turn_ref: Optional[str] = None,
+) -> bool:
+    """Only the newest inbound message/turn may own the reply for a customer burst."""
+    latest = latest_customer_message(db, conversation_id)
+    if latest is None:
+        return False
+    if source_message_id is not None:
+        return latest.id == source_message_id
+    if turn_ref:
+        return latest.customer_turn_ref == turn_ref
+    return True
+
+
+def _has_active_arrival_or_workflow(
+    db: Session,
+    conversation: SmsConversation,
+) -> Optional[str]:
+    active_arrival = (
+        db.query(SmsArrivalSession.id)
+        .filter(
+            SmsArrivalSession.conversation_id == conversation.id,
+            SmsArrivalSession.arrived_at.isnot(None),
+            SmsArrivalSession.acknowledged_at.is_(None),
+        )
+        .first()
+    )
+    if active_arrival is not None:
+        return "active_arrival_session"
+
+    from ..booking.appointment_workflow_service import has_active_appointment_workflow_case
+
+    if has_active_appointment_workflow_case(
+        db,
+        tenant_id=conversation.tenant_id,
+        conversation_id=conversation.id,
+        client_id=conversation.client_id,
+    ):
+        return "active_appointment_workflow"
+    return None
+
+
+def _collect_consecutive_inbound_burst(
+    chronological_messages: List[SmsMessage],
+) -> List[SmsMessage]:
+    """Collect all consecutive inbound messages since the last non-draft outbound reply."""
+    burst: List[SmsMessage] = []
+    for msg in reversed(chronological_messages):
+        if msg.direction == "inbound":
+            burst.append(msg)
+        elif msg.direction == "outbound" and msg.status not in {"draft", "failed", "discarded", "cancelled"}:
+            break
+    burst.reverse()
+    return burst
+
+
+async def _process_first_contact_autoresponder_job(
+    db: Session,
+    account: SmsAccount,
+    conversation: SmsConversation,
+    job: SmsAiJob,
+) -> bool:
+    """Execute a delayed first-contact autoresponder job with full safety checks."""
+    if not account.autoresponder_enabled or not account.autoresponder_text:
+        return True
+
+    from .bulk_campaign_service import is_phone_opted_out
+
+    if is_phone_opted_out(db, conversation.tenant_id, account.id, conversation.customer_address):
+        return True
+
+    hard_stop = _has_active_arrival_or_workflow(db, conversation)
+    if hard_stop:
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": hard_stop, "job_type": "first_contact_autoresponder"},
+            )
+        )
+        db.commit()
+        return True
+
+    source_msg = None
+    if job.source_message_id is not None:
+        source_msg = db.query(SmsMessage).filter(SmsMessage.id == job.source_message_id).first()
+    ref_time = (
+        source_msg.occurred_at
+        if source_msg and source_msg.occurred_at
+        else (job.created_at or datetime.now(timezone.utc))
+    )
+    if human_replied_after(db, conversation.id, ref_time):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": "human_replied_after", "job_type": "first_contact_autoresponder"},
+            )
+        )
+        db.commit()
+        return True
+
+    reply_body = account.autoresponder_text
+    if conversation.client:
+        reply_body = reply_body.replace("{name}", conversation.client.name or "there")
+    else:
+        reply_body = reply_body.replace("{name}", "there")
+
+    enqueue_outbound_message_transactional(
+        db=db,
+        account=account,
+        conversation=conversation,
+        body=reply_body,
+        author_type="fixed_autoresponder",
+        parent_message_id=source_msg.id if source_msg else None,
+        customer_turn_ref=job.customer_turn_ref,
+    )
+    db.add(
+        SmsConversationEvent(
+            tenant_id=conversation.tenant_id,
+            conversation_id=conversation.id,
+            type="autoresponder_triggered",
+            meta={
+                "message_id": source_msg.id if source_msg else None,
+                "delayed": True,
+            },
+        )
+    )
+    db.commit()
+    return True
+
+
 async def process_pending_sms_ai_jobs(db: Session) -> None:
-    """Fetch and process enqueued AI jobs after their debounce delay."""
+    """Fetch, claim to PROCESSING, and process enqueued AI & delayed autoresponder jobs."""
     now = datetime.now(timezone.utc)
     query = db.query(SmsAiJob).filter(
         SmsAiJob.status == "PENDING",
-        (SmsAiJob.run_at.is_(None)) | (SmsAiJob.run_at <= now)
+        (SmsAiJob.run_at.is_(None)) | (SmsAiJob.run_at <= now),
     ).order_by(SmsAiJob.id.asc()).limit(50)
 
     is_pg = (db.get_bind().dialect.name == "postgresql") if db.get_bind() else False
     if is_pg:
         query = query.with_for_update(skip_locked=True)
 
-    jobs = query.all()
-    
-    for job in jobs:
+    candidate_jobs = query.all()
+    if not candidate_jobs:
+        return
+
+    # Claim jobs to PROCESSING and commit BEFORE running LLM calls so inner commits never drop row locks
+    claimed_job_ids: List[int] = []
+    for job in candidate_jobs:
+        rows = (
+            db.query(SmsAiJob)
+            .filter(SmsAiJob.id == job.id, SmsAiJob.status == "PENDING")
+            .update({"status": "PROCESSING"}, synchronize_session=False)
+        )
+        if rows > 0:
+            claimed_job_ids.append(job.id)
+    db.commit()
+
+    for job_id in claimed_job_ids:
+        job = db.query(SmsAiJob).filter(SmsAiJob.id == job_id).first()
+        if not job or job.status != "PROCESSING":
+            continue
         try:
             conversation = db.query(SmsConversation).filter(SmsConversation.id == job.conversation_id).first()
             if (
                 not conversation
+                or getattr(conversation, "deleted_at", None) is not None
                 or conversation.state != "auto-reply"
                 or not getattr(conversation, "ai_enabled", True)
                 or getattr(conversation, "is_blocked", False)
@@ -56,8 +284,6 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 db.commit()
                 continue
 
-            account = None
-            ai_mode = "autopilot"
             if conversation.sms_account_id is None:
                 job.status = "PROCESSED"
                 job.run_at = datetime.now(timezone.utc)
@@ -70,30 +296,51 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 SmsAccount.provider_id == conversation.provider_id,
                 SmsAccount.is_enabled.is_(True),
             ).first()
-            if not account or not account.ai_enabled or account.ai_mode not in {"draft", "autopilot"}:
+            if not account:
                 job.status = "PROCESSED"
                 job.run_at = datetime.now(timezone.utc)
                 db.commit()
                 continue
-            ai_mode = account.ai_mode
 
-            # Run orchestrator logic; commit PROCESSED only after orchestration succeeds
+            job_type = getattr(job, "job_type", None) or "ai_reply"
+            if job_type == "first_contact_autoresponder":
+                succeeded = await _process_first_contact_autoresponder_job(db, account, conversation, job)
+                job.status = "PROCESSED" if succeeded else "FAILED"
+                job.run_at = datetime.now(timezone.utc)
+                db.commit()
+                continue
+
+            if not account.ai_enabled or account.ai_mode not in {"draft", "autopilot"}:
+                job.status = "PROCESSED"
+                job.run_at = datetime.now(timezone.utc)
+                db.commit()
+                continue
+
+            ai_mode = account.ai_mode
             succeeded = await run_ai_orchestration(
-                db, account, conversation, job.customer_turn_ref, ai_mode=ai_mode
+                db,
+                account,
+                conversation,
+                job.customer_turn_ref,
+                ai_mode=ai_mode,
+                use_tool_runtime=True,
+                source_message_id=getattr(job, "source_message_id", None),
             )
             job.status = "PROCESSED" if succeeded else "FAILED"
             job.run_at = datetime.now(timezone.utc)
             db.commit()
 
         except Exception:
-            logger.exception("SMS AI job processing failed for job %s.", job.id)
+            logger.exception("SMS AI job processing failed for job %s.", job_id)
             db.rollback()
             try:
-                job.status = "FAILED"
-                job.run_at = datetime.now(timezone.utc)
-                db.commit()
+                failed_job = db.query(SmsAiJob).filter(SmsAiJob.id == job_id).first()
+                if failed_job is not None:
+                    failed_job.status = "FAILED"
+                    failed_job.run_at = datetime.now(timezone.utc)
+                    db.commit()
             except Exception:
-                logger.exception("Failed to persist FAILED status for SMS AI job %s.", job.id)
+                logger.exception("Failed to persist FAILED status for SMS AI job %s.", job_id)
                 db.rollback()
 
 async def run_ai_orchestration(
@@ -103,35 +350,104 @@ async def run_ai_orchestration(
     turn_ref: str,
     ai_mode: str = "autopilot",
     use_tool_runtime: bool = False,
+    source_message_id: Optional[int] = None,
 ) -> bool:
-    """Core AI processing turn. Handles Stage 2 deterministic confirmation before LLM,
-    routes to OpenAI/AssistantRuntimeService, and fails closed on errors."""
-    # 1. Fetch conversation history for this turn
-    history_query = db.query(SmsMessage).filter(
+    """Core AI processing turn. Enforces full burst merge, human/latest-turn/arrival/workflow guards,
+    Stage 2 deterministic confirmation, bulk campaign context injection, tool runtime, and outbound safety filters."""
+    # 1. Fetch full chronological conversation history (inbound, outbound, draft)
+    all_msg_query = db.query(SmsMessage).filter(
         SmsMessage.conversation_id == conversation.id,
         SmsMessage.tenant_id == conversation.tenant_id,
         SmsMessage.provider_id == conversation.provider_id,
-        SmsMessage.direction == "inbound",
+        SmsMessage.direction.in_(("inbound", "outbound", "draft")),
+        SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
     )
     if conversation.sms_account_id is not None:
-        history_query = history_query.filter(SmsMessage.sms_account_id == conversation.sms_account_id)
+        all_msg_query = all_msg_query.filter(SmsMessage.sms_account_id == conversation.sms_account_id)
     else:
-        history_query = history_query.filter(SmsMessage.sms_account_id.is_(None))
-    history_messages = history_query.order_by(SmsMessage.occurred_at.desc()).all()
+        all_msg_query = all_msg_query.filter(SmsMessage.sms_account_id.is_(None))
+    all_messages = all_msg_query.order_by(SmsMessage.occurred_at.asc(), SmsMessage.id.asc()).all()
 
-    if not history_messages:
+    inbound_messages = [m for m in all_messages if m.direction == "inbound"]
+    if not inbound_messages:
         return True
 
-    # Consolidate burst: grab all messages in this turn (same turn_ref)
-    burst_msgs = [m for m in history_messages if m.customer_turn_ref == turn_ref]
+    # Full consecutive inbound burst merge since the last non-draft outbound reply
+    burst_msgs = _collect_consecutive_inbound_burst(all_messages)
     if not burst_msgs:
-        # Fallback to the latest message
-        burst_msgs = [history_messages[0]]
+        burst_msgs = [m for m in inbound_messages if m.customer_turn_ref == turn_ref]
+    if not burst_msgs:
+        burst_msgs = [inbound_messages[-1]]
 
-    combined_body = " ".join([m.body for m in reversed(burst_msgs)])
-    parent_id = burst_msgs[0].id
+    combined_body = "\n".join(m.body.strip() for m in burst_msgs if (m.body or "").strip())
+    if not combined_body:
+        return True
+
+    latest_inbound = burst_msgs[-1]
+    parent_id = latest_inbound.id
+    burst_received_at = _ensure_utc(
+        burst_msgs[0].occurred_at or burst_msgs[0].received_at or datetime.now(timezone.utc)
+    )
     effective_ai_mode = account.ai_mode if account else ai_mode
     conversation_state: Dict[str, Any] = {}
+
+    # 1a. Pre-LLM Guards: latest customer turn, human_replied_after, arrival & workflow hard-stop
+    if not is_latest_customer_turn(
+        db,
+        conversation.id,
+        source_message_id=source_message_id,
+        turn_ref=turn_ref if source_message_id is None else None,
+    ):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": "superseded_customer_turn", "turn_ref": turn_ref},
+            )
+        )
+        db.commit()
+        return True
+
+    if human_replied_after(db, conversation.id, burst_received_at):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": "human_replied_after", "turn_ref": turn_ref},
+            )
+        )
+        db.commit()
+        return True
+
+    hard_stop_reason = _has_active_arrival_or_workflow(db, conversation)
+    if hard_stop_reason is not None:
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": hard_stop_reason, "turn_ref": turn_ref},
+            )
+        )
+        db.commit()
+        return True
+
+    # 1b. Bulk SMS campaign context injection (Tier 9 in prompt_policy.py)
+    tenant_tz, tenant_tz_name = _tenant_timezone(db, conversation.tenant_id)
+    if account is not None:
+        from .bulk_campaign_service import build_recent_bulk_campaign_context
+
+        bulk_ctx = build_recent_bulk_campaign_context(
+            db=db,
+            tenant_id=conversation.tenant_id,
+            sms_account_id=account.id,
+            customer_phone=conversation.customer_address,
+            timezone_name=tenant_tz_name,
+        )
+        if bulk_ctx:
+            conversation_state["recent_bulk_campaign_context"] = bulk_ctx
 
     # 1.5 Stage 2 Deterministic Server-Gated Confirmation (BEFORE any LLM call)
     active_proposal = get_active_sms_proposal(
@@ -292,6 +608,7 @@ async def run_ai_orchestration(
     openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")
     ai_reply = None
     verified_via_tools = False
+    booking_confirmed_in_turn = False
 
     if not openai_key or not str(openai_key).strip():
         logger.error(
@@ -308,8 +625,10 @@ async def run_ai_orchestration(
                 message_body=combined_body,
                 turn_ref=turn_ref,
                 conversation_state=conversation_state or None,
+                effective_ai_mode=effective_ai_mode,
+                burst_messages=burst_msgs,
             )
-            # Check if propose_booking triggered a fail-closed escalation (deposit / approval)
+            # Check if propose_booking triggered a fail-closed escalation or single-step confirmation
             if turn_result.runtime_context:
                 for exec_rec in turn_result.runtime_context.tool_executions:
                     res = exec_rec.result if isinstance(exec_rec.result, dict) else {}
@@ -329,6 +648,8 @@ async def run_ai_orchestration(
                         )
                         db.commit()
                         return True
+                    if exec_rec.tool_name == "propose_booking" and res.get("booking_id"):
+                        booking_confirmed_in_turn = True
             ai_reply = (turn_result.reply_text or "").strip()
             verified_via_tools = bool(turn_result.executed_tools)
         else:
@@ -343,15 +664,83 @@ async def run_ai_orchestration(
     if not ai_reply:
         return True
 
+    # 2a. Post-LLM Guards: re-verify latest turn and human_replied_after before queuing outbound SMS
+    if not is_latest_customer_turn(
+        db,
+        conversation.id,
+        source_message_id=source_message_id,
+        turn_ref=turn_ref if source_message_id is None else None,
+    ):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": "superseded_customer_turn_post_llm", "turn_ref": turn_ref},
+            )
+        )
+        db.commit()
+        return True
+
+    if human_replied_after(db, conversation.id, burst_received_at):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": "human_replied_after_post_llm", "turn_ref": turn_ref},
+            )
+        )
+        db.commit()
+        return True
+
     dynamic_request = _requires_verified_dynamic_data(combined_body)
     if ai_reply.startswith("[[HANDOFF"):
         conversation.state = "needs-review"
         event = SmsConversationEvent(
+            tenant_id=conversation.tenant_id,
             conversation_id=conversation.id,
             type="ai_handoff_required",
             meta={"requires_review": True, "ai_mode": effective_ai_mode},
         )
         db.add(event)
+        db.commit()
+        return True
+
+    # 2b. Outbound Safety Filters
+    ai_reply = sanitize_outgoing_urls(ai_reply) or ""
+    ai_reply = suppress_unrequested_payment_details(ai_reply, combined_body)
+    ai_reply = suppress_recently_sent_links(ai_reply, all_messages, combined_body)
+    unsafe_reason = unsafe_ai_reply_reason(
+        ai_reply,
+        requested_booking_confirmed=booking_confirmed_in_turn,
+    )
+    if unsafe_reason is not None:
+        conversation.state = "needs-review"
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_blocked_unsafe",
+                meta={
+                    "reason": unsafe_reason,
+                    "requires_review": True,
+                    "ai_mode": effective_ai_mode,
+                },
+            )
+        )
+        db.commit()
+        return True
+
+    if identical_ai_reply_exists_for_customer_turn(db, conversation.id, burst_received_at, ai_reply):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": "identical_reply_already_exists", "turn_ref": turn_ref},
+            )
+        )
         db.commit()
         return True
 
@@ -400,10 +789,16 @@ def run_assistant_runtime_sms_turn(
     message_body: str,
     turn_ref: str,
     conversation_state: Optional[Dict[str, Any]] = None,
+    effective_ai_mode: Optional[str] = None,
+    burst_messages: Optional[List[SmsMessage]] = None,
 ):
-    """Execute a live SMS turn through AssistantRuntimeService with Stage 1 booking tools."""
+    """Execute a live SMS turn through AssistantRuntimeService with booking & arrival tools."""
     from ..assistant.runtime_context import ClientInfo, RuntimeContext
     from ..assistant.runtime_service import AssistantRuntimeService
+
+    mode = effective_ai_mode or (account.ai_mode if account else "autopilot")
+    tenant_tz, _ = _tenant_timezone(db, conversation.tenant_id)
+    now_local = datetime.now(timezone.utc).astimezone(tenant_tz)
 
     context = RuntimeContext(
         tenant_id=conversation.tenant_id,
@@ -417,30 +812,63 @@ def run_assistant_runtime_sms_turn(
         ),
     )
     context.set_flag("turn_ref", turn_ref)
+    if mode == "autopilot":
+        context.set_flag("auto_confirm_in_autopilot", True)
 
     prior_query = db.query(SmsMessage).filter(
         SmsMessage.conversation_id == conversation.id,
         SmsMessage.tenant_id == conversation.tenant_id,
         SmsMessage.provider_id == conversation.provider_id,
         SmsMessage.direction.in_(("inbound", "outbound", "draft")),
-        SmsMessage.status.notin_(("failed", "discarded")),
+        SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
     )
     if conversation.sms_account_id is not None:
         prior_query = prior_query.filter(SmsMessage.sms_account_id == conversation.sms_account_id)
     else:
         prior_query = prior_query.filter(SmsMessage.sms_account_id.is_(None))
 
-    for msg in prior_query.order_by(SmsMessage.occurred_at.asc()).all():
-        if msg.customer_turn_ref == turn_ref and msg.direction == "inbound":
+    burst_ids = {m.id for m in (burst_messages or [])}
+    for msg in prior_query.order_by(SmsMessage.occurred_at.asc(), SmsMessage.id.asc()).all():
+        if msg.id in burst_ids or (not burst_ids and msg.customer_turn_ref == turn_ref and msg.direction == "inbound"):
             continue
-        role = "user" if msg.direction == "inbound" else "assistant"
-        source = "client" if msg.direction == "inbound" else "assistant"
-        context.add_turn(role=role, content=msg.body, source=source)
+        ts_str = _format_local_timestamp(msg.occurred_at or msg.received_at, tenant_tz)
+        if msg.direction == "inbound":
+            role = "user"
+            source = "client"
+            content = f"[Received: {ts_str}]\n{msg.body}" if ts_str else msg.body
+        elif msg.status == "draft" or msg.direction == "draft":
+            role = "assistant"
+            source = "assistant"
+            prefix = f"[UNAPPROVED DRAFT, NOT AUTHORITATIVE - {ts_str}]" if ts_str else "[UNAPPROVED DRAFT, NOT AUTHORITATIVE]"
+            content = f"{prefix}\n{msg.body}"
+        else:
+            role = "assistant"
+            source = "assistant"
+            content = f"[Sent: {ts_str}]\n{msg.body}" if ts_str else msg.body
+        context.add_turn(role=role, content=content, source=source)
+
+    # Render timestamped active inbound burst + [Processing now: ...]
+    if burst_messages:
+        fragments = []
+        for bm in burst_messages:
+            ts_str = _format_local_timestamp(bm.occurred_at or bm.received_at, tenant_tz)
+            text = (bm.body or "").strip()
+            if text:
+                fragments.append(f"[Received: {ts_str}]\n{text}" if ts_str else text)
+        formatted_user_message = (
+            "Newest inbound turn, in chronological order:\n"
+            + "\n".join(fragments)
+            + f"\n[Processing now: {now_local.strftime('%A %d %B %Y, %I:%M %p %Z')}]"
+        )
+    else:
+        formatted_user_message = (
+            f"{message_body}\n[Processing now: {now_local.strftime('%A %d %B %Y, %I:%M %p %Z')}]"
+        )
 
     return AssistantRuntimeService.execute_turn(
         db=db,
         runtime_context=context,
-        user_message=message_body,
+        user_message=formatted_user_message,
         is_simulation=False,
         allow_booking_mutations=True,
         conversation_state=conversation_state,

@@ -42,6 +42,8 @@ app/services/booking/
 - [`is_slot_allocation_conflict`](file:///f:/Projects/fastapi_bookings/app/services/booking/slot_allocation_service.py): Identifies PostgreSQL (`23505`) and SQLite unique constraint violations on `uq_provider_slot_allocation`.
 - [`reschedule_booking_atomically`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Locks `Provider` (`with_for_update()`), validates `BlockedTime`, executes slot/resource/itinerary updates inside `db.begin_nested()` savepoint, preserves `BookingStatus.CONFIRMED`, and emits `OutboxEvent("booking.rescheduled")`.
 - [`process_appointment_workflow_checks`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Deterministic monitoring sweep over confirmed bookings in `[now - 60m, now + 30m]` with Arrival v2 cross-suppression and fail-closed SMS escalation.
+- [`has_active_appointment_workflow_case`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Hard-stop guard queried by SMS inbound and AI orchestration pipelines to suppress autonomous AI replies while an active appointment workflow case is open.
+- [`confirm_sms_booking_proposal`](file:///f:/Projects/fastapi_bookings/app/services/booking/conversational_booking_service.py): Atomically confirms an `SmsBookingProposal` into a `Booking` + `OutboxEvent("booking.created")` (supports `require_cross_turn=False` for single-step live autopilot booking after live availability tool verification).
 
 ---
 

@@ -1,6 +1,8 @@
 import json
 import logging
 import hashlib
+import random
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Tuple
 from sqlalchemy.exc import IntegrityError
@@ -9,7 +11,9 @@ from fastapi import Request, HTTPException
 
 from .transports import get_transport_adapter
 from .transports.base import IgnoredWebhookEvent
+from ...models.bulk_sms import BulkSmsCampaign, BulkSmsRecipient
 from ...models.sms_account import SmsAccount
+from ...models.sms_arrival import SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
 from ...models.sms_receipt import SmsInboundReceipt
@@ -18,6 +22,96 @@ from ...models.client import Client
 from .outbound_service import enqueue_outbound_message_transactional
 
 logger = logging.getLogger(__name__)
+
+OUTBOUND_ECHO_WINDOW_SECONDS = 300
+
+
+def is_allowed_au_mobile_sender(raw_sender: str) -> bool:
+    """Return True only when raw_sender is a digits-only AU mobile starting with 614 or 04."""
+    text = str(raw_sender or "").strip()
+    if not text:
+        return False
+    if text.startswith("+"):
+        text = text[1:]
+    cleaned = re.sub(r"[\s\-()]", "", text)
+    if not cleaned or not cleaned.isdigit():
+        return False
+    return cleaned.startswith("614") or cleaned.startswith("04")
+
+
+def _has_active_arrival_session(db: Session, conversation_id: int) -> bool:
+    """Return True when the conversation has an arrived, unacknowledged arrival session."""
+    return (
+        db.query(SmsArrivalSession.id)
+        .filter(
+            SmsArrivalSession.conversation_id == conversation_id,
+            SmsArrivalSession.arrived_at.isnot(None),
+            SmsArrivalSession.acknowledged_at.is_(None),
+        )
+        .first()
+        is not None
+    )
+
+
+def _is_outbound_echo(
+    db: Session,
+    *,
+    account: SmsAccount,
+    conversation: Optional[SmsConversation],
+    customer_address: str,
+    inbound_body: str,
+    now_utc: datetime,
+) -> bool:
+    """Return True if inbound_body matches an outbound SMS or bulk SMS sent to this phone within 300s."""
+    normalized_inbound = " ".join(str(inbound_body or "").strip().split())
+    if not normalized_inbound:
+        return False
+    echo_cutoff = now_utc - timedelta(seconds=OUTBOUND_ECHO_WINDOW_SECONDS)
+
+    if conversation is not None:
+        recent_outbound = (
+            db.query(SmsMessage.body)
+            .filter(
+                SmsMessage.conversation_id == conversation.id,
+                SmsMessage.tenant_id == account.tenant_id,
+                SmsMessage.direction == "outbound",
+                SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+                SmsMessage.occurred_at >= echo_cutoff,
+            )
+            .all()
+        )
+        if any(
+            " ".join(str(row.body or "").strip().split()) == normalized_inbound
+            for row in recent_outbound
+        ):
+            return True
+
+    candidates = {customer_address}
+    if not customer_address.startswith("+"):
+        candidates.add(f"+{customer_address}")
+    else:
+        candidates.add(customer_address.lstrip("+"))
+
+    recent_bulk = (
+        db.query(BulkSmsRecipient.rendered_body)
+        .join(BulkSmsCampaign, BulkSmsRecipient.campaign_id == BulkSmsCampaign.id)
+        .filter(
+            BulkSmsCampaign.tenant_id == account.tenant_id,
+            BulkSmsCampaign.sms_account_id == account.id,
+            BulkSmsRecipient.tenant_id == account.tenant_id,
+            BulkSmsRecipient.phone_e164.in_(list(candidates)),
+            BulkSmsRecipient.status == "sent",
+            BulkSmsRecipient.sent_at >= echo_cutoff,
+        )
+        .all()
+    )
+    if any(
+        " ".join(str(row.rendered_body or "").strip().split()) == normalized_inbound
+        for row in recent_bulk
+    ):
+        return True
+
+    return False
 
 async def process_inbound_webhook(
     db: Session,
@@ -55,6 +149,18 @@ async def process_inbound_webhook(
     if not norm_msg.sender:
         logger.warning("Inbound SMS rejected: Customer phone number is invalid or cannot be normalized.")
         raise HTTPException(status_code=422, detail="Customer phone number format is invalid.")
+
+    # 3a. Configurable AU mobile sender filter
+    if bool(getattr(account, "restrict_au_mobile_only", True)) and not is_allowed_au_mobile_sender(norm_msg.sender):
+        logger.warning(
+            "Inbound SMS ignored by AU mobile filter for account_id=%s tenant_id=%s.",
+            account.id,
+            account.tenant_id,
+        )
+        return {
+            "status": "ignored",
+            "reason": "invalid_sender_prefix",
+        }
 
     # 3b. Self-sender loop protection (ignore inbound messages from our own tenant SMS lines)
     own_addresses = set()
@@ -118,6 +224,31 @@ async def process_inbound_webhook(
         SmsConversation.sms_account_id == account.id,
         SmsConversation.customer_address == customer_address
     ).first()
+
+    # 5a. 300-second outbound echo suppression (against SmsMessage + BulkSmsRecipient)
+    now_utc = datetime.now(timezone.utc)
+    if _is_outbound_echo(
+        db,
+        account=account,
+        conversation=conversation,
+        customer_address=customer_address,
+        inbound_body=norm_msg.body,
+        now_utc=now_utc,
+    ):
+        db.rollback()
+        logger.warning(
+            "Inbound SMS ignored as outbound echo within %ss for account_id=%s.",
+            OUTBOUND_ECHO_WINDOW_SECONDS,
+            account.id,
+        )
+        return {
+            "status": "ignored",
+            "reason": "outbound_echo",
+        }
+
+    # 5b. Re-open soft-deleted conversation when customer sends a new inbound SMS
+    if conversation is not None and getattr(conversation, "deleted_at", None) is not None:
+        conversation.deleted_at = None
 
     is_new_conversation = False
     if not conversation:
@@ -216,6 +347,7 @@ async def process_inbound_webhook(
     # 6a. Per-account STOP / UNSTOP keyword intercept (before workflow, autoresponder, and AI)
     from .bulk_campaign_service import (
         handle_inbound_opt_out_keyword,
+        has_recent_bulk_sms_sent_to_phone,
         is_phone_opted_out,
     )
 
@@ -239,8 +371,12 @@ async def process_inbound_webhook(
         }
 
     # 6b. Update any active appointment workflow case on ETA/late/reschedule phrases (non-blocking)
+    from ..booking.appointment_workflow_service import (
+        handle_inbound_sms_for_workflow,
+        has_active_appointment_workflow_case,
+    )
+
     try:
-        from ..booking.appointment_workflow_service import handle_inbound_sms_for_workflow
         handle_inbound_sms_for_workflow(db, conversation, inbound_message)
     except Exception:
         logger.warning(
@@ -253,8 +389,40 @@ async def process_inbound_webhook(
         db, account.tenant_id, account.id, norm_msg.sender
     )
 
-    # 7. Check for First-Contact Fixed Autoresponder
+    # 6c. Arrival & active appointment workflow hard-stop
+    hard_stop_reason: Optional[str] = None
+    if _has_active_arrival_session(db, conversation.id):
+        hard_stop_reason = "active_arrival_session"
+    elif has_active_appointment_workflow_case(
+        db,
+        tenant_id=account.tenant_id,
+        conversation_id=conversation.id,
+        client_id=conversation.client_id,
+    ):
+        hard_stop_reason = "active_appointment_workflow"
+
+    if hard_stop_reason is not None:
+        db.add(
+            SmsConversationEvent(
+                tenant_id=account.tenant_id,
+                conversation_id=conversation.id,
+                type="ai_reply_skipped",
+                meta={"reason": hard_stop_reason, "message_id": inbound_message.id},
+            )
+        )
+        db.commit()
+        return {
+            "status": "success",
+            "duplicate": False,
+            "conversation_id": conversation.id,
+            "autoresponder_sent": False,
+            "ai_job_enqueued": False,
+            "skipped_reason": hard_stop_reason,
+        }
+
+    # 7. Check for First-Contact Fixed Autoresponder (cooldown_days + bulk suppression + optional delay)
     autoresponder_sent = False
+    autoresponder_scheduled = False
     if (
         account.autoresponder_enabled
         and account.autoresponder_text
@@ -262,41 +430,78 @@ async def process_inbound_webhook(
         and not getattr(conversation, "is_blocked", False)
         and not sender_opted_out
     ):
-        # Check if autoresponder has already been sent in this conversation
-        prior_autoresponder = db.query(SmsMessage).filter(
-            SmsMessage.conversation_id == conversation.id,
-            SmsMessage.author_type == "fixed_autoresponder"
-        ).first()
-        
-        if not prior_autoresponder:
-            # Enqueue autoresponder reply
-            # Replace placeholder variables if client context exists
-            reply_body = account.autoresponder_text
-            if conversation.client:
-                reply_body = reply_body.replace("{name}", conversation.client.name or "there")
-            else:
-                reply_body = reply_body.replace("{name}", "there")
-                
-            enqueue_outbound_message_transactional(
-                db=db,
-                account=account,
-                conversation=conversation,
-                body=reply_body,
-                author_type="fixed_autoresponder",
-                parent_message_id=inbound_message.id,
-                customer_turn_ref=turn_ref
-            )
-            
-            # Log event
-            event = SmsConversationEvent(
-                conversation_id=conversation.id,
-                type="autoresponder_triggered",
-                meta={"message_id": inbound_message.id}
-            )
-            db.add(event)
-            autoresponder_sent = True
+        cooldown_days = max(0, int(getattr(account, "autoresponder_cooldown_days", 30) or 0))
+        cooldown_cutoff = now_utc - timedelta(days=cooldown_days)
 
-    # 8. Check for AI Reply enqueuing (if enabled, not taken over, not blocked, and not autoresponder_only/autoresponder_sent)
+        prior_recent_customer = (
+            db.query(SmsMessage.id)
+            .filter(
+                SmsMessage.conversation_id == conversation.id,
+                SmsMessage.direction == "inbound",
+                SmsMessage.id != inbound_message.id,
+                SmsMessage.occurred_at >= cooldown_cutoff,
+            )
+            .first()
+        )
+        prior_recent_autoresponder = (
+            db.query(SmsMessage.id)
+            .filter(
+                SmsMessage.conversation_id == conversation.id,
+                SmsMessage.author_type == "fixed_autoresponder",
+                SmsMessage.occurred_at >= cooldown_cutoff,
+            )
+            .first()
+        )
+        recent_bulk_sent = has_recent_bulk_sms_sent_to_phone(
+            db,
+            account.tenant_id,
+            account.id,
+            customer_address,
+        )
+
+        if not prior_recent_customer and not prior_recent_autoresponder and not recent_bulk_sent:
+            delay_seconds = max(0, int(getattr(account, "autoresponder_delay_seconds", 0) or 0))
+            if delay_seconds > 0:
+                db.add(
+                    SmsAiJob(
+                        tenant_id=account.tenant_id,
+                        conversation_id=conversation.id,
+                        customer_turn_ref=turn_ref,
+                        job_type="first_contact_autoresponder",
+                        source_message_id=inbound_message.id,
+                        status="PENDING",
+                        created_at=now_utc,
+                        run_at=now_utc + timedelta(seconds=delay_seconds),
+                    )
+                )
+                autoresponder_scheduled = True
+            else:
+                reply_body = account.autoresponder_text
+                if conversation.client:
+                    reply_body = reply_body.replace("{name}", conversation.client.name or "there")
+                else:
+                    reply_body = reply_body.replace("{name}", "there")
+
+                enqueue_outbound_message_transactional(
+                    db=db,
+                    account=account,
+                    conversation=conversation,
+                    body=reply_body,
+                    author_type="fixed_autoresponder",
+                    parent_message_id=inbound_message.id,
+                    customer_turn_ref=turn_ref,
+                )
+
+                event = SmsConversationEvent(
+                    tenant_id=account.tenant_id,
+                    conversation_id=conversation.id,
+                    type="autoresponder_triggered",
+                    meta={"message_id": inbound_message.id},
+                )
+                db.add(event)
+                autoresponder_sent = True
+
+    # 8. Check for AI Reply enqueuing (configurable debounce bounds, burst cancel)
     ai_job_enqueued = False
     if (
         account.ai_enabled
@@ -305,21 +510,33 @@ async def process_inbound_webhook(
         and getattr(conversation, "ai_enabled", True)
         and not getattr(conversation, "is_blocked", False)
         and not autoresponder_sent
+        and not autoresponder_scheduled
         and not sender_opted_out
     ):
-        # Cancel any pending AI jobs for this conversation (burst debounce)
+        # Cancel any pending AI reply jobs for this conversation (burst debounce)
         db.query(SmsAiJob).filter(
             SmsAiJob.conversation_id == conversation.id,
-            SmsAiJob.status == "PENDING"
-        ).update({"status": "CANCELLED"})
-        
-        # Enqueue new AI job with 5-second debounce delay
+            SmsAiJob.job_type == "ai_reply",
+            SmsAiJob.status == "PENDING",
+        ).update({"status": "CANCELLED"}, synchronize_session=False)
+
+        debounce_min = max(0, int(getattr(account, "ai_debounce_min_seconds", 30) or 0))
+        debounce_max = max(debounce_min, int(getattr(account, "ai_debounce_max_seconds", 120) or debounce_min))
+        debounce_seconds = (
+            random.randint(debounce_min, debounce_max)
+            if debounce_max > debounce_min
+            else debounce_min
+        )
+
         ai_job = SmsAiJob(
+            tenant_id=account.tenant_id,
             conversation_id=conversation.id,
             customer_turn_ref=turn_ref,
+            job_type="ai_reply",
+            source_message_id=inbound_message.id,
             status="PENDING",
-            created_at=datetime.now(timezone.utc),
-            run_at=datetime.now(timezone.utc) + timedelta(seconds=5)
+            created_at=now_utc,
+            run_at=now_utc + timedelta(seconds=debounce_seconds),
         )
         db.add(ai_job)
         ai_job_enqueued = True
@@ -331,5 +548,6 @@ async def process_inbound_webhook(
         "duplicate": False,
         "conversation_id": conversation.id,
         "autoresponder_sent": autoresponder_sent,
+        "autoresponder_scheduled": autoresponder_scheduled,
         "ai_job_enqueued": ai_job_enqueued
     }

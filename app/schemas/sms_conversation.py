@@ -53,6 +53,11 @@ class SmsAnswerInfoRequest(BaseModel):
     knowledge: Optional[str] = None
     reply: Optional[str] = None
     auto_curate: Optional[bool] = None
+    send_reply: Optional[bool] = True
+
+
+class SmsCatchUpRequest(BaseModel):
+    sms_account_id: Optional[int] = None
 
 
 class SmsAnswerInfoResponse(BaseModel):

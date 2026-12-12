@@ -7,8 +7,11 @@ tables, while events record who performed an action and which record changed.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Iterable
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+from typing import Any, Iterable, Optional, Tuple
+import uuid
 
 from sqlalchemy.orm import Session
 
@@ -27,6 +30,7 @@ def get_scoped_conversation(
     *,
     tenant_id: int,
     conversation_id: int,
+    include_deleted: bool = False,
 ) -> SmsConversation | None:
     """Return a tenant-owned conversation with a consistent line binding.
 
@@ -35,14 +39,13 @@ def get_scoped_conversation(
     actions are allowed.
     """
 
-    conversation = (
-        db.query(SmsConversation)
-        .filter(
-            SmsConversation.id == conversation_id,
-            SmsConversation.tenant_id == tenant_id,
-        )
-        .first()
+    query = db.query(SmsConversation).filter(
+        SmsConversation.id == conversation_id,
+        SmsConversation.tenant_id == tenant_id,
     )
+    if not include_deleted:
+        query = query.filter(SmsConversation.deleted_at.is_(None))
+    conversation = query.first()
     if conversation is None or conversation.sms_account_id is None:
         return conversation
 
@@ -204,6 +207,20 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
         .all()
     )
     for message in messages:
+        raw_meta = message.ai_metadata if isinstance(message.ai_metadata, dict) else {}
+        attachments_meta = []
+        raw_attachments = raw_meta.get("attachments")
+        if isinstance(raw_attachments, list):
+            for att in raw_attachments:
+                if isinstance(att, dict):
+                    attachments_meta.append(
+                        {
+                            "content_type": att.get("content_type") or att.get("contentType"),
+                            "filename": att.get("filename") or att.get("name"),
+                            "size_bytes": att.get("size_bytes"),
+                            "media_url": f"/api/admin/sms/conversations/{conversation.id}/messages/{message.id}/media",
+                        }
+                    )
         items.append(
             {
                 "kind": "message",
@@ -213,6 +230,7 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
                 "direction": message.direction,
                 "author_type": message.author_type,
                 "status": message.status,
+                "attachments": attachments_meta if attachments_meta else None,
             }
         )
 
@@ -266,3 +284,176 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
     floor = datetime.min.replace(tzinfo=timezone.utc)
     items.sort(key=lambda item: (item.get("occurred_at") or floor, item["kind"], item["id"]))
     return items
+
+
+# ===========================================================================
+# Soft-Delete, Catch-Up & MMS Media Storage Helpers (Port 1A)
+# ===========================================================================
+
+MMS_MAX_BYTES = 5 * 1024 * 1024  # 5 MB hard limit
+DEFAULT_CATCH_UP_LOOKBACK_DAYS = 30
+
+
+def soft_delete_conversation(
+    db: Session,
+    *,
+    conversation: SmsConversation,
+    actor_id: int,
+) -> SmsConversation:
+    """Soft-delete a conversation, cancel pending AI jobs, and record audit event."""
+    now = datetime.now(timezone.utc)
+    conversation.deleted_at = now
+    cancel_pending_ai_jobs(db, conversation.id)
+    record_event(
+        db,
+        conversation_id=conversation.id,
+        event_type="conversation_soft_deleted",
+        actor_id=actor_id,
+        metadata={"deleted_at": now.isoformat()},
+    )
+    return conversation
+
+
+def list_catch_up_candidates(
+    db: Session,
+    *,
+    tenant_id: int,
+    sms_account_id: Optional[int] = None,
+) -> list[tuple[SmsConversation, SmsMessage, SmsAccount]]:
+    """Return unanswered recent conversations eligible for Catch-up, ordered oldest-first."""
+    now = datetime.now(timezone.utc)
+    query = (
+        db.query(SmsConversation, SmsAccount)
+        .join(SmsAccount, SmsAccount.id == SmsConversation.sms_account_id)
+        .filter(
+            SmsConversation.tenant_id == tenant_id,
+            SmsConversation.deleted_at.is_(None),
+            SmsConversation.is_blocked.is_(False),
+            SmsConversation.ai_enabled.is_(True),
+            SmsConversation.state == "auto-reply",
+            SmsAccount.tenant_id == tenant_id,
+            SmsAccount.is_enabled.is_(True),
+            SmsAccount.ai_enabled.is_(True),
+            SmsAccount.ai_mode == "autopilot",
+        )
+    )
+    if sms_account_id is not None:
+        query = query.filter(SmsConversation.sms_account_id == sms_account_id)
+
+    candidates: list[tuple[SmsConversation, SmsMessage, SmsAccount]] = []
+    for conv, account in query.all():
+        cutoff_days = max(1, int(getattr(account, "catchup_cutoff_days", None) or DEFAULT_CATCH_UP_LOOKBACK_DAYS))
+        cutoff = now - timedelta(days=cutoff_days)
+
+        latest_msg = (
+            db.query(SmsMessage)
+            .filter(
+                SmsMessage.conversation_id == conv.id,
+                SmsMessage.tenant_id == tenant_id,
+                SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+            )
+            .order_by(SmsMessage.occurred_at.desc(), SmsMessage.id.desc())
+            .first()
+        )
+        if latest_msg is None or latest_msg.direction != "inbound":
+            continue
+
+        msg_time = latest_msg.occurred_at or latest_msg.received_at
+        if msg_time is not None:
+            if msg_time.tzinfo is None:
+                msg_time = msg_time.replace(tzinfo=timezone.utc)
+            if msg_time < cutoff:
+                continue
+
+        candidates.append((conv, latest_msg, account))
+
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    candidates.sort(
+        key=lambda item: (
+            (item[1].occurred_at.replace(tzinfo=timezone.utc) if item[1].occurred_at and item[1].occurred_at.tzinfo is None else (item[1].occurred_at or floor)),
+            item[1].id,
+        )
+    )
+    return candidates
+
+
+def find_oldest_catch_up_candidate(
+    db: Session,
+    *,
+    tenant_id: int,
+    sms_account_id: Optional[int] = None,
+) -> Optional[tuple[SmsConversation, SmsMessage, SmsAccount]]:
+    candidates = list_catch_up_candidates(
+        db, tenant_id=tenant_id, sms_account_id=sms_account_id
+    )
+    return candidates[0] if candidates else None
+
+
+def get_mms_media_dir() -> Path:
+    """Return the configured persistent directory for validated MMS images."""
+    configured = (os.getenv("MMS_MEDIA_DIR") or "").strip()
+    if configured:
+        base = Path(configured)
+    else:
+        base = Path("data") / "mms_media"
+    base.mkdir(parents=True, exist_ok=True)
+    return base.resolve()
+
+
+def detect_mms_image_type(data: bytes) -> Optional[Tuple[str, str]]:
+    """Validate image magic bytes and return (content_type, ext) or None."""
+    if not data or len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return ("image/jpeg", "jpg")
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ("image/png", "png")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ("image/webp", "webp")
+    return None
+
+
+def validate_and_save_mms_image(data: bytes) -> dict[str, Any]:
+    """Validate MMS image size (<=5MB) and magic bytes, persist under UUID filename."""
+    if not data:
+        raise ValueError("MMS image file is empty.")
+    if len(data) > MMS_MAX_BYTES:
+        raise OverflowError("MMS image must be no larger than 5 MB.")
+    detected = detect_mms_image_type(data)
+    if detected is None:
+        raise ValueError("Unsupported MMS image format. Only JPEG, PNG, and WebP images are allowed.")
+
+    content_type, ext = detected
+    base_dir = get_mms_media_dir()
+    filename = f"{uuid.uuid4().hex}.{ext}"
+    target_path = (base_dir / filename).resolve()
+    if not target_path.is_relative_to(base_dir):
+        raise ValueError("Invalid MMS media path.")
+
+    target_path.write_bytes(data)
+    return {
+        "media_rel_path": filename,
+        "content_type": content_type,
+        "filename": filename,
+        "size_bytes": len(data),
+    }
+
+
+def resolve_mms_media_path(media_rel_path: str) -> Path:
+    """Safely resolve a stored relative MMS filename within get_mms_media_dir()."""
+    rel = (media_rel_path or "").strip()
+    if not rel or "/" in rel or "\\" in rel or ".." in rel:
+        raise ValueError("Invalid MMS media filename.")
+    base_dir = get_mms_media_dir()
+    target_path = (base_dir / rel).resolve()
+    if not target_path.is_relative_to(base_dir):
+        raise ValueError("MMS media path escapes storage root.")
+    return target_path
+
+
+def load_mms_image_bytes(media_rel_path: str) -> bytes:
+    """Read validated MMS image bytes from the persistent media directory."""
+    target_path = resolve_mms_media_path(media_rel_path)
+    if not target_path.is_file():
+        raise FileNotFoundError(f"MMS media file not found: {media_rel_path}")
+    return target_path.read_bytes()

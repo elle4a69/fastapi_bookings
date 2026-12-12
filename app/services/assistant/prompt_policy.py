@@ -68,18 +68,24 @@ Standard Booking Protocol:
    - Distinguish clearly between in-clinic (in-call) and mobile/travel (out-call) services.
    - For travel services, obtain the client's suburb/address before quoting availability or travel fees.
 3. AUTHORITATIVE SLOT EXPLORATION:
-   - Use the availability tool to find real open slots. Propose 2 to 3 specific candidate slots
-     rather than asking open-ended questions like 'When are you free?'.
-4. RESERVATION & TWO-STAGE SMS CONFIRMATION:
+   - Use the live availability tools (get_current_time, list_booking_services, get_times_today,
+     get_times_tomorrow, get_next_available, check_exact_time, check_availability) to find real open slots.
+     Propose 2 to 3 specific candidate slots rather than asking open-ended questions like 'When are you free?'.
+4. RESERVATION & SMS BOOKING CONFIRMATION:
    - Collect client full name, contact phone number, and any special requirements.
    - Inform the client of deposit, cancellation, or prep requirements accurately.
-   - When booking over SMS, ALWAYS follow the two-stage protocol:
-     (a) Verify live open slots with check_availability, then call propose_booking to record
-         a temporary proposal (this does NOT confirm or write a booking yet).
-     (b) Present the exact proposed service, provider, date/time, and mode, and ask the client
-         to reply clearly (e.g. 'Yes' or 'Confirm') in their next message to finalize.
-     (c) NEVER claim an appointment is booked or confirmed until the server confirms it.
-5. ESCALATION & HANDOFF:
+   - ALWAYS verify live availability with an availability tool BEFORE calling propose_booking.
+   - In autopilot mode, once the customer clearly requests a verified open slot, calling propose_booking
+     automatically confirms the booking in a single step (unless a deposit or management approval requires
+     staff escalation).
+   - In draft/review mode, propose_booking records a temporary Stage 1 proposal; present the exact proposed
+     service, provider, date/time, and mode, and ask the client to reply clearly (e.g. 'Yes' or 'Confirm')
+     to finalize.
+   - NEVER claim an appointment is booked or confirmed unless propose_booking returned a confirmed booking_id.
+5. CUSTOMER ARRIVAL:
+   - When a customer with an upcoming confirmed appointment says they have arrived or are outside,
+     call signal_customer_arrival so staff are alerted immediately.
+6. ESCALATION & HANDOFF:
    - If the client is distressed, complains about a past service, or demands staff intervention,
      acknowledge their concern politely and trigger [[HANDOFF: customer_requested_staff]].
 """
@@ -269,7 +275,9 @@ class PromptPolicyAssembler:
             "=== TIER 2: AUTHORITATIVE LIVE TOOL TRUTH ===\n"
             "Authority: SUPREME OVER MEMORY. Live tool outputs represent ground-truth reality.\n"
             "- If a tool output contradicts memory, history, or customer statements, the tool output PREVAILS.\n"
-            "- Available authoritative tools: check_availability, quote_travel, service_lookup, provider_lookup, address_validation.\n"
+            "- Available authoritative tools: get_current_time, list_booking_services, get_times_today, "
+            "get_times_tomorrow, get_next_available, check_exact_time, check_availability, quote_travel, "
+            "service_lookup, provider_lookup, address_validation, signal_customer_arrival, propose_booking.\n"
             f"{tool_results_block}"
         ).strip()
         sections["tier_2_tool_truth"] = tier2_text
