@@ -25,6 +25,10 @@ from ...models.business_assistant import (
 logger = logging.getLogger(__name__)
 
 
+class CCCBridgeError(RuntimeError):
+    """Raised when an upstream Codex Control Centre HTTP call fails."""
+
+
 class CCCBridgeService:
     """Autonomous bridge between SupportTicket persistence and Codex Control Centre."""
 
@@ -81,19 +85,27 @@ class CCCBridgeService:
                     json=thread_payload,
                     headers=self._headers(),
                 )
-                if res.status_code < 400:
-                    data = res.json()
-                    thread_id = str(data.get("id") or thread_id)
-                else:
-                    logger.warning(
-                        "CCC thread creation returned %s: %s; falling back to thread_id %s",
-                        res.status_code,
-                        res.text,
-                        thread_id,
-                    )
             except Exception as exc:
-                logger.error("Failed to connect to CCC /codex/threads: %s", exc)
-                # Keep thread_id as fallback
+                logger.exception("Failed to connect to CCC /codex/threads for ticket %s", ticket.id)
+                raise CCCBridgeError(f"Failed to connect to CCC /codex/threads: {exc}") from exc
+
+            if not (200 <= res.status_code < 300):
+                logger.error(
+                    "CCC /codex/threads returned HTTP %s for ticket %s: %s",
+                    res.status_code,
+                    ticket.id,
+                    res.text,
+                )
+                raise CCCBridgeError(
+                    f"CCC /codex/threads failed with HTTP {res.status_code}"
+                )
+
+            try:
+                data = res.json()
+            except Exception as exc:
+                logger.exception("Invalid JSON response from CCC /codex/threads for ticket %s", ticket.id)
+                raise CCCBridgeError(f"Invalid JSON response from CCC /codex/threads: {exc}") from exc
+            thread_id = str(data.get("id") or thread_id)
 
         # 2. Build detailed remediation prompt
         prompt_lines = [
@@ -138,17 +150,27 @@ class CCCBridgeService:
                     json=turn_payload,
                     headers=self._headers(),
                 )
-                if res.status_code < 400:
-                    turn_data = res.json()
-                    turn_id = turn_data.get("turn_id")
-                else:
-                    logger.warning(
-                        "CCC /codex/turns/start returned %s: %s",
-                        res.status_code,
-                        res.text,
-                    )
             except Exception as exc:
-                logger.error("Failed to start turn in CCC: %s", exc)
+                logger.exception("Failed to start turn in CCC for ticket %s", ticket.id)
+                raise CCCBridgeError(f"Failed to connect to CCC /codex/turns/start: {exc}") from exc
+
+            if not (200 <= res.status_code < 300):
+                logger.error(
+                    "CCC /codex/turns/start returned HTTP %s for ticket %s: %s",
+                    res.status_code,
+                    ticket.id,
+                    res.text,
+                )
+                raise CCCBridgeError(
+                    f"CCC /codex/turns/start failed with HTTP {res.status_code}"
+                )
+
+            try:
+                turn_data = res.json()
+            except Exception as exc:
+                logger.exception("Invalid JSON response from CCC /codex/turns/start for ticket %s", ticket.id)
+                raise CCCBridgeError(f"Invalid JSON response from CCC /codex/turns/start: {exc}") from exc
+            turn_id = turn_data.get("turn_id")
 
         # 4. Update ticket and persist milestone event
         ticket.status = "in_progress"
@@ -207,12 +229,26 @@ class CCCBridgeService:
         async with httpx.AsyncClient(timeout=15.0) as client:
             try:
                 res = await client.post(steer_url, json=payload, headers=self._headers())
-                if res.status_code >= 400:
-                    logger.warning("CCC steer endpoint returned %s: %s", res.status_code, res.text)
-                else:
-                    ccc_res_data = res.json()
             except Exception as exc:
-                logger.error("Failed to connect to CCC /codex/turns/steer: %s", exc)
+                logger.exception("Failed to connect to CCC /codex/turns/steer for ticket %s", ticket.id)
+                raise CCCBridgeError(f"Failed to connect to CCC /codex/turns/steer: {exc}") from exc
+
+            if not (200 <= res.status_code < 300):
+                logger.error(
+                    "CCC /codex/turns/steer returned HTTP %s for ticket %s: %s",
+                    res.status_code,
+                    ticket.id,
+                    res.text,
+                )
+                raise CCCBridgeError(
+                    f"CCC /codex/turns/steer failed with HTTP {res.status_code}"
+                )
+
+            try:
+                ccc_res_data = res.json()
+            except Exception as exc:
+                logger.exception("Invalid JSON response from CCC /codex/turns/steer for ticket %s", ticket.id)
+                raise CCCBridgeError(f"Invalid JSON response from CCC /codex/turns/steer: {exc}") from exc
 
         # Record steering milestone
         event = SupportTicketEvent(

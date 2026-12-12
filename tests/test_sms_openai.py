@@ -323,6 +323,15 @@ def test_openai_fallback_missing_key(db_session, setup_openai_test_data):
         assert ai_msg is None
         db_session.refresh(conv)
         assert conv.state == "needs-review"
+        fail_event = (
+            db_session.query(SmsConversationEvent)
+            .filter(
+                SmsConversationEvent.conversation_id == conv.id,
+                SmsConversationEvent.type == "ai_orchestration_failed",
+            )
+            .first()
+        )
+        assert fail_event is not None
 
 def test_openai_fallback_http_error(db_session, setup_openai_test_data):
     data = setup_openai_test_data
@@ -371,6 +380,15 @@ def test_openai_fallback_http_error(db_session, setup_openai_test_data):
         assert ai_msg is None
         db_session.refresh(conv)
         assert conv.state == "needs-review"
+        fail_event = (
+            db_session.query(SmsConversationEvent)
+            .filter(
+                SmsConversationEvent.conversation_id == conv.id,
+                SmsConversationEvent.type == "ai_orchestration_failed",
+            )
+            .first()
+        )
+        assert fail_event is not None
 
 def test_openai_fallback_timeout(db_session, setup_openai_test_data):
     data = setup_openai_test_data
@@ -419,3 +437,64 @@ def test_openai_fallback_timeout(db_session, setup_openai_test_data):
         assert ai_msg is None
         db_session.refresh(conv)
         assert conv.state == "needs-review"
+        fail_event = (
+            db_session.query(SmsConversationEvent)
+            .filter(
+                SmsConversationEvent.conversation_id == conv.id,
+                SmsConversationEvent.type == "ai_orchestration_failed",
+            )
+            .first()
+        )
+        assert fail_event is not None
+
+
+def test_process_pending_sms_ai_jobs_marks_failed_on_orchestration_failure(
+    db_session, setup_openai_test_data
+):
+    from app.services.sms.ai_orchestrator import process_pending_sms_ai_jobs
+
+    data = setup_openai_test_data
+    account = data["account"]
+    conv = data["conversation"]
+
+    msg_current = SmsMessage(
+        tenant_id=conv.tenant_id,
+        provider_id=conv.provider_id,
+        sms_account_id=account.id,
+        conversation_id=conv.id,
+        body="Hello, what are your hours?",
+        direction="inbound",
+        author_type="customer",
+        status="received",
+        customer_turn_ref="turn-job-fail-test",
+        occurred_at=datetime.now(timezone.utc),
+        received_at=datetime.now(timezone.utc),
+    )
+    db_session.add(msg_current)
+    job = SmsAiJob(
+        conversation_id=conv.id,
+        customer_turn_ref="turn-job-fail-test",
+        status="PENDING",
+        run_at=datetime.now(timezone.utc) - timedelta(seconds=5),
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    with patch("app.core.config.settings.OPENAI_API_KEY", None), patch.dict(os.environ, {}, clear=True):
+        import asyncio
+        asyncio.run(process_pending_sms_ai_jobs(db_session))
+
+    db_session.refresh(job)
+    db_session.refresh(conv)
+    assert job.status == "FAILED"
+    assert conv.state == "needs-review"
+    ai_msg = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == conv.id,
+            SmsMessage.author_type == "ai",
+            SmsMessage.customer_turn_ref == "turn-job-fail-test",
+        )
+        .first()
+    )
+    assert ai_msg is None

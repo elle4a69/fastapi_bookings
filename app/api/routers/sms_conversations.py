@@ -820,33 +820,11 @@ async def simulate_inbound(
                 )
                 db.commit()
         except Exception as e:
-            logger.warning(
-                "LangGraph simulation turn execution failed (%s); running local rules fallback",
-                e,
-            )
-            try:
-                from ...services.sms.ai_orchestrator import run_local_rules_engine
-
-                reply_text = run_local_rules_engine(db, account, conv, message_text)
-                if reply_text:
-                    status_val = (
-                        "queued" if account.ai_mode == "autopilot" else "draft"
-                    )
-                    enqueue_outbound_message_transactional(
-                        db=db,
-                        account=account,
-                        conversation=conv,
-                        body=reply_text,
-                        author_type="ai",
-                        status=status_val,
-                        parent_message_id=inbound_msg.id,
-                        customer_turn_ref=turn_ref,
-                    )
-                    db.commit()
-            except Exception as ex:
-                logger.warning(
-                    "Local rules fallback also encountered an error: %s", ex
-                )
+            logger.exception("LangGraph simulation turn execution failed")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Dialogue turn execution failed: {e}",
+            ) from e
 
     return {
         "status": "success",

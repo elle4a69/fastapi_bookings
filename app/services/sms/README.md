@@ -12,7 +12,7 @@ The SMS Assistant module owns:
 - Secured Chatwoot webhook ingress accepting header-first authentication (`X-Chatwoot-Token`, `Authorization`, `X-Chatwoot-Signature`) and secret-free callback URLs.
 - Customer burst turn consolidation and debounce scheduling.
 - Review-first and safety-gated AI reply generation with tenant, provider, and SMS-account prompt/context isolation.
-- A fail-closed local fallback that can use approved static knowledge but cannot create, cancel, or reschedule bookings.
+- Fail-closed AI orchestration: when `OPENAI_API_KEY` is missing or OpenAI / `AssistantRuntimeService` fails, conversations transition to `needs-review`, an `ai_orchestration_failed` audit event is recorded, `SmsAiJob` is marked `FAILED`, and no `author_type="ai"` message is enqueued.
 - Bi-directional synchronization with Chatwoot omnichannel inboxes.
 - Human takeover state management (`auto-reply` vs `human-takeover`).
 - Contactless self-arrival check-in chime and continuous background arrival alert chime worker (`start_arrival_alert_worker_loop`, polling every 60s).
@@ -40,8 +40,8 @@ flowchart TD
         Orchestrator -->|Burst Consolidate| History["Group by customer_turn_ref"]
         History --> Decision{"OpenAI Available?"}
         Decision -->|Yes| OpenAIReply["OpenAI Reply Generation"]
-        Decision -->|No / Timeout| LocalRules["Approved Static Knowledge or Handoff"]
-        OpenAIReply & LocalRules --> SafetyGate["Draft / Autopilot Safety Gate"]
+        Decision -->|No / Timeout| FailClosed["Set state='needs-review' & Log ai_orchestration_failed"]
+        OpenAIReply --> SafetyGate["Draft / Autopilot Safety Gate"]
         SafetyGate --> OutboundMsg["enqueue_outbound_message_transactional()"]
     end
 
@@ -60,7 +60,7 @@ flowchart TD
 ```
 
 ### Key Files (16 Python modules + `transports/`)
-- [ai_orchestrator.py](file:///F:/Projects/fastapi_bookings/app/services/sms/ai_orchestrator.py): Burst turn aggregation, account-safe prompt composition, review/autopilot gating, and fail-closed static-knowledge fallback.
+- [ai_orchestrator.py](file:///F:/Projects/fastapi_bookings/app/services/sms/ai_orchestrator.py): Burst turn aggregation, account-safe prompt composition, review/autopilot gating, and fail-closed `needs-review` / `SmsAiJob.status="FAILED"` handling on LLM errors.
 - [arrival_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_service.py): Self-service lobby arrival token creation, arrival check-in, repeating staff chime alerts (`process_repeated_arrival_alerts`), and continuous 60-second background runner (`start_arrival_alert_worker_loop`) wired into lifespan.
 - [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
 - [bootcamp.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp.py): Isolated storage, calibrated traits, personas, and orchestration primitives (`BootcampRunner`) for SMS Bootcamp.
@@ -133,7 +133,7 @@ Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_booking
 1. Prompt assembly begins with immutable safety rules, then selects at most one tenant-global prompt and one provider persona. The bound account's `line_prompt` is the provider-persona fallback, not an additional cross-line layer.
 2. Approved shared knowledge must be tenant-wide and account-neutral. Provider knowledge may be provider-wide or bound to the current SMS account; entries for another account are excluded.
 3. Only sent inbound/outbound history from the same tenant, provider, account, and conversation is supplied as factual context. Drafts, discarded messages, failed messages, notes, and tool output are excluded.
-4. Dynamic requests (including availability, booking, cancellation, current prices/dates/times, links, and payments) become drafts or enter `needs-review`; the local fallback never performs booking actions.
+4. Dynamic requests (including availability, booking, cancellation, current prices/dates/times, links, and payments) become drafts or enter `needs-review`. Missing credentials or upstream LLM failures fail closed to `needs-review` with an `ai_orchestration_failed` event and `SmsAiJob.status = "FAILED"` without sending any synthetic fallback reply.
 5. Autopilot is allowed only for non-dynamic replies when the tenant line and conversation controls permit it. Blocked, escalated, resolved, review, paused, or taken-over conversations cannot produce automatic sends.
 
 ### 4.3 Lobby Arrival Chime & Recurring Alerts
@@ -1221,7 +1221,7 @@ flowchart TD
     subgraph ChannelNeutralAI["Channel-Neutral AI Orchestration"]
         Worker["ai_orchestrator.py\nprocess_pending_sms_ai_jobs()"] --> QueryJob["Query SmsAiJob (run_at <= now)"]
         QueryJob --> ResolveBinding["Resolve SmsChatwootBinding\nfor (tenant_id, provider_id)"]
-        ResolveBinding --> ExecRuntime["AssistantRuntimeService.execute_turn()\nor Safe Local Fallback"]
+        ResolveBinding --> ExecRuntime["AssistantRuntimeService.execute_turn()\n(Fail-Closed to needs-review on error)"]
         ExecRuntime --> QueueOutbox["enqueue_outbound_message_transactional()\n(queued in sms_outbound_jobs)"]
     end
 

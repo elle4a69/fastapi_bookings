@@ -195,7 +195,7 @@ def test_scoped_reset_and_schedule_endpoints(client: TestClient, db_session: Ses
         json=reset_payload,
         headers={"X-Tenant": "tenant-a"}
     )
-    assert response.status_code == 200
+    assert response.status_code == 501
 
     # 2. Test admin schedule tenant validation (cross-tenant creation should raise 403)
     workday_payload = {

@@ -98,6 +98,7 @@ from ...services.business_assistant import (
     RolloutStage,
     ccc_bridge_service,
 )
+from ...services.business_assistant.ccc_bridge_service import CCCBridgeError
 from ...models.business_assistant import SupportTicket
 
 router = APIRouter(prefix="/business-assistant", tags=["Business Assistant"])
@@ -731,6 +732,13 @@ async def dispatch_ticket_ccc(
 
     try:
         res = await ccc_bridge_service.dispatch_ticket(ticket_id=ticket.id, db=db)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CCCBridgeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to dispatch ticket to CCC: {exc}",
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -778,6 +786,11 @@ async def steer_ticket_turn(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except CCCBridgeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to steer CCC turn: {exc}",
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

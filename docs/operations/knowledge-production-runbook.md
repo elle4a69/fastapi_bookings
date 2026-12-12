@@ -22,7 +22,7 @@ The FastAPI Bookings production system deploys a decoupled, fault-tolerant topol
 ### Network Isolation (Section 26)
 - All database, cache, and graph engine containers (`postgres`, `redis`, `neo4j`) reside exclusively on the private internal Docker bridge network: `fastapi_bookings_internal`.
 - **Zero public host port bindings**: Ports 5432, 6379, 7474, and 7687 are never exposed to the public internet or external host interfaces.
-- The `web` service binds to `127.0.0.1:8000` to receive requests strictly through the reverse proxy / TLS termination layer.
+- The `web` service binds to `127.0.0.1:7080` to receive requests strictly through the reverse proxy / TLS termination layer.
 
 ---
 
@@ -73,7 +73,7 @@ python -m app.services.knowledge.projection_worker
 ### Granular Readiness Probe: `/api/v1/diagnostics/readiness`
 The platform exposes a consolidated, granular health check verifying every backing dependency:
 ```bash
-curl -s http://127.0.0.1:8000/api/v1/diagnostics/readiness
+curl -s http://127.0.0.1:7080/api/v1/diagnostics/readiness
 ```
 
 **Response Format:**
@@ -359,7 +359,7 @@ Before any release or cutover to production, the Release Engineer must sign off 
   *Requirement:* Current revision matches migration head.
 - [ ] **5. Readiness Endpoint Verified**:
   ```bash
-  curl -s http://127.0.0.1:8000/api/v1/diagnostics/readiness
+  curl -s http://127.0.0.1:7080/api/v1/diagnostics/readiness
   ```
   *Requirement:* Returns `200 OK` with `"status": "healthy"`.
 

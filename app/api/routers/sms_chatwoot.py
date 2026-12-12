@@ -25,7 +25,7 @@ router = APIRouter(prefix="/sms/chatwoot", tags=["sms-chatwoot"])
 
 def to_response(binding: SmsChatwootBinding, request: Optional[Request] = None) -> SmsChatwootBindingResponse:
     """Helper to convert SmsChatwootBinding to Response schema, masking the API token."""
-    base = "http://localhost:8000"
+    base = "http://localhost:7080"
     if request:
         base = str(request.base_url).rstrip("/")
         

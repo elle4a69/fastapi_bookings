@@ -57,15 +57,15 @@ graph TD
 - [identity.py](file:///F:/Projects/fastapi_bookings/app/api/routers/identity.py): Logto identity exchange (`POST /api/identity/exchange`), Logto link alias (`POST /api/identity/logto/link`), caller identity mapping (`GET /api/identity/me`), organization directory (`GET /api/identity/organizations`), and webhook intake (`POST /api/identity/webhook`).
 - [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router gated by `require_platform_owner` (`POST /api/tenants`, suspend/reactivate, owner invitations, IDOR-safe inspection, and `CHATWOOT_AUTO_PROVISION` hook).
 - [tenant_modules.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenant_modules.py): Tenant modules and authoritative entitlements router (`GET /api/admin/tenant/modules`, module toggling, platform-owner tier updates).
-- [platform_billing.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_billing.py): Tenant subscription overview, hosted billing portal sessions, metered usage reporting, and platform operator billing console (overview, diagnostics, inbox/retry, grants, reconciliation).
+- [platform_billing.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_billing.py): Tenant subscription overview, hosted billing portal sessions (fail-closed `502` on Stripe failure with no silent fallback; `FLEXPRICE_SANDBOX_PORTAL_URL` gated strictly to non-production when Stripe is unset), metered usage reporting, and platform operator billing console (overview, diagnostics, inbox/retry, grants, reconciliation).
 - [flexprice_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/flexprice_webhooks.py): Flexprice billing webhook receiver (`POST /api/webhooks/flexprice`) with HMAC-SHA256 verification, SHA-256 payload digest audit trail, and idempotent deduplication.
 - [platform_health.py](file:///F:/Projects/fastapi_bookings/app/api/routers/platform_health.py): Platform deep readiness probe (`GET /api/platform/health/readiness` and `/health/ready`) with PostgreSQL, Redis, Logto, and Flexprice checks and fail-closed HTTP 503 semantics.
 - [audit.py](file:///F:/Projects/fastapi_bookings/app/api/routers/audit.py): Tenant-scoped administrative audit log inspection routes.
 - [general_systems.py](file:///F:/Projects/fastapi_bookings/app/api/routers/general_systems.py): Tenant-scoped plugin state toggles (`GET/POST/PUT /api/admin/plugin-states` resolved via `get_current_tenant` for platform-owner safety), GDPR consent routes, and platform owner Chatwoot governance links.
 - [system.py](file:///F:/Projects/fastapi_bookings/app/api/routers/system.py): System administration, live dependency latency health endpoint (`GET /api/admin/system/health`), and cleanup routes.
-- [diagnostics.py](file:///F:/Projects/fastapi_bookings/app/api/routers/diagnostics.py): System diagnostics, granular readiness, telemetry status, and projection metrics routes.
+- [diagnostics.py](file:///F:/Projects/fastapi_bookings/app/api/routers/diagnostics.py): System diagnostics, granular readiness, telemetry status, and projection metrics routes (`GET /*/metrics` fails closed with HTTP `503` and `metrics: null` on DB query errors).
 - [operator_controls.py](file:///F:/Projects/fastapi_bookings/app/api/routers/operator_controls.py): Admin and operator controls for voice assistant settings, model/voice allowlists, concurrency caps, and health checks.
-- [resident_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/resident_agent.py): Platform-owner-only operational health checks, deep audit/fuzzer controls, header-authenticated SSE, and bounded port-8008 Skills RAG access.
+- [resident_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/resident_agent.py): Platform-owner-only operational health checks, deep audit/fuzzer controls, header-authenticated SSE, and fail-closed bounded port-8008 Skills RAG access.
 - [admin_support_tickets.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_support_tickets.py): Platform Owner Support Ticket Review Queue and Codex Launch Bridge (`/api/admin/support-tickets`) with fail-closed `turn/start` acknowledgement semantics.
 - [support_tickets.py](file:///F:/Projects/fastapi_bookings/app/api/routers/support_tickets.py): Tenant Support Ticket Intake API (`/api/support/tickets`) with idempotency deduplication, tenant replies, internal note protection, and PII scrubbing.
 
@@ -100,7 +100,7 @@ graph TD
 - [forms.py](file:///F:/Projects/fastapi_bookings/app/api/routers/forms.py): Legacy intake form schema and submission routes.
 - [business_profile.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_profile.py): Tenant business profile configuration and geocoding routes.
 - [media.py](file:///F:/Projects/fastapi_bookings/app/api/routers/media.py): Durable tenant media upload, eligibility toggling, soft deletion, admin streaming, and public website-eligible delivery.
-- [website.py](file:///F:/Projects/fastapi_bookings/app/api/routers/website.py): Single-page website builder configuration, draft preview, publication, and public website chat routes.
+- [website.py](file:///F:/Projects/fastapi_bookings/app/api/routers/website.py): Single-page website builder configuration, draft preview, publication, and fail-closed public website chat routes (no heuristic/template LLM fallback).
 - [translations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/translations.py): Dynamic wording and localization router (`GET /api/public/translations`, `GET/PUT /api/admin/translations`).
 - [ui_config.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_config.py): Tenant UI configuration and embed customization endpoints.
 - [checkout.py](file:///F:/Projects/fastapi_bookings/app/api/routers/checkout.py): Commercial checkout totals, invoicing, tax rates, promo codes, tips, and processor config routes.
@@ -114,7 +114,7 @@ graph TD
 #### Public Booking Widget, Discovery & Client Portal
 - [public_bootstrap.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bootstrap.py): Public tenant bootstrap token and configuration endpoint.
 - [public_bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bookings.py): Public appointment intake endpoints consumed by the booking widget.
-- [public_clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_clients.py): Public client lookup, registration, and portal auth endpoints.
+- [public_clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_clients.py): Public client lookup, registration, and portal auth endpoints (`POST /password-reset/request` and `GET /terms` fail closed with HTTP `501 Not Implemented` until backed by real delivery/storage).
 - [public_entities.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_entities.py): Public read-only listing routes for services, providers, locations, categories, add-ons, and packages.
 - [public_timeline.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_timeline.py): Public provider schedule, workday, slot generation, and first-available-day endpoints.
 - [client_portal.py](file:///F:/Projects/fastapi_bookings/app/api/routers/client_portal.py): Self-service client appointment views, reschedules, cancellations, and dispute center routes.
@@ -127,16 +127,16 @@ graph TD
 - [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations.
 - [sms_bootcamp.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_bootcamp.py): SMS Assistant UI Bootcamp simulation runs and isolated settings router.
 - [sms_chatwoot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_chatwoot.py): Canonical Chatwoot mirror webhook intake, provider-scoped `SmsChatwootBinding` CRUD, token/secret masking, 1-to-1 tenant mapping, and automated provisioning trigger.
-- [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation threads, draft moderation queue, lifecycle controls, takeover toggles, and quick tools management.
+- [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation threads, draft moderation queue, lifecycle controls, takeover toggles, and quick tools management (fail-closed on AI/provider errors; no synthetic replies).
 - [sms_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_curator.py): Autonomous Knowledge Curator operations, proposal review, and memory management router.
 - [sms_settings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_settings.py): SMS assistant settings, prompt profiles, and knowledge proposal resolution routes.
 - [sms_webhooks.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_webhooks.py): Inbound webhook receiver (enforces HTTP 410 GONE containment for decommissioned direct carriers).
 - [chatwoot_agentbot.py](file:///F:/Projects/fastapi_bookings/app/api/routers/chatwoot_agentbot.py): Chatwoot AgentBot webhook integration with mirror-bound inbox de-confliction.
-- [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio 10-tier policy management, style examples, simulation sandbox, dataset importer, and evaluation suite.
+- [assistant_studio.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Assistant Studio 10-tier policy management, style examples, simulation sandbox, dataset importer, and evaluation suite (fail-closed on LLM/provider failures).
 - [assistant_studio_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/assistant_studio_curator.py): Assistant Studio curator proposal review and knowledge governance routes.
-- [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI discovery (`GET /realtime/xai-token` never returns raw `XAI_API_KEY`), knowledge rules, website proposals, diagnostics, and CCC ticket bridge.
+- [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI discovery (`GET /realtime/xai-token` never returns raw `XAI_API_KEY`), knowledge rules, website proposals, diagnostics, and fail-closed CCC ticket bridge (maps `CCCBridgeError` to HTTP `502 Bad Gateway` without mutating ticket status on upstream failure).
 - [voice.py](file:///F:/Projects/fastapi_bookings/app/api/routers/voice.py): Authenticated, tenant-scoped HTTP and WebSocket boundary for direct realtime voice engines (`GET /transport` and `GET /realtime/xai-token` require `get_current_tenant` + `get_current_staff` and never expose `XAI_API_KEY`; `POST /conversations/{id}/session` mints 2-minute HS256 `purpose="xai_ws_relay"` JWTs; `WS /realtime/xai-ws` verifies the relay JWT, active tenant, and active user before dialing xAI, closing with `1008` on failure).
-- [ui_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_agent.py): UI Agent DOM automation and stream planning router.
+- [ui_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_agent.py): UI Agent DOM automation and stream planning router (fail-closed on LLM/planner errors; no deterministic template fallbacks).
 - [deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py): Shared FastAPI dependency injection module (`get_current_tenant`, `get_current_user`, `require_role`, `require_platform_owner`, `get_current_tenant_user`, `get_current_client`).
 
 ---
@@ -283,6 +283,9 @@ pytest tests/test_wp0_security_contract.py tests/test_wp1_logto_identity_contrac
 
 # 10. Test Voice Relay Auth, Deactivated Account Gates & Production Secret Guards
 pytest tests/test_voice_transport_toggle.py tests/test_auth_deactivated_and_config.py -v
+
+# 11. Test Fail-Closed Diagnostics, Public Clients, CCC Bridge & Billing Portal Contracts (WP5-B)
+pytest tests/test_wp5_fail_closed.py tests/test_ccc_bridge.py tests/test_audit_fixes.py tests/test_wp4_ux_api_contract.py -v
 ```
 
 ---

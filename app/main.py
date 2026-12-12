@@ -349,7 +349,7 @@ class PublicRouteRateLimitMiddleware(SlowAPIMiddleware):
 
 servers = [
     {"url": "https://bookopenapi-backend-208926050296.us-central1.run.app", "description": "Production Deployed Server"},
-    {"url": "http://localhost:8000", "description": "Local Backend (FastAPI)"},
+    {"url": "http://localhost:7080", "description": "Local Backend (FastAPI)"},
     {"url": "http://localhost:7070", "description": "Local Frontend Dev Server (Vite)"},
 ]
 

@@ -74,7 +74,7 @@ FastAPI Bookings employs a shared-database, tenant-column partitioned architectu
 ### 2.1 Subdomain Resolution Strategy
 Every inbound HTTP request undergoes tenant scoping before routing:
 1. **Hostname Subdomain Inspection**:
-   - For local development: `[subdomain].localhost` is extracted directly (e.g. `simplydemo.localhost:8000`).
+   - For local development: `[subdomain].localhost` is extracted directly (e.g. `simplydemo.localhost:7080`).
    - For deployed environments: The first label of a qualified 3+ label hostname is extracted (e.g. `simplydemo.bookopenapi.com`). Platform domains (such as `.run.app` or bare `localhost`) are excluded.
 2. **Proxy Fallback**:
    - For internal tests, API tests, and developer scripts where custom hostnames are impractical, the dependency inspects the `X-Tenant` header or the `tenant` query parameter.
@@ -348,7 +348,7 @@ Platform owners navigate directly to the Chatwoot SuperAdmin console and the ten
 
 **Location:** [`app/api/deps.py`](file:///F:/Projects/fastapi_bookings/app/api/deps.py)
 
-Developers use `tenant.localhost:8000` and `tenant.localhost:7070` without DNS or hosts-file changes. Port stripping ensures `clinic.localhost:8000` and `clinic.localhost` both resolve to `clinic`. Fallback to `X-Tenant` header supports API clients and test fixtures. Unknown subdomains → HTTP 404; mismatch between host and header → HTTP 400.
+Developers use `tenant.localhost:7080` and `tenant.localhost:7070` without DNS or hosts-file changes. Port stripping ensures `clinic.localhost:7080` and `clinic.localhost` both resolve to `clinic`. Fallback to `X-Tenant` header supports API clients and test fixtures. Unknown subdomains → HTTP 404; mismatch between host and header → HTTP 400.
 
 ---
 

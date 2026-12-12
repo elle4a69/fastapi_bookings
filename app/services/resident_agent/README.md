@@ -59,6 +59,11 @@ app/services/resident_agent/
 2. `stress_fuzzer.py` (`ConcurrencyStressFuzzer`) generates concurrent coroutines targeting the exact same provider slot simultaneously.
 3. Verifies that exactly one transaction succeeds while the rest are caught by atomic constraints (100% double-booking prevention).
 
+### 3. Fail-Closed AI Advisory (`POST /api/admin/resident-agent/advisory`)
+1. `ResidentAgentEngine.provide_advisory()` gathers optional web research and bounded local skill citations, then calls GPT-4o via `AsyncOpenAI`.
+2. When `OPENAI_API_KEY` is unconfigured or the SDK is unavailable, it publishes an `error` event (`title="Advisory Failed"`) and raises `AdvisoryUnavailableError` (mapped to HTTP `503`).
+3. When the upstream OpenAI call fails, it publishes an `error` event (`title="Advisory Failed"`) and raises `AdvisoryUpstreamError` (mapped to HTTP `502`). No static template prose or hardcoded fallback recommendations are returned.
+
 ---
 
 ## Data Safety, Multi-Tenancy & PII Isolation

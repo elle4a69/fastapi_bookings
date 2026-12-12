@@ -219,6 +219,43 @@ test("streamChat parses delta events and terminal result from SSE chunks", async
   }
 });
 
+test("streamChat propagates custom SSE error detail instead of swallowing it", async () => {
+  const ssePayload =
+    'data: {"type": "error", "detail": "UI Agent error: OpenAI upstream 502"}\n\n';
+
+  const mockFetch = async () => ({
+    ok: true,
+    headers: new Headers(),
+    body: {
+      getReader: () => {
+        let sent = false;
+        return {
+          read: async () => {
+            if (!sent) {
+              sent = true;
+              return { done: false, value: new TextEncoder().encode(ssePayload) };
+            }
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    },
+  });
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = mockFetch as any;
+    await assert.rejects(
+      async () => {
+        await streamChat("/api/admin/ui-agent/chat/stream", { message: "click button" }, () => {});
+      },
+      { message: "UI Agent error: OpenAI upstream 502" },
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test("operate_app is registered in ONBOARDING_RPC_METHODS and dispatches UI automation", async () => {
   assert.ok(ONBOARDING_RPC_METHODS.includes("operate_app" as any));
 

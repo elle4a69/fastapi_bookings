@@ -74,13 +74,13 @@ flowchart TD
 ## 2. Architecture & Key Files
 
 ### Backend Stack
-- **Framework**: FastAPI (ASGI asynchronous application) serving on port `8000` (`http://localhost:8000`).
+- **Framework**: FastAPI (ASGI asynchronous application) serving on port `7080` (`http://localhost:7080`).
 - **ORM & Database**: SQLAlchemy with declarative models and connection pooling.
 - **Migrations**: Alembic with full versioned migration history (`58` revisions in `alembic/versions/`, terminating at a single unified head `14ce58b60482` via `14ce58b60482_merge_platform_owner_and_wp3_heads.py` — see `alembic/README.md`).
 - **Telemetry & Observability**: OpenTelemetry instrumentation with low-cardinality structural attributes, correlation IDs (`X-Request-ID`), and SigNoz OTLP exporter.
 
 ### Frontend Stack (`frontend/`)
-- **Framework**: React 18 with TypeScript and Vite (canonical dev server port `7070`, `http://localhost:7070`, proxying API requests to FastAPI on port `8000`).
+- **Framework**: React 18 with TypeScript and Vite (canonical dev server port `7070`, `http://localhost:7070`, proxying API requests to FastAPI on port `7080`).
 - **State & Routing**: React Router DOM, React Query / TanStack Query, and Lucide Icons.
 - **UI Components**: Modern responsive design with Tailwind CSS and atomic component architecture.
 - **Build Output**: Static assets compiled to `frontend/dist/` for edge CDN or reverse-proxy serving.
@@ -121,9 +121,9 @@ flowchart TD
    alembic upgrade head
    ```
 
-4. **Start Backend Development Server** (port `8000`):
+4. **Start Backend Development Server** (port `7080`):
    ```bash
-   uvicorn app.main:app --reload --port 8000
+   uvicorn app.main:app --reload --port 7080
    ```
 
 5. **Start Frontend Development Server** (canonical Vite dev port `7070`):
@@ -146,11 +146,11 @@ cp .env.example .env.prod
 docker compose -f docker-compose.prod.yml up -d --build
 
 # 3. Check health and readiness
-curl -f http://127.0.0.1:8000/api/v1/diagnostics/readiness
+curl -f http://127.0.0.1:7080/api/v1/diagnostics/readiness
 ```
 
 ### Production Service Roster
-- **`fastapi_bookings_web`**: 4-worker Uvicorn ASGI server binding to `127.0.0.1:8000`.
+- **`fastapi_bookings_web`**: 4-worker Uvicorn ASGI server binding to `127.0.0.1:7080`.
 - **`fastapi_bookings_curator_worker`**: Dedicated background daemon processing `LearningEvent` items.
 - **`fastapi_bookings_projection_worker`**: Dedicated background daemon projecting ledger items to Neo4j Graphiti.
 - **`fastapi_bookings_postgres_prod`**: PostgreSQL 16 + pgvector with healthcheck (`pg_isready`).
@@ -333,7 +333,7 @@ FastAPI Bookings exposes comprehensive health and readiness probes designed for 
 2. **External Observability Collector**:
    - SigNoz OTLP collector (`:4318`) is not started by default in `docker-compose.yml`; set `OTEL_SDK_DISABLED=true` in local or test environments where no collector is running.
 3. **Frontend Dev Port Alignment**:
-   - Vite runs on canonical dev port `7070` (`frontend/vite.config.ts`) and proxies `/api` to FastAPI on port `8000`. Legacy references to port `5173` should not be used.
+   - Vite runs on canonical dev port `7070` (`frontend/vite.config.ts`) and proxies `/api` to FastAPI on port `7080`. Legacy references to port `5173` should not be used.
 
 ---
 

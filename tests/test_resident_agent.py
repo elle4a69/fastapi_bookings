@@ -226,9 +226,34 @@ def test_resident_agent_execute_fix_fails_closed_without_a_real_worker(client, r
     assert "not an isolated coding worker" in exec_error
 
 
-def test_resident_agent_advisory_endpoint(client, resident_agent_admin):
-    """Verify POST /api/admin/resident-agent/advisory returns architectural recommendations."""
+def test_resident_agent_advisory_endpoint(client, resident_agent_admin, monkeypatch):
+    """Verify POST /api/admin/resident-agent/advisory returns GPT-4o advisory output."""
+    from types import SimpleNamespace
+    from app.core.config import settings
+
     _, _, headers = resident_agent_admin
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-resident-advisory")
+
+    class FakeAsyncOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        async def _create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="Use PostgreSQL FOR UPDATE SKIP LOCKED leases for SMS outbox workers."
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=42, completion_tokens=18),
+            )
+
+    monkeypatch.setattr("app.services.resident_agent.engine.AsyncOpenAI", FakeAsyncOpenAI)
+    monkeypatch.setattr("app.services.resident_agent.engine._OPENAI_AVAILABLE", True)
 
     payload = {
         "prompt": "How can we optimize SMS outbox concurrency and prevent message double-sends?",
@@ -242,10 +267,49 @@ def test_resident_agent_advisory_endpoint(client, resident_agent_admin):
     data = response.json()
     assert data["prompt"] == payload["prompt"]
     assert "advisory_markdown" in data
-    assert len(data["advisory_markdown"]) > 20
+    assert "SKIP LOCKED" in data["advisory_markdown"]
     assert "recommendations" in data
     assert isinstance(data["recommendations"], list)
-    assert len(data["recommendations"]) > 0
+
+
+def test_resident_agent_advisory_fails_closed_when_unconfigured_or_upstream_errors(
+    client, resident_agent_admin, monkeypatch
+):
+    """Advisory returns 503 when unconfigured and 502 on upstream OpenAI failure."""
+    from types import SimpleNamespace
+    from app.core.config import settings
+
+    _, _, headers = resident_agent_admin
+    payload = {
+        "prompt": "How should we harden webhook idempotency?",
+        "enable_web_research": False,
+    }
+
+    # 1. Missing OPENAI_API_KEY -> 503 + Advisory Failed event
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    res_503 = client.post("/api/admin/resident-agent/advisory", json=payload, headers=headers)
+    assert res_503.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    history = event_broker.get_recent_history(limit=5)
+    assert any(ev.get("type") == "error" and ev.get("title") == "Advisory Failed" for ev in history)
+
+    # 2. Upstream OpenAI error -> 502 + Advisory Failed event
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-resident-advisory")
+
+    class FailingAsyncOpenAI:
+        def __init__(self, *args, **kwargs):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        async def _create(self, **kwargs):
+            raise RuntimeError("OpenAI rate limit exceeded")
+
+    monkeypatch.setattr("app.services.resident_agent.engine.AsyncOpenAI", FailingAsyncOpenAI)
+    monkeypatch.setattr("app.services.resident_agent.engine._OPENAI_AVAILABLE", True)
+
+    res_502 = client.post("/api/admin/resident-agent/advisory", json=payload, headers=headers)
+    assert res_502.status_code == status.HTTP_502_BAD_GATEWAY
 
 
 @pytest.mark.asyncio

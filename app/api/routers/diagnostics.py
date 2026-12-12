@@ -4,11 +4,15 @@ These endpoints expose internal diagnostic information to admins as well as
 a public schema-limited, privacy-safe frontend telemetry ingestion endpoint.
 """
 
+import logging
 from typing import Any, Dict, Optional
 from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 from ...api.deps import get_current_admin
 from ...db.database import get_db
@@ -148,10 +152,27 @@ def get_telemetry_status(current_admin = Depends(get_current_admin)) -> Dict[str
 @router.get("/diagnostics/metrics")
 def get_diagnostics_metrics(
     db: Session = Depends(get_db),
-) -> Dict[str, Any]:
+) -> Any:
     """Expose alert metrics, error thresholds, and rollout configuration (Sections 32, 33)."""
     from ...core.config import settings
     from ...models.knowledge_projection import KnowledgeGraphProjection
+
+    rollout_mode = "graph_live" if getattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False) else (
+        "canary" if (getattr(settings, "GRAPH_CANARY_PROVIDER_IDS", []) or getattr(settings, "GRAPH_CANARY_TENANT_IDS", [])) else "fallback"
+    )
+    feature_flags = {
+        "graph_knowledge_enabled": bool(getattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False)),
+        "graph_shadow_write": bool(getattr(settings, "GRAPH_SHADOW_WRITE", False)),
+        "graph_shadow_read": bool(getattr(settings, "GRAPH_SHADOW_READ", False)),
+        "canary_provider_ids": list(getattr(settings, "GRAPH_CANARY_PROVIDER_IDS", [])),
+        "canary_tenant_ids": list(getattr(settings, "GRAPH_CANARY_TENANT_IDS", [])),
+    }
+    thresholds = {
+        "error_rate_pct_limit": 1.0,
+        "p95_latency_ms_limit": 200.0,
+        "max_projection_backlog": 500,
+        "cross_tenant_leakage_tolerance": 0,
+    }
 
     try:
         backlog = db.query(KnowledgeGraphProjection).filter(
@@ -161,29 +182,24 @@ def get_diagnostics_metrics(
             KnowledgeGraphProjection.status == "dead_letter"
         ).count()
     except Exception:
-        backlog = 0
-        dead_letters = 0
-
-    rollout_mode = "graph_live" if getattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False) else (
-        "canary" if (getattr(settings, "GRAPH_CANARY_PROVIDER_IDS", []) or getattr(settings, "GRAPH_CANARY_TENANT_IDS", [])) else "fallback"
-    )
+        logger.exception("Diagnostics database query failed while computing projection metrics")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "detail": "Diagnostics database query failed",
+                "rollout_mode": rollout_mode,
+                "feature_flags": feature_flags,
+                "thresholds": thresholds,
+                "metrics": None,
+            },
+        )
 
     return {
         "status": "healthy",
         "rollout_mode": rollout_mode,
-        "feature_flags": {
-            "graph_knowledge_enabled": bool(getattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False)),
-            "graph_shadow_write": bool(getattr(settings, "GRAPH_SHADOW_WRITE", False)),
-            "graph_shadow_read": bool(getattr(settings, "GRAPH_SHADOW_READ", False)),
-            "canary_provider_ids": list(getattr(settings, "GRAPH_CANARY_PROVIDER_IDS", [])),
-            "canary_tenant_ids": list(getattr(settings, "GRAPH_CANARY_TENANT_IDS", [])),
-        },
-        "thresholds": {
-            "error_rate_pct_limit": 1.0,
-            "p95_latency_ms_limit": 200.0,
-            "max_projection_backlog": 500,
-            "cross_tenant_leakage_tolerance": 0,
-        },
+        "feature_flags": feature_flags,
+        "thresholds": thresholds,
         "metrics": {
             "projection_backlog": backlog,
             "dead_letters": dead_letters,

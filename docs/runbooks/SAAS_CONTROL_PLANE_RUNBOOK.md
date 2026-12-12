@@ -66,7 +66,7 @@ To restore a damaged or inconsistent control plane state:
    ```
 4. **Verify Platform Readiness**:
    ```bash
-   curl -f http://127.0.0.1:8000/api/platform/health/readiness
+   curl -f http://127.0.0.1:7080/api/platform/health/readiness
    ```
 5. **Reopen Traffic**: Drain maintenance routing and restore normal ingress.
 

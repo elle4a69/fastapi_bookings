@@ -75,7 +75,7 @@ VITE_DEV_TENANT=
 
 ### Development Server & Proxy (`vite.config.ts`)
 - **Canonical Vite Dev Port**: `7070` (`strictPort: true`, `host: true`, `allowedHosts: true`).
-- **API & WebSocket Reverse Proxy**: Forwards `/api` requests (with `changeOrigin: true` and `ws: true`) to `http://localhost:8000`.
+- **API & WebSocket Reverse Proxy**: Forwards `/api` requests (with `changeOrigin: true` and `ws: true`) to `http://localhost:7080` (overridable via `VITE_API_PROXY_TARGET`).
 
 ### Build Tooling & Core Libraries
 - **Vite 5**: Blazing-fast HMR and ESM bundling.

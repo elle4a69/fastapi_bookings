@@ -57,17 +57,18 @@ export const streamChat = async (
       if (!line.startsWith("data: ")) continue;
       const rawJson = line.slice(6).trim();
       if (!rawJson) continue;
+      let ev: any;
       try {
-        const ev = JSON.parse(rawJson);
-        if (ev.type === "delta" && typeof ev.text === "string") {
-          onDelta(ev.text);
-        } else if (ev.type === "result") {
-          result = ev;
-        } else if (ev.type === "error") {
-          throw new Error(ev.detail || "UI Agent stream error");
-        }
-      } catch (err) {
-        if ((err as Error).message.includes("UI Agent stream error")) throw err;
+        ev = JSON.parse(rawJson);
+      } catch {
+        continue;
+      }
+      if (ev.type === "delta" && typeof ev.text === "string") {
+        onDelta(ev.text);
+      } else if (ev.type === "result") {
+        result = ev;
+      } else if (ev.type === "error") {
+        throw new Error(ev.detail || "UI Agent stream error");
       }
     }
   }

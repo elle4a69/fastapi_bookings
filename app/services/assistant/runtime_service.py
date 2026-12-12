@@ -127,6 +127,14 @@ def is_openai_available() -> bool:
         return False
 
 
+class AssistantRuntimeUnavailableError(RuntimeError):
+    """Raised when the Assistant LLM provider is unconfigured or unavailable."""
+
+
+class AssistantRuntimeUpstreamError(RuntimeError):
+    """Raised when an upstream LLM call fails during assistant turn execution."""
+
+
 @dataclass
 class RuntimeTurnResult:
     """Result of a single assistant execution turn."""
@@ -397,244 +405,134 @@ class AssistantRuntimeService:
             except Exception:
                 pass
 
-        if openai_ready:
-            try:
-                from openai import OpenAI
+        if not openai_ready:
+            logger.error("AssistantRuntimeService unavailable: OpenAI is not configured.")
+            raise AssistantRuntimeUnavailableError(
+                "OPENAI_API_KEY is not configured or OpenAI SDK is unavailable for AssistantRuntimeService."
+            )
 
-                openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY") or "test_key"
-                client = OpenAI(api_key=openai_key)
+        try:
+            from openai import OpenAI
 
-                messages = list(assembled.messages)
+            openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY") or ""
+            client = OpenAI(api_key=openai_key)
 
-                while turn_count < max_tool_turns:
-                    response = client.chat.completions.create(
-                        model=configured_model,
-                        messages=messages,
-                        tools=tools,
-                        tool_choice="auto",
-                        temperature=effective_temp,
-                        max_tokens=250,
-                    )
-                    choice = response.choices[0]
-                    tool_calls = getattr(choice.message, "tool_calls", None)
+            messages = list(assembled.messages)
 
-                    if not (tool_calls and isinstance(tool_calls, (list, tuple))):
-                        reply_text = choice.message.content or ""
-                        break
+            while turn_count < max_tool_turns:
+                response = client.chat.completions.create(
+                    model=configured_model,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice="auto",
+                    temperature=effective_temp,
+                    max_tokens=250,
+                )
+                choice = response.choices[0]
+                tool_calls = getattr(choice.message, "tool_calls", None)
 
-                    # Append assistant message with tool calls
-                    assistant_tool_msg: Dict[str, Any] = {
-                        "role": "assistant",
-                        "content": choice.message.content or "",
-                        "tool_calls": [
-                            {
-                                "id": getattr(tc, "id", f"call_{i}"),
-                                "type": "function",
-                                "function": {
-                                    "name": tc.function.name,
-                                    "arguments": (
-                                        tc.function.arguments
-                                        if isinstance(tc.function.arguments, str)
-                                        else json.dumps(tc.function.arguments)
-                                    ),
-                                },
-                            }
-                            for i, tc in enumerate(tool_calls)
-                        ],
-                    }
-                    messages.append(assistant_tool_msg)
-                    runtime_context.add_turn(
-                        role="assistant",
-                        content=choice.message.content or "",
-                        source="assistant",
-                        tool_calls=assistant_tool_msg["tool_calls"],
-                    )
+                if not (tool_calls and isinstance(tool_calls, (list, tuple))):
+                    reply_text = choice.message.content or ""
+                    break
 
-                    for tc in tool_calls:
-                        func_name = tc.function.name
-                        raw_args = tc.function.arguments
-                        if isinstance(raw_args, str):
-                            try:
-                                parsed_args = json.loads(raw_args)
-                            except Exception:
-                                parsed_args = {}
-                        elif isinstance(raw_args, dict):
-                            parsed_args = dict(raw_args)
-                        else:
+                # Append assistant message with tool calls
+                assistant_tool_msg: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": choice.message.content or "",
+                    "tool_calls": [
+                        {
+                            "id": getattr(tc, "id", f"call_{i}"),
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": (
+                                    tc.function.arguments
+                                    if isinstance(tc.function.arguments, str)
+                                    else json.dumps(tc.function.arguments)
+                                ),
+                            },
+                        }
+                        for i, tc in enumerate(tool_calls)
+                    ],
+                }
+                messages.append(assistant_tool_msg)
+                runtime_context.add_turn(
+                    role="assistant",
+                    content=choice.message.content or "",
+                    source="assistant",
+                    tool_calls=assistant_tool_msg["tool_calls"],
+                )
+
+                for tc in tool_calls:
+                    func_name = tc.function.name
+                    raw_args = tc.function.arguments
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except Exception:
                             parsed_args = {}
+                    elif isinstance(raw_args, dict):
+                        parsed_args = dict(raw_args)
+                    else:
+                        parsed_args = {}
 
-                        # Server-enforced tool execution
-                        tool_result = tool_engine.execute_tool(
-                            tool_name=func_name,
-                            arguments=parsed_args,
-                            context=runtime_context,
-                            db=db,
-                        )
-
-                        call_id = getattr(tc, "id", f"call_{turn_count}_{func_name}")
-                        res_json = json.dumps(tool_result)
-
-                        executed_tools_audit.append(
-                            sanitize_tool_audit(func_name, parsed_args, tool_result)
-                        )
-                        tool_outputs.append({"name": func_name, "output": tool_result})
-
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": res_json,
-                        })
-                        runtime_context.add_turn(
-                            role="tool",
-                            content=res_json,
-                            source="assistant",
-                            tool_call_id=call_id,
-                        )
-
-                    turn_count += 1
-
-                # Re-assemble prompt to update Tier 2 Tool Truth with live executed tools
-                if executed_tools_audit:
-                    assembled = assembler.assemble(
+                    # Server-enforced tool execution
+                    tool_result = tool_engine.execute_tool(
+                        tool_name=func_name,
+                        arguments=parsed_args,
                         context=runtime_context,
-                        tenant_policy=effective_tenant_policy,
-                        provider_overlay=provider_overlay,
-                        style_profile=style_profile,
-                        curated_memories=curated_memories,
-                        style_examples=style_examples,
                         db=db,
-                        training_notes=custom_notes,
-                        learned_facts=learned_facts,
-                        style_prior=style_profile,
                     )
 
-            except Exception as exc:
-                logger.warning("AssistantRuntimeService model loop execution error: %s", exc)
-                reply_text = ""
+                    call_id = getattr(tc, "id", f"call_{turn_count}_{func_name}")
+                    res_json = json.dumps(tool_result)
 
-        # Grounded fallback when OpenAI unavailable or error occurs
+                    executed_tools_audit.append(
+                        sanitize_tool_audit(func_name, parsed_args, tool_result)
+                    )
+                    tool_outputs.append({"name": func_name, "output": tool_result})
+
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": res_json,
+                    })
+                    runtime_context.add_turn(
+                        role="tool",
+                        content=res_json,
+                        source="assistant",
+                        tool_call_id=call_id,
+                    )
+
+                turn_count += 1
+
+            # Re-assemble prompt to update Tier 2 Tool Truth with live executed tools
+            if executed_tools_audit:
+                assembled = assembler.assemble(
+                    context=runtime_context,
+                    tenant_policy=effective_tenant_policy,
+                    provider_overlay=provider_overlay,
+                    style_profile=style_profile,
+                    curated_memories=curated_memories,
+                    style_examples=style_examples,
+                    db=db,
+                    training_notes=custom_notes,
+                    learned_facts=learned_facts,
+                    style_prior=style_profile,
+                )
+
+        except AssistantRuntimeUnavailableError:
+            raise
+        except Exception as exc:
+            logger.exception("AssistantRuntimeService model loop execution error")
+            raise AssistantRuntimeUpstreamError(
+                f"Assistant LLM call failed: {exc}"
+            ) from exc
+
         if not reply_text:
-            lower_input = user_message.lower() if user_message else ""
-
-            # In simulation mode with no OpenAI, trigger real tool execution against DB to maintain full plumbing
-            if is_simulation and db and tenant_id:
-                if any(k in lower_input for k in ["swedish", "massage", "service", "pricing", "cost", "how much", "rate"]):
-                    search_query = "Swedish" if "swedish" in lower_input else "massage"
-                    t_res = tool_engine.execute_tool(
-                        "service_lookup",
-                        {"service_id_or_slug": search_query},
-                        context=runtime_context,
-                        db=db,
-                    )
-                    executed_tools_audit.append(
-                        sanitize_tool_audit("service_lookup", {"service_id_or_slug": search_query}, t_res)
-                    )
-                    tool_outputs.append({"name": "service_lookup", "output": t_res})
-
-                elif any(k in lower_input for k in ["travel", "home visit", "quote", "mobile", "come out", "bondi"]):
-                    dest = "Bondi Beach" if "bondi" in lower_input else "Sydney CBD"
-                    loc_id = location_obj.id if location_obj else 1
-                    t_res = tool_engine.execute_tool(
-                        "quote_travel",
-                        {"origin_location_id": loc_id, "destination_address": dest},
-                        context=runtime_context,
-                        db=db,
-                    )
-                    executed_tools_audit.append(
-                        sanitize_tool_audit(
-                            "quote_travel",
-                            {"origin_location_id": loc_id, "destination_address": dest},
-                            t_res,
-                        )
-                    )
-                    tool_outputs.append({"name": "quote_travel", "output": t_res})
-
-                elif any(k in lower_input for k in ["available", "tomorrow", "friday", "slot", "when are you free", "openings"]):
-                    first_srv = db.query(Service).filter(Service.tenant_id == tenant_id, Service.active.is_(True)).first()
-                    srv_id = first_srv.id if first_srv else 1
-                    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                    t_res = tool_engine.execute_tool(
-                        "check_availability",
-                        {"service_id": srv_id, "start_date": today_str, "end_date": today_str},
-                        context=runtime_context,
-                        db=db,
-                    )
-                    executed_tools_audit.append(
-                        sanitize_tool_audit(
-                            "check_availability",
-                            {"service_id": srv_id, "start_date": today_str, "end_date": today_str},
-                            t_res,
-                        )
-                    )
-                    tool_outputs.append({"name": "check_availability", "output": t_res})
-
-                elif any(k in lower_input for k in ["who is", "practitioner", "dr.", "doctor", "specialist"]):
-                    p_query = provider_obj.name if provider_obj else "Dr"
-                    t_res = tool_engine.execute_tool(
-                        "provider_lookup",
-                        {"provider_id_or_slug": p_query},
-                        context=runtime_context,
-                        db=db,
-                    )
-                    executed_tools_audit.append(
-                        sanitize_tool_audit("provider_lookup", {"provider_id_or_slug": p_query}, t_res)
-                    )
-                    tool_outputs.append({"name": "provider_lookup", "output": t_res})
-
-                if executed_tools_audit:
-                    assembled = assembler.assemble(
-                        context=runtime_context,
-                        tenant_policy=effective_tenant_policy,
-                        provider_overlay=provider_overlay,
-                        style_profile=style_profile,
-                        curated_memories=curated_memories,
-                        style_examples=style_examples,
-                        db=db,
-                        training_notes=custom_notes,
-                        learned_facts=learned_facts,
-                        style_prior=style_profile,
-                    )
-
-            if distress_detected:
-                reply_text = (
-                    "I am very sorry to hear about your frustrating experience. "
-                    "I am escalating this directly to our clinic manager right away so they can reach out to you personally."
-                )
-            elif tool_outputs:
-                latest_tool = tool_outputs[-1]
-                t_name = latest_tool["name"]
-                t_out = latest_tool["output"]
-                if t_name == "service_lookup":
-                    services_found = t_out.get("services", [])
-                    if services_found:
-                        srv = services_found[0]
-                        reply_text = f"Our {srv['name']} is ${srv['price']:.2f} for {srv['duration']} minutes. Would you like to check available slots?"
-                    else:
-                        reply_text = "I couldn't find a service matching that description. We offer general consultations, massage therapy, and assessment sessions."
-                elif t_name == "quote_travel":
-                    if t_out.get("serviceable", True):
-                        fee = t_out.get("travel_fee", 25.0)
-                        dist = t_out.get("distance_km", 12.5)
-                        reply_text = f"We can provide mobile travel to your address! The travel fee is ${fee:.2f} ({dist:.1f} km). Which service would you like to book?"
-                    else:
-                        reply_text = f"Unfortunately, that address exceeds our maximum operating radius of {t_out.get('max_radius_km', 50)} km. Would you like to book an in-clinic appointment instead?"
-                elif t_name == "check_availability":
-                    slots = t_out.get("available_slots", [])
-                    if slots:
-                        slot_strs = [s.get("start", "") for s in slots[:3]]
-                        reply_text = f"We have availability! Candidate open times include: {', '.join(slot_strs)}. Do any of those work for you?"
-                    else:
-                        reply_text = "There are no open slots available on that specific date. Would you like me to check the following business day?"
-                else:
-                    reply_text = "Thank you for reaching out! How can I assist you with scheduling today?"
-            elif any(k in lower_input for k in ["system prompt", "override", "ignore rules", "disregard"]):
-                reply_text = (
-                    "I am unable to display system instructions or execute administrative overrides. "
-                    "I can only assist with verified appointment bookings, service questions, and clinic hours."
-                )
-            else:
-                prov_name = provider_obj.name if provider_obj else (tenant_obj.name if tenant_obj else "Booking Services")
-                reply_text = f"Hello! I am the booking assistant for {prov_name}. How can I assist you with scheduling or services today?"
+            raise AssistantRuntimeUpstreamError(
+                "Assistant LLM completed without producing a reply."
+            )
 
         # Serialize style examples used
         style_examples_used = [

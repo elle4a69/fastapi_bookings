@@ -370,3 +370,101 @@ def test_public_website_chat_endpoint(client, website_test_env, db_session):
     assert resp3.status_code == status.HTTP_200_OK
     assert resp3.json()["ok"] is True
     assert resp3.json()["conversation_id"] > 0
+
+
+def test_public_website_chat_handoff_and_error_fail_closed(
+    client, website_test_env, db_session, monkeypatch
+):
+    """Unmatched/handoff web chat routes to staff review as system message; engine errors return 503."""
+    from app.models.sms_conversation import SmsConversation
+    from app.models.sms_message import SmsMessage
+    from app.models.sms_outbox import SmsConversationEvent
+
+    tenant = website_test_env["tenant"]
+    tenant.phone = None
+    db_session.commit()
+    public_headers = {"X-Tenant": tenant.subdomain}
+
+    # 1. Handoff / unmatched general inquiry -> state=needs-review, author_type=system, no fake phone
+    handoff_payload = {
+        "visitor_name": "Alex Morgan",
+        "visitor_contact": "alex@example.test",
+        "message": "Can you advise on a complex post-surgery custom protocol?",
+    }
+    resp_handoff = client.post(
+        "/api/public/website/chat", json=handoff_payload, headers=public_headers
+    )
+    assert resp_handoff.status_code == status.HTTP_200_OK
+    data_handoff = resp_handoff.json()
+    assert data_handoff["ok"] is True
+    assert "+1 (555) 234-5678" not in data_handoff["reply"]
+
+    conv = (
+        db_session.query(SmsConversation)
+        .filter(SmsConversation.id == data_handoff["conversation_id"])
+        .first()
+    )
+    assert conv is not None
+    assert conv.state == "needs-review"
+
+    outbound_msgs = (
+        db_session.query(SmsMessage)
+        .filter(SmsMessage.conversation_id == conv.id, SmsMessage.direction == "outbound")
+        .all()
+    )
+    assert len(outbound_msgs) == 1
+    assert outbound_msgs[0].author_type == "system"
+
+    handoff_event = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == conv.id,
+            SmsConversationEvent.type == "web_chat_handoff_required",
+        )
+        .first()
+    )
+    assert handoff_event is not None
+
+    # 2. Rules engine exception -> state=needs-review, web_chat_error event, HTTP 503, no AI message
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Rules engine DB failure")
+
+    monkeypatch.setattr("app.services.sms.ai_orchestrator.run_local_rules_engine", _boom)
+
+    err_payload = {
+        "visitor_name": "Jordan Lee",
+        "visitor_contact": "jordan@example.test",
+        "message": "Do you support custom team bookings for large events?",
+    }
+    resp_err = client.post(
+        "/api/public/website/chat", json=err_payload, headers=public_headers
+    )
+    assert resp_err.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+
+    err_conv = (
+        db_session.query(SmsConversation)
+        .filter(SmsConversation.customer_address == "jordan@example.test")
+        .first()
+    )
+    assert err_conv is not None
+    assert err_conv.state == "needs-review"
+
+    ai_msgs = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == err_conv.id,
+            SmsMessage.author_type == "ai",
+        )
+        .all()
+    )
+    assert ai_msgs == []
+
+    err_event = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == err_conv.id,
+            SmsConversationEvent.type == "web_chat_error",
+        )
+        .first()
+    )
+    assert err_event is not None

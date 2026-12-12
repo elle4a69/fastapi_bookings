@@ -25,7 +25,7 @@ Production customer and administrative workflows have migrated to the primary fr
 mapbox/
 ├── package.json                          # Vite + React 18 + Mapbox-GL ^3.26.0 dependencies
 ├── package-lock.json                     # Pinned lockfile for reproducible builds
-├── vite.config.ts                        # Vite configuration (port 5180, strictPort, /api reverse proxy to http://localhost:8000)
+├── vite.config.ts                        # Vite configuration (port 5180, strictPort, /api reverse proxy to http://localhost:7080)
 ├── vite-env.d.ts                         # Vite client type declarations and mapbox-gl CSS module typing
 ├── vertex-ai-proxy-interceptor.js        # Optional fetch/WebSocket interceptor proxying Vertex AI requests to local proxy
 ├── tsconfig.json                         # TypeScript compiler configuration
@@ -65,13 +65,13 @@ mapbox/
 
 ### Prerequisites & Dev Server Port
 - Node.js 18+ (npm)
-- Active FastAPI Bookings backend running on port `8000` (proxied from `/api` in `vite.config.ts`)
+- Active FastAPI Bookings backend running on port `7080` (proxied from `/api` in `vite.config.ts`)
 - Canonical Mapbox Vite dev server port: `5180` (`strictPort: true`)
 
 ### Environment Variables (`mapbox/.env`)
 | Variable | Description | Default / Example |
 | :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | Base URL for FastAPI backend (leave empty to use Vite local proxy) | `http://localhost:8000` |
+| `VITE_API_BASE_URL` | Base URL for FastAPI backend (leave empty to use Vite local proxy) | `http://localhost:7080` |
 | `VITE_PUBLIC_API_KEY` | Public API key used for public bootstrap token requests | `local-public-key-change-me` |
 | `VITE_TENANT_SUBDOMAIN`| Fallback tenant subdomain on localhost when `?tenant=` query param is absent | `simplydemo` |
 | `VITE_MOCK_API` | Must remain `false` in production and live development | `false` |

@@ -256,7 +256,7 @@ class Settings(BaseSettings):
     CHATWOOT_API_ACCESS_TOKEN: str = Field("", description="Chatwoot API access token")
     CHATWOOT_PLATFORM_API_TOKEN: str = Field("", description="Chatwoot Platform API access token for account provisioning")
     CHATWOOT_PLATFORM_ACCESS_TOKEN: str = Field("", description="Chatwoot Platform API access token for account provisioning")
-    AGENT_WEBHOOK_URL: str = Field("http://localhost:8000/api/v1/chatwoot/webhook", description="Agent webhook URL to receive Chatwoot events")
+    AGENT_WEBHOOK_URL: str = Field("http://localhost:7080/api/v1/chatwoot/webhook", description="Agent webhook URL to receive Chatwoot events")
     CHATWOOT_WEBHOOK_SECRET: str = Field("", description="Chatwoot webhook secret")
     CHATWOOT_AUTO_PROVISION: bool = Field(False, description="Automatically provision Chatwoot account/inboxes on tenant creation")
 
@@ -359,6 +359,8 @@ class Settings(BaseSettings):
                 raise ValueError("FLEXPRICE_API_KEY must not be empty or 'test-flexprice-api-key' in production environment")
             if self.CODEX_CONTROL_CENTRE_TOKEN in ("", "local_secret"):
                 raise ValueError("CODEX_CONTROL_CENTRE_TOKEN must not be empty or 'local_secret' in production environment")
+            if self.FLEXPRICE_SANDBOX_PORTAL_URL and self.FLEXPRICE_SANDBOX_PORTAL_URL.strip():
+                raise ValueError("FLEXPRICE_SANDBOX_PORTAL_URL must not be set in production environment")
         return self
 
     model_config = SettingsConfigDict(

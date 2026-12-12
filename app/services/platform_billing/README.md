@@ -73,7 +73,7 @@ frontend/src/pages/admin/
 - `FLEXPRICE_API_BASE_URL` (or alias `FLEXPRICE_API_URL`): Base URL for the Flexprice billing API (defaults to `http://localhost:8085/v1` to prevent port collision with SigNoz which runs on port 8080).
 - `FLEXPRICE_API_KEY`: Secret API token used to authenticate outbound requests to Flexprice.
 - `FLEXPRICE_WEBHOOK_SECRET`: Secret key used for raw-body HMAC-SHA256 webhook signature validation.
-- `FLEXPRICE_SANDBOX_PORTAL_URL`: Optional fallback or sandbox portal URL for local development/test environments.
+- `FLEXPRICE_SANDBOX_PORTAL_URL`: Optional sandbox portal URL strictly for local non-production development/test environments when `STRIPE_SECRET_KEY` is unset (rejected at startup in `APP_ENV in ("production", "prod")`).
 
 ### Internal Dependencies
 - `app.models.tenant.Tenant`: Host tenant records.
@@ -110,7 +110,7 @@ When resolving `get_effective_entitlement(db, tenant_id, entitlement_key)`:
 
 ### 4.3 Tenant & Platform Operator Endpoints
 - **Tenant Subscription Overview** (`GET /api/billing/subscription`): Returns plan details, active status, billing cycle, past-due flag, and consumption progress across all quotas.
-- **Hosted Portal Session** (`POST /api/billing/portal-session`): Gated on tenant owner; returns short-lived hosted portal session URL.
+- **Hosted Portal Session** (`POST /api/billing/portal-session`): Gated on tenant owner; returns short-lived hosted portal session URL. When `STRIPE_SECRET_KEY` is configured and Stripe raises an error, fails closed immediately with HTTP `502 Bad Gateway` (never falls through to `FLEXPRICE_SANDBOX_PORTAL_URL` or Flexprice). `FLEXPRICE_SANDBOX_PORTAL_URL` is permitted only in non-production environments when `STRIPE_SECRET_KEY` is unset.
 - **Platform Overview** (`GET /api/admin/platform/billing/tenants`): Gated on `require_platform_owner`; returns cross-tenant health and subscription projections.
 - **Tenant Diagnostics** (`GET /api/admin/platform/billing/tenants/{tenant_id}/diagnostics`): Detailed diagnostics modal showing projections, snapshots, grants, and recent events.
 - **Event Inbox & Dead Letters** (`GET /api/admin/platform/billing/inbox`, `POST /api/admin/platform/billing/inbox/{event_id}/retry`): Inspects received webhooks and retries failed deliveries.
@@ -144,7 +144,7 @@ Run the full contract test suites across billing, entitlements, UX, and operatio
 
 ```powershell
 # Run full SaaS control plane contract and operational hardening test suite
-.venv\Scripts\python.exe -m pytest tests/test_wp0_security_contract.py tests/test_wp1_logto_identity_contract.py tests/test_wp2_flexprice_billing_contract.py tests/test_wp3_entitlements_contract.py tests/test_wp4_ux_api_contract.py tests/test_wp5_operational_hardening.py -v
+.venv\Scripts\python.exe -m pytest tests/test_wp0_security_contract.py tests/test_wp1_logto_identity_contract.py tests/test_wp2_flexprice_billing_contract.py tests/test_wp3_entitlements_contract.py tests/test_wp4_ux_api_contract.py tests/test_wp5_operational_hardening.py tests/test_wp5_fail_closed.py -v
 
 # Run operational reconciliation script smoke check
 .venv\Scripts\python.exe scripts/reconcile_saas_control_plane.py --help

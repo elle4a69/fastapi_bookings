@@ -79,6 +79,7 @@ The **UI Agent DOM Automation, Ghost Cursor & Voice Delegation Suite** provides 
 3. **DOM Snapshotting & SSE Step Generation**:
    - `AgentProvider` captures `scanPage()` containing the current route, page text, alerts, and visible interactable elements.
    - Sent to `/api/admin/ui-agent/chat/stream`, streaming deltas and concrete structured actions (`click`, `type`, `select`, `pick_date`, `navigate`).
+   - **Fail-Closed Error Propagation**: Both `/api/admin/ui-agent/chat/stream` and `/api/admin/ui-agent/chat` validate `OPENAI_API_KEY` before streaming or executing (returning HTTP `503` when unconfigured, and HTTP `502` on upstream failures for `/chat`). Mid-stream failures emit SSE `{"type": "error", "detail": ...}`, which `stream.ts` propagates unconditionally by isolating `JSON.parse` from error-event handling.
 4. **Execution & Ghost Cursor Animation**:
    - `createExecutor` smoothly scrolls elements into view, positions the Ghost Cursor, triggers the pulse ripple, sets the input values, and logs execution in the action stream console.
 5. **Observation Turn & Commentary Relay**:

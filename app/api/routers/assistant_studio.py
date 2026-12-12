@@ -50,6 +50,10 @@ from ...services.assistant import (
     default_variable_registry,
     get_assistant_tool_definitions,
 )
+from ...services.assistant.runtime_service import (
+    AssistantRuntimeUnavailableError,
+    AssistantRuntimeUpstreamError,
+)
 from ...services.assistant.prompt_policy import (
     DEFAULT_AGENT_POLICY_V1,
     IMMUTABLE_SAFETY_POLICY,
@@ -700,15 +704,26 @@ def simulate_assistant_turn(
         settings_data["system_prompt_template"] = settings.system_prompt_template
 
     # 3. Execute Turn via unified AssistantRuntimeService
-    result = AssistantRuntimeService.execute_turn(
-        db=db,
-        runtime_context=context,
-        user_message=payload.client_input,
-        settings_data=settings_data,
-        model=settings.model if settings else "gpt-4o-mini",
-        temperature=payload.temperature or 0.7,
-        is_simulation=True,
-    )
+    try:
+        result = AssistantRuntimeService.execute_turn(
+            db=db,
+            runtime_context=context,
+            user_message=payload.client_input,
+            settings_data=settings_data,
+            model=settings.model if settings else "gpt-4o-mini",
+            temperature=payload.temperature or 0.7,
+            is_simulation=True,
+        )
+    except AssistantRuntimeUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except AssistantRuntimeUpstreamError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
 
     # 4. Resolve Registered Variables for telemetry
     resolved_vars: Dict[str, Any] = {}

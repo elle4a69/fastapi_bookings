@@ -514,11 +514,14 @@ async def public_website_chat(
     sec_data = website.sections_data if website and website.sections_data else {}
     contact_sec = sec_data.get("contact", {})
     biz_hours = contact_sec.get("hours") or "Monday - Friday: 9:00 AM - 6:00 PM"
-    biz_phone = contact_sec.get("phone") or target_tenant.phone or "+1 (555) 234-5678"
+    biz_phone = contact_sec.get("phone") or target_tenant.phone or ""
     biz_address = contact_sec.get("address") or target_tenant.address or ""
     clean_text = payload.message.lower().strip()
 
+    from ...models.sms_outbox import SmsConversationEvent
+
     reply_text: str = ""
+    requires_handoff = False
 
     if any(w in clean_text for w in ["hour", "open", "close", "schedule", "when are you", "operating"]):
         reply_text = f"We are open during the following hours:\n{biz_hours}\n\nWould you like to schedule an appointment during these times?"
@@ -547,20 +550,36 @@ async def public_website_chat(
         from ...services.sms.ai_orchestrator import run_local_rules_engine
         try:
             rule_reply = run_local_rules_engine(db, sms_account, conversation, payload.message)
-            if rule_reply and "[[HANDOFF" not in rule_reply:
-                reply_text = rule_reply
         except Exception as ex:
-            logger.debug(f"Local rules engine check bypassed: {ex}")
+            logger.exception("Web chat rules engine failed for conversation %s", conversation.id)
+            conversation.state = "needs-review"
+            error_event = SmsConversationEvent(
+                conversation_id=conversation.id,
+                type="web_chat_error",
+                meta={"requires_review": True, "error_type": type(ex).__name__},
+            )
+            db.add(error_event)
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Web chat assistant is temporarily unavailable; conversation escalated for staff review.",
+            ) from ex
 
-        if not reply_text:
+        if rule_reply and "[[HANDOFF" not in rule_reply:
+            reply_text = rule_reply
+        else:
+            requires_handoff = True
+            conversation.state = "needs-review"
             v_name = payload.visitor_name or "there"
+            phone_clause = f" or call us directly at {biz_phone}" if biz_phone else ""
             reply_text = (
-                f"Hi {v_name}! 👋 Thank you for messaging {target_tenant.name}. "
-                "Our booking assistant has received your inquiry and will take care of you. "
-                f"You can also schedule an appointment online or call us directly at {biz_phone}."
+                f"Hi {v_name}! Thank you for messaging {target_tenant.name}. "
+                "Your inquiry has been routed to our team for staff review and follow-up. "
+                f"You can also schedule an appointment online{phone_clause}."
             )
 
-    # 7. Record Outbound Assistant Message
+    # 7. Record Outbound Assistant or System Handoff Acknowledgement Message
+    outbound_author_type = "system" if requires_handoff else "ai"
     outbound_msg = SmsMessage(
         tenant_id=target_tenant.id,
         provider_id=conversation.provider_id,
@@ -569,7 +588,7 @@ async def public_website_chat(
         body=reply_text,
         normalized_body=reply_text.strip().lower(),
         direction="outbound",
-        author_type="ai",
+        author_type=outbound_author_type,
         status="sent",
         parent_message_id=inbound_msg.id,
         occurred_at=datetime.now(timezone.utc),
@@ -577,11 +596,18 @@ async def public_website_chat(
     )
     db.add(outbound_msg)
 
-    from ...models.sms_outbox import SmsConversationEvent
+    if requires_handoff:
+        handoff_event = SmsConversationEvent(
+            conversation_id=conversation.id,
+            type="web_chat_handoff_required",
+            meta={"requires_review": True, "author_type": outbound_author_type},
+        )
+        db.add(handoff_event)
+
     event = SmsConversationEvent(
         conversation_id=conversation.id,
         type="web_chat_message",
-        meta={"visitor_name": payload.visitor_name, "message": payload.message, "reply": reply_text},
+        meta={"visitor_name": payload.visitor_name, "requires_handoff": requires_handoff},
     )
     db.add(event)
     db.commit()

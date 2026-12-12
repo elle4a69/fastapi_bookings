@@ -290,10 +290,36 @@ def test_policy_get_and_put_mutates_database(studio_env, db_session, client: Tes
     assert "remedial sports injuries" in db_profile.system_prompt
 
 
-def test_simulate_turn_executes_live_tool_against_db(studio_env, client: TestClient):
+def test_simulate_turn_executes_live_tool_against_db(studio_env, client: TestClient, monkeypatch):
     """POST /api/admin/assistant-studio/simulate executes real live tools against database."""
+    from unittest.mock import MagicMock
+
     env = studio_env
     headers = _auth_headers(env["tenant_a"], env["admin_a"])
+
+    tool_call_obj = MagicMock()
+    tool_call_obj.id = "call_studio_test_1"
+    tool_call_obj.type = "function"
+    tool_call_obj.function.name = "service_lookup"
+    tool_call_obj.function.arguments = json.dumps({"service_id_or_slug": "Swedish"})
+
+    mock_resp_1 = MagicMock()
+    mock_resp_1.choices = [MagicMock()]
+    mock_resp_1.choices[0].message.content = ""
+    mock_resp_1.choices[0].message.tool_calls = [tool_call_obj]
+
+    mock_resp_2 = MagicMock()
+    mock_resp_2.choices = [MagicMock()]
+    mock_resp_2.choices[0].message.content = (
+        "Our Swedish Remedial Massage is $140.00 for 60 minutes. Would you like to check available slots?"
+    )
+    mock_resp_2.choices[0].message.tool_calls = None
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = [mock_resp_1, mock_resp_2]
+
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: True)
 
     sim_payload = {
         "client_input": "How much is Swedish massage?",
@@ -323,10 +349,25 @@ def test_simulate_turn_executes_live_tool_against_db(studio_env, client: TestCli
     assert "Swedish Remedial Massage" in sections["tier_2_tool_truth"]
 
 
-def test_simulate_turn_handles_distress_modulation(studio_env, client: TestClient):
+def test_simulate_turn_handles_distress_modulation(studio_env, client: TestClient, monkeypatch):
     """POST /api/admin/assistant-studio/simulate activates situational modulation upon distress."""
+    from unittest.mock import MagicMock
+
     env = studio_env
     headers = _auth_headers(env["tenant_a"], env["admin_a"])
+
+    mock_resp = MagicMock()
+    mock_resp.choices = [MagicMock()]
+    mock_resp.choices[0].message.content = (
+        "I am very sorry to hear about your experience. Let me escalate this to our clinic manager immediately."
+    )
+    mock_resp.choices[0].message.tool_calls = None
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = mock_resp
+
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: True)
 
     sim_payload = {
         "client_input": "I am furious, this is completely unacceptable service!",
@@ -341,6 +382,36 @@ def test_simulate_turn_handles_distress_modulation(studio_env, client: TestClien
     assert data["distress_detected"] is True
     assert data["situational_modulation_active"] is True
     assert "sorry" in data["reply"].lower() or "escalat" in data["reply"].lower()
+
+
+def test_simulate_turn_fails_closed_when_unconfigured_or_upstream_errors(
+    studio_env, client: TestClient, monkeypatch
+):
+    """POST /simulate returns 503 when OpenAI is unconfigured and 502 on upstream failure."""
+    from unittest.mock import MagicMock
+
+    env = studio_env
+    headers = _auth_headers(env["tenant_a"], env["admin_a"])
+    sim_payload = {
+        "client_input": "How much is Swedish massage?",
+        "conversation_history": [],
+        "provider_id": env["prov_a"].id,
+    }
+
+    # 1. Unconfigured -> 503
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: False)
+    monkeypatch.setattr("app.services.sms.bootcamp_service._is_openai_available", lambda: False)
+    resp_503 = client.post("/api/admin/assistant-studio/simulate", json=sim_payload, headers=headers)
+    assert resp_503.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+
+    # 2. Upstream OpenAI error -> 502
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = RuntimeError("OpenAI gateway 500")
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: True)
+
+    resp_502 = client.post("/api/admin/assistant-studio/simulate", json=sim_payload, headers=headers)
+    assert resp_502.status_code == status.HTTP_502_BAD_GATEWAY
 
 
 def test_examples_crud_workflow_mutates_database(studio_env, db_session, client: TestClient):

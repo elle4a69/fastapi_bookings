@@ -1366,3 +1366,44 @@ def test_multi_tenant_isolation_ui_controls(client, setup_controls_test_data, db
     assert proposal_a.status == "pending"
     assert proposal_a.reviewed_by_user_id is None
 
+
+def test_simulate_inbound_dialogue_turn_failure_returns_502(
+    client, setup_controls_test_data, db_session, monkeypatch
+):
+    """POST /simulate-inbound fails closed with HTTP 502 when process_dialogue_turn raises."""
+    headers = setup_controls_test_data["headers"]
+    acc = setup_controls_test_data["account"]
+
+    async def _failing_dialogue_turn(*args, **kwargs):
+        raise RuntimeError("Simulated LangGraph failure")
+
+    import importlib
+
+    dialogue_graph_mod = importlib.import_module("app.engine.dialogue_graph")
+    monkeypatch.setattr(dialogue_graph_mod, "process_dialogue_turn", _failing_dialogue_turn)
+
+    sim_payload = {
+        "account_id": acc.id,
+        "sender": "61488887777",
+        "message": "Can I book a massage tomorrow?",
+        "execute_dialogue_turn": True,
+    }
+    resp = client.post(
+        "/api/admin/sms/conversations/simulate-inbound",
+        json=sim_payload,
+        headers=headers,
+    )
+    assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+
+    # Ensure no AI reply was enqueued via any silent fallback
+    ai_msgs = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.tenant_id == setup_controls_test_data["tenant"].id,
+            SmsMessage.author_type == "ai",
+        )
+        .all()
+    )
+    assert ai_msgs == []
+
+

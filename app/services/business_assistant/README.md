@@ -195,14 +195,15 @@ Bridges support tickets (`SupportTicket`) in `awaiting_engineering` to local Cod
   - Validates tenant-scoped ownership and constructs a comprehensive remediation prompt containing ticket summary, category, severity, observed behaviour, affected product area, user impact, and acceptance criteria.
   - Creates dedicated remediation thread in CCC (`POST /codex/threads`) targeting isolated worktree sandbox (`worktrees/wt-{ticket_id}`).
   - Starts autonomous remediation turn (`POST /codex/turns/start`).
-  - Transitions ticket status to `in_progress`, binds `coding_task_id`, and records `dispatched_to_ccc` audit event.
+  - **Fail-Closed Upstream Handling**: Any non-2xx HTTP status, network/client exception, or invalid JSON response from `/codex/threads` or `/codex/turns/start` raises `CCCBridgeError` before mutating `ticket.status`, `coding_task_id`, or persisting `dispatched_to_ccc`; the router maps `CCCBridgeError` to HTTP `502 Bad Gateway`.
+  - Transitions ticket status to `in_progress`, binds `coding_task_id`, and records `dispatched_to_ccc` audit event only after both upstream calls succeed.
 - **Background SSE Stream & Milestone Tracking**:
   - Connects to `/codex/events/fastapi-bookings/{thread_id}` stream.
   - Automatically records milestones: `engineering_turn_started`, `command_executed`, `file_modified`, `clarification_requested`, `engineering_turn_completed`, `engineering_error`.
   - On `turn_completed` with `completed` status, advances ticket status to `awaiting_verification`.
 - **In-Session Clarification & Natural Language Steering**:
   - When worker requests clarification or command approval (`clarification_requested`), an assistant message is injected into the active Business Assistant conversation for staff guidance.
-  - Staff / Grok voice assistant can reply or steer via `POST /api/admin/business-assistant/tickets/{ticket_id}/steer`, forwarding instructions to `POST /codex/turns/steer` and logging `engineering_steer_sent`.
+  - Staff / Grok voice assistant can reply or steer via `POST /api/admin/business-assistant/tickets/{ticket_id}/steer`, forwarding instructions to `POST /codex/turns/steer` and logging `engineering_steer_sent`. Any non-2xx or network error raises `CCCBridgeError` (mapped to HTTP `502 Bad Gateway`) before persisting `engineering_steer_sent`.
 - **UI Verification Receipts & Resolution**:
   - Frontend Ticket Cockpit triggers UI inspection actions (`verify_ui_state`).
   - `POST /api/admin/business-assistant/tickets/{ticket_id}/verify-receipt` records receipt metadata (`route`, `verified_elements`, `resolution_summary`) via `ui_verification_receipt` event and marks ticket `resolved`.

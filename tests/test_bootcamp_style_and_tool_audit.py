@@ -177,7 +177,7 @@ def test_intent_aware_style_retrieval_respects_scope_precedence(audit_test_env, 
         "provider", "tenant", "platform"
     ]
 
-def test_style_examples_reach_prompt_in_bootcamp_and_runtime(audit_test_env, db_session):
+def test_style_examples_reach_prompt_in_bootcamp_and_runtime(audit_test_env, db_session, monkeypatch):
     """Prove that approved MessageStyleExample records reach the model prompt payload.
 
     Deficiency 1 Resolved: retrieve_style_examples is called by both
@@ -222,6 +222,17 @@ def test_style_examples_reach_prompt_in_bootcamp_and_runtime(audit_test_env, db_
     assert marker_reply in assembled.system_prompt
 
     # Part B: Test AssistantRuntimeService.execute_turn
+    mock_resp = MagicMock()
+    mock_resp.choices = [MagicMock()]
+    mock_resp.choices[0].message.content = (
+        "Yes, Dr. Brooks provides specialized prenatal positioning for pregnancy sessions."
+    )
+    mock_resp.choices[0].message.tool_calls = None
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = mock_resp
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: True)
+
     runtime_context = RuntimeContext(
         tenant_id=tenant.id,
         provider_id=provider.id,
@@ -246,6 +257,45 @@ def test_style_examples_reach_prompt_in_bootcamp_and_runtime(audit_test_env, db_
     assert found_marker, "Seeded style example not found in style_examples_used"
     assert marker_query in turn_result.system_prompt
     assert marker_reply in turn_result.system_prompt
+
+
+def test_runtime_service_fails_closed_without_openai_or_on_upstream_error(
+    audit_test_env, db_session, monkeypatch
+):
+    """AssistantRuntimeService raises typed errors instead of returning synthetic fallback replies."""
+    from app.services.assistant.runtime_service import (
+        AssistantRuntimeUnavailableError,
+        AssistantRuntimeUpstreamError,
+    )
+
+    env = audit_test_env
+    runtime_context = RuntimeContext(
+        tenant_id=env["tenant"].id,
+        provider_id=env["provider"].id,
+        channel_type=ChannelType.SIMULATED.value,
+    )
+
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: False)
+    monkeypatch.setattr("app.services.sms.bootcamp_service._is_openai_available", lambda: False)
+    with pytest.raises(AssistantRuntimeUnavailableError):
+        AssistantRuntimeService.execute_turn(
+            db=db_session,
+            runtime_context=runtime_context,
+            user_message="How much is Aromatherapy Massage?",
+            is_simulation=True,
+        )
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = RuntimeError("OpenAI upstream failure")
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: True)
+    with pytest.raises(AssistantRuntimeUpstreamError):
+        AssistantRuntimeService.execute_turn(
+            db=db_session,
+            runtime_context=runtime_context,
+            user_message="How much is Aromatherapy Massage?",
+            is_simulation=True,
+        )
 
 
 # ===========================================================================

@@ -218,10 +218,19 @@ def create_billing_portal_session(
                 expires_at=datetime.fromtimestamp(session.created + 3600, tz=timezone.utc),
             )
         except Exception as stripe_err:
-            logger.warning("Stripe customer portal generation bypassed or failed: %s; falling back to sandbox or provider client", stripe_err)
+            logger.exception("Stripe customer portal session creation failed for tenant %s", tenant.id)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Billing portal provider error.",
+            ) from stripe_err
 
-    # 2. Check if a sandbox / fallback portal URL is configured for local development
-    if flexprice_client._mock_handler is None and settings.FLEXPRICE_SANDBOX_PORTAL_URL:
+    # 2. Check if a sandbox / fallback portal URL is configured for local non-production development
+    if (
+        flexprice_client._mock_handler is None
+        and not settings.STRIPE_SECRET_KEY
+        and settings.APP_ENV not in ("production", "prod")
+        and settings.FLEXPRICE_SANDBOX_PORTAL_URL
+    ):
         logger.info("Using configured FLEXPRICE_SANDBOX_PORTAL_URL for tenant %s", tenant.id)
         return PortalSessionResponse(
             portal_url=settings.FLEXPRICE_SANDBOX_PORTAL_URL,

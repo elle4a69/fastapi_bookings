@@ -15,7 +15,7 @@ export default defineConfig(({ mode }) => {
         proxy: {
           // Forward all /api calls to the FastAPI backend
           '/api': {
-            target: 'http://localhost:8000',
+            target: 'http://localhost:7080',
             changeOrigin: true,
           },
           '/api-proxy': 'http://localhost:5000',

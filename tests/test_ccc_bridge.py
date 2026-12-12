@@ -17,6 +17,7 @@ from app.models.business_assistant import (
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.business_assistant.ccc_bridge_service import (
+    CCCBridgeError,
     CCCBridgeService,
     ccc_bridge_service,
 )
@@ -471,3 +472,158 @@ def test_api_verify_receipt(client, db_session: Session):
     assert data["ticket"]["status"] == "resolved"
     assert data["event"]["event_type"] == "ui_verification_receipt"
     assert data["event"]["safe_metadata"]["route"] == "/admin/bookings"
+
+
+# ==============================================================================
+# 3. Fail-Closed Upstream CCC Error Tests (WP5-B / B-SF2)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_ccc_bridge_dispatch_fails_closed_on_threads_http_error(db_session: Session):
+    tenant, user = _create_actor(db_session, "fail-threads-http")
+    ticket = _create_ticket(db_session, tenant, user, status="awaiting_engineering")
+
+    bridge = CCCBridgeService(ccc_url="http://127.0.0.1:4500", ccc_token="test-token")
+    mock_post = AsyncMock(return_value=httpx.Response(503, text="CCC unavailable"))
+
+    with patch("httpx.AsyncClient.post", mock_post):
+        with pytest.raises(CCCBridgeError, match="/codex/threads"):
+            await bridge.dispatch_ticket(ticket.id, db_session)
+
+    db_session.refresh(ticket)
+    assert ticket.status == "awaiting_engineering"
+    assert ticket.coding_task_id is None
+    events = (
+        db_session.query(SupportTicketEvent)
+        .filter(SupportTicketEvent.ticket_id == ticket.id)
+        .all()
+    )
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_ccc_bridge_dispatch_fails_closed_on_threads_network_error(db_session: Session):
+    tenant, user = _create_actor(db_session, "fail-threads-net")
+    ticket = _create_ticket(db_session, tenant, user, status="awaiting_engineering")
+
+    bridge = CCCBridgeService(ccc_url="http://127.0.0.1:4500", ccc_token="test-token")
+    mock_post = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
+
+    with patch("httpx.AsyncClient.post", mock_post):
+        with pytest.raises(CCCBridgeError, match="/codex/threads"):
+            await bridge.dispatch_ticket(ticket.id, db_session)
+
+    db_session.refresh(ticket)
+    assert ticket.status == "awaiting_engineering"
+    assert ticket.coding_task_id is None
+
+
+@pytest.mark.asyncio
+async def test_ccc_bridge_dispatch_fails_closed_on_turns_start_error(db_session: Session):
+    tenant, user = _create_actor(db_session, "fail-turns-start")
+    ticket = _create_ticket(db_session, tenant, user, status="awaiting_engineering")
+
+    bridge = CCCBridgeService(ccc_url="http://127.0.0.1:4500", ccc_token="test-token")
+    mock_post = AsyncMock()
+
+    async def side_effect(url, **kwargs):
+        if "/codex/threads" in url:
+            return httpx.Response(200, json={"id": f"wt-{ticket.id}", "status": "created"})
+        if "/codex/turns/start" in url:
+            return httpx.Response(500, text="turn start failed")
+        return httpx.Response(404)
+
+    mock_post.side_effect = side_effect
+
+    with patch("httpx.AsyncClient.post", mock_post):
+        with pytest.raises(CCCBridgeError, match="/codex/turns/start"):
+            await bridge.dispatch_ticket(ticket.id, db_session)
+
+    db_session.refresh(ticket)
+    assert ticket.status == "awaiting_engineering"
+    assert ticket.coding_task_id is None
+    events = (
+        db_session.query(SupportTicketEvent)
+        .filter(SupportTicketEvent.ticket_id == ticket.id)
+        .all()
+    )
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_ccc_bridge_steer_fails_closed_on_http_and_network_errors(db_session: Session):
+    tenant, user = _create_actor(db_session, "fail-steer")
+    ticket = _create_ticket(
+        db_session,
+        tenant,
+        user,
+        status="in_progress",
+        coding_task_id="thread-fail-steer",
+    )
+
+    bridge = CCCBridgeService(ccc_url="http://127.0.0.1:4500", ccc_token="test-token")
+
+    # 1. Non-2xx HTTP status
+    with patch("httpx.AsyncClient.post", AsyncMock(return_value=httpx.Response(502, text="bad gateway"))):
+        with pytest.raises(CCCBridgeError, match="/codex/turns/steer"):
+            await bridge.steer_ticket(ticket.id, "Please check edge cases.", db_session)
+
+    # 2. Network exception
+    with patch("httpx.AsyncClient.post", AsyncMock(side_effect=httpx.ConnectTimeout("timed out"))):
+        with pytest.raises(CCCBridgeError, match="/codex/turns/steer"):
+            await bridge.steer_ticket(ticket.id, "Please check edge cases.", db_session)
+
+    events = (
+        db_session.query(SupportTicketEvent)
+        .filter(
+            SupportTicketEvent.ticket_id == ticket.id,
+            SupportTicketEvent.event_type == "engineering_steer_sent",
+        )
+        .all()
+    )
+    assert events == []
+
+
+def test_api_dispatch_and_steer_map_ccc_bridge_error_to_502(client, db_session: Session):
+    tenant, owner = _create_actor(db_session, "api-ccc-502", role="owner")
+    owner_headers = _headers(tenant, owner)
+
+    # 1. Dispatch failure returns 502 and leaves ticket unmutated
+    dispatch_ticket = _create_ticket(
+        db_session, tenant, owner, status="awaiting_engineering", suffix="disp502"
+    )
+    with patch("httpx.AsyncClient.post", AsyncMock(return_value=httpx.Response(503, text="down"))):
+        resp = client.post(
+            f"/api/admin/business-assistant/tickets/{dispatch_ticket.id}/dispatch-ccc",
+            headers=owner_headers,
+        )
+    assert resp.status_code == 502
+    db_session.refresh(dispatch_ticket)
+    assert dispatch_ticket.status == "awaiting_engineering"
+    assert dispatch_ticket.coding_task_id is None
+
+    # 2. Steer failure returns 502 and persists no steer event
+    steer_ticket = _create_ticket(
+        db_session,
+        tenant,
+        owner,
+        status="in_progress",
+        coding_task_id="thread-502-steer",
+        suffix="steer502",
+    )
+    with patch("httpx.AsyncClient.post", AsyncMock(side_effect=httpx.ConnectError("refused"))):
+        steer_resp = client.post(
+            f"/api/admin/business-assistant/tickets/{steer_ticket.id}/steer",
+            headers=owner_headers,
+            json={"instruction": "Abort and verify logs."},
+        )
+    assert steer_resp.status_code == 502
+    steer_events = (
+        db_session.query(SupportTicketEvent)
+        .filter(
+            SupportTicketEvent.ticket_id == steer_ticket.id,
+            SupportTicketEvent.event_type == "engineering_steer_sent",
+        )
+        .all()
+    )
+    assert steer_events == []

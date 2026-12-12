@@ -1,8 +1,7 @@
 """Public client portal endpoints.
 
-Register, login, profile lookup/update, terms text and password
-reset placeholders.  Prepares the front-end contract without adding
-external identity providers.
+Register, login, and profile lookup/update endpoints. Password reset delivery
+and tenant legal terms fail closed with HTTP 501 until implemented.
 """
 
 from datetime import datetime
@@ -200,23 +199,17 @@ def request_password_reset(
     tenant: Tenant = Depends(get_current_tenant),
     db: Session = Depends(get_db)
 ) -> dict:
-    """Password reset request placeholder.  Actual dispatch wired to notification system later."""
-    client = db.query(ClientModel).filter(
-        ClientModel.email == login.email,
-        ClientModel.tenant_id == tenant.id,
-        ClientModel.deleted_at.is_(None)
-    ).first()
-    return {"ok": True, "data": {"message": "If the account exists, a reset link will be sent."}}
+    """Password reset delivery is not implemented; fail closed with HTTP 501."""
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Password reset delivery is not implemented.",
+    )
 
 
 @router.get("/terms")
 def get_client_terms() -> dict:
-    """Return legal text placeholders for client registration."""
-    return {
-        "ok": True,
-        "data": {
-            "terms": "Terms of service placeholder.",
-            "privacy": "Privacy policy placeholder.",
-            "cancellation": "Cancellation policy placeholder.",
-        },
-    }
+    """Tenant legal terms and policies are not implemented; fail closed with HTTP 501."""
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Tenant legal terms and policies are not implemented.",
+    )

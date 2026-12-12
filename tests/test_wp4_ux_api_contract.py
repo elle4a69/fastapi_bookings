@@ -206,8 +206,34 @@ def test_portal_session_requires_tenant_owner(client: TestClient, db_session: Se
     assert resp.status_code == status.HTTP_403_FORBIDDEN
 
 
-def test_portal_session_owner_returns_portal_url(client: TestClient, db_session: Session):
+def test_portal_session_owner_returns_portal_url(client: TestClient, db_session: Session, monkeypatch):
     """Tenant owner can generate a portal session, returning valid portal_url."""
+    import sys
+    import types
+    from app.core.config import settings
+    from app.services.platform_billing.flexprice_client import flexprice_client
+
+    monkeypatch.setattr(flexprice_client, "_mock_handler", None)
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", "sk_test_owner_portal_contract")
+
+    fake_stripe = types.SimpleNamespace(
+        api_key=None,
+        Customer=types.SimpleNamespace(
+            list=lambda **kwargs: types.SimpleNamespace(data=[types.SimpleNamespace(id="cus_test_owner")]),
+            create=lambda **kwargs: types.SimpleNamespace(id="cus_test_owner"),
+        ),
+        billing_portal=types.SimpleNamespace(
+            Session=types.SimpleNamespace(
+                create=lambda **kwargs: types.SimpleNamespace(
+                    id="bps_test_owner",
+                    url="https://billing.stripe.com/p/session/test_owner_session",
+                    created=int(datetime.now(timezone.utc).timestamp()),
+                )
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "stripe", fake_stripe)
+
     tenant = _seed_tenant(db_session, "portalowner", tier="starter")
     owner_user = _seed_user(db_session, tenant.id, "owner_user", role="owner")
     token = create_access_token(data={"sub": str(owner_user.id), "tenant_id": tenant.id})

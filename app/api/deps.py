@@ -27,7 +27,7 @@ def _tenant_subdomain_from_host(hostname: str | None) -> str | None:
     """Return a tenant slug only from an unambiguous tenant host.
 
     RFC 6761 ``*.localhost`` is supported for local development (e.g.,
-    ``simplydemo.localhost``, ``clinic.localhost:8000``). Deployed hosts
+    ``simplydemo.localhost``, ``clinic.localhost:7080``). Deployed hosts
     must have a tenant label plus a base domain (at least three labels), so a
     root host such as ``example.com`` cannot be mistaken for a tenant named
     ``example``. Cloud Run hosts are platform routing names, never tenants.
@@ -36,7 +36,7 @@ def _tenant_subdomain_from_host(hostname: str | None) -> str | None:
     if not hostname:
         return None
 
-    # Strip port if present (e.g. simplydemo.localhost:8000 -> simplydemo.localhost)
+    # Strip port if present (e.g. simplydemo.localhost:7080 -> simplydemo.localhost)
     if ":" in hostname:
         hostname = hostname.split(":", 1)[0].strip()
 

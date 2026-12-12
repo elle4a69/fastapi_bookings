@@ -25,6 +25,10 @@ from ...services.resident_agent import (
     stress_fuzzer,
     tech_radar,
 )
+from ...services.resident_agent.engine import (
+    AdvisoryUnavailableError,
+    AdvisoryUpstreamError,
+)
 from ...services.resident_agent.skill_library import (
     InvalidSkillIdError,
     SkillNotFoundError,
@@ -166,11 +170,22 @@ async def consult_ai_advisory(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Conversational AI advisory endpoint with internet research and best-practice proposals."""
-    return await resident_agent_engine.provide_advisory(
-        prompt=payload.prompt,
-        enable_web_research=payload.enable_web_research,
-        domain=payload.domain,
-    )
+    try:
+        return await resident_agent_engine.provide_advisory(
+            prompt=payload.prompt,
+            enable_web_research=payload.enable_web_research,
+            domain=payload.domain,
+        )
+    except AdvisoryUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except AdvisoryUpstreamError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post("/remote-action")

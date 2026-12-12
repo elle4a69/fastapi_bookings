@@ -55,6 +55,14 @@ app/api/routers/)
 
 
 
+class AdvisoryUnavailableError(RuntimeError):
+    """Raised when the advisory LLM provider is unavailable or unconfigured."""
+
+
+class AdvisoryUpstreamError(RuntimeError):
+    """Raised when an upstream LLM call fails during advisory synthesis."""
+
+
 class ResidentAgentEngine:
     """Central supervisor managing autonomous health, issues, and advisory."""
 
@@ -236,8 +244,8 @@ class ResidentAgentEngine:
         domain: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Conversational AI advisory endpoint — calls GPT-4o with project context,
-        web research results, and local skill citations. Falls back to a structured
-        template response if the OpenAI key is absent or the call fails."""
+        web research results, and local skill citations. Fails closed when OpenAI
+        is unconfigured or the upstream call fails."""
         await event_broker.publish(
             "thought",
             f"Analyzing advisory inquiry: '{prompt[:100]}...'",
@@ -272,73 +280,89 @@ class ResidentAgentEngine:
             api_key = api_key or getattr(_settings, "OPENAI_API_KEY", "") or ""
         except Exception:
             pass
+        api_key = api_key.strip() if api_key else ""
 
-        analysis: str
-        if _OPENAI_AVAILABLE and api_key:
-            await event_broker.publish(
-                "step",
-                {"step": "llm_synthesis", "model": "gpt-4o"},
-                title="Synthesising Advisory with GPT-4o",
+        if not _OPENAI_AVAILABLE or not api_key:
+            detail = (
+                "OpenAI SDK is not installed for Resident Agent advisory."
+                if not _OPENAI_AVAILABLE
+                else "OPENAI_API_KEY is not configured for Resident Agent advisory."
             )
-            try:
-                # Build a rich user message including research context
-                user_parts: List[str] = [f"**User question:** {prompt}"]
+            logger.error("Resident Agent advisory unavailable: %s", detail)
+            await event_broker.publish(
+                "error",
+                {"detail": detail},
+                title="Advisory Failed",
+                severity="ERROR",
+            )
+            raise AdvisoryUnavailableError(detail)
 
-                if research_data and research_data.get("summary"):
-                    user_parts.append(
-                        f"\n**Web research summary:**\n{research_data['summary']}"
-                    )
-                if research_data and research_data.get("sources"):
-                    src_lines = "\n".join(
-                        f"- {s}" for s in research_data["sources"][:5]
-                    )
-                    user_parts.append(f"\n**Sources consulted:**\n{src_lines}")
-                if recommendations:
-                    rec_lines = "\n".join(f"- {r}" for r in recommendations[:5])
-                    user_parts.append(
-                        f"\n**Curated best-practice recommendations:**\n{rec_lines}"
-                    )
-                if skills:
-                    skill_lines = "\n".join(
-                        f"- **{sk['name']}**: {sk['description']}" for sk in skills[:3]
-                    )
-                    user_parts.append(
-                        f"\n**Relevant local engineering skills:**\n{skill_lines}"
-                    )
-                if self._active_issues:
-                    active = list(self._active_issues.values())[:3]
-                    issue_lines = "\n".join(
-                        f"- [{i['severity']}] {i['title']}" for i in active
-                    )
-                    user_parts.append(
-                        f"\n**Currently active system issues:**\n{issue_lines}"
-                    )
+        await event_broker.publish(
+            "step",
+            {"step": "llm_synthesis", "model": "gpt-4o"},
+            title="Synthesising Advisory with GPT-4o",
+        )
+        try:
+            # Build a rich user message including research context
+            user_parts: List[str] = [f"**User question:** {prompt}"]
 
-                user_message = "\n".join(user_parts)
-
-                client = AsyncOpenAI(api_key=api_key)
-                completion = await client.chat.completions.create(
-                    model="gpt-4o",
-                    messages=[
-                        {"role": "system", "content": _ADVISORY_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_message},
-                    ],
-                    temperature=0.3,
-                    max_tokens=1500,
+            if research_data and research_data.get("summary"):
+                user_parts.append(
+                    f"\n**Web research summary:**\n{research_data['summary']}"
                 )
-                analysis = completion.choices[0].message.content or ""
-                logger.info(
-                    "Advisory GPT-4o call succeeded — %d prompt tokens, %d completion tokens",
-                    completion.usage.prompt_tokens if completion.usage else 0,
-                    completion.usage.completion_tokens if completion.usage else 0,
+            if research_data and research_data.get("sources"):
+                src_lines = "\n".join(
+                    f"- {s}" for s in research_data["sources"][:5]
                 )
-            except Exception as exc:
-                logger.warning("GPT-4o advisory call failed (%s); using fallback template.", exc)
-                analysis = self._fallback_advisory_template(prompt, skills)
-        else:
-            if not api_key:
-                logger.info("OPENAI_API_KEY not set — advisory using fallback template.")
-            analysis = self._fallback_advisory_template(prompt, skills)
+                user_parts.append(f"\n**Sources consulted:**\n{src_lines}")
+            if recommendations:
+                rec_lines = "\n".join(f"- {r}" for r in recommendations[:5])
+                user_parts.append(
+                    f"\n**Curated best-practice recommendations:**\n{rec_lines}"
+                )
+            if skills:
+                skill_lines = "\n".join(
+                    f"- **{sk['name']}**: {sk['description']}" for sk in skills[:3]
+                )
+                user_parts.append(
+                    f"\n**Relevant local engineering skills:**\n{skill_lines}"
+                )
+            if self._active_issues:
+                active = list(self._active_issues.values())[:3]
+                issue_lines = "\n".join(
+                    f"- [{i['severity']}] {i['title']}" for i in active
+                )
+                user_parts.append(
+                    f"\n**Currently active system issues:**\n{issue_lines}"
+                )
+
+            user_message = "\n".join(user_parts)
+
+            client = AsyncOpenAI(api_key=api_key)
+            completion = await client.chat.completions.create(
+                model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": _ADVISORY_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_message},
+                ],
+                temperature=0.3,
+                max_tokens=1500,
+            )
+            analysis = completion.choices[0].message.content or ""
+            logger.info(
+                "Advisory GPT-4o call succeeded — %d prompt tokens, %d completion tokens",
+                completion.usage.prompt_tokens if completion.usage else 0,
+                completion.usage.completion_tokens if completion.usage else 0,
+            )
+        except Exception as exc:
+            logger.exception("GPT-4o advisory call failed")
+            await event_broker.publish(
+                "error",
+                {"detail": f"Advisory LLM call failed: {exc}"},
+                title="Advisory Failed",
+                severity="ERROR",
+            )
+            raise AdvisoryUpstreamError(f"Advisory LLM call failed: {exc}") from exc
 
         # ── 4. Publish completion ────────────────────────────────────────────
         await event_broker.publish(
@@ -353,32 +377,10 @@ class ResidentAgentEngine:
             "research_summary": research_data.get("summary") if research_data else None,
             "sources": research_data.get("sources", []) if research_data else [],
             "skills": skills,
-            "recommendations": recommendations or [
-                "Verify backward compatibility with existing Alembic database migrations.",
-                "Enforce atomic updates with automatic verification test gates.",
-            ],
+            "recommendations": recommendations or [],
             "advisory_markdown": analysis,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-
-    # ── helpers ──────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _fallback_advisory_template(prompt: str, skills: List[Any]) -> str:
-        """Structured fallback used when the LLM is unavailable."""
-        lines = [
-            "Based on repository architecture and guidelines in AGENTS.md, here is the architectural strategy for your inquiry:",
-            "",
-            "• **Scope Discipline**: Isolate service modifications strictly within relevant domain packages (`app/services/`).",
-            "• **Concurrency & Locking**: Use transactional row leases when coordinating multi-worker outbox or calendar tasks.",
-            "• **Privacy & Telemetry**: Ensure customer PII and credential secrets are strictly redacted from logs and tracing attributes.",
-        ]
-        if skills:
-            lines.append("\n\n**Referenced Engineering Skills (Local Library `C:\\Users\\Frank\\skills`):**")
-            for sk in skills:
-                lines.append(f"• **{sk['name']}**: {sk['description']}")
-        lines.append("\n> ⚠️ *GPT-4o advisory unavailable — set `OPENAI_API_KEY` in `.env` to enable live AI responses.*")
-        return "\n".join(lines)
 
 
 # Global resident agent engine singleton

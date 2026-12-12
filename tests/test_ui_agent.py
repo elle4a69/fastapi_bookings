@@ -56,7 +56,25 @@ def test_ui_agent_requires_authenticated_tenant_user(client, db_session):
     assert res_no_token.status_code == 401
 
 
-def test_ui_agent_sync_chat_execution(client, db_session):
+def _mock_stream_llm_factory(payload_dict: dict):
+    async def _fake_stream_llm(messages):
+        yield json.dumps(payload_dict)
+    return _fake_stream_llm
+
+
+def test_ui_agent_sync_chat_execution(client, db_session, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-ui-agent")
+    monkeypatch.setattr(
+        "app.api.routers.ui_agent.stream_llm",
+        _mock_stream_llm_factory({
+            "say": "Navigating to /admin/catalog/services",
+            "actions": [{"type": "navigate", "path": "/admin/catalog/services"}],
+            "continue": False,
+        }),
+    )
+
     tenant, user = _owner(db_session, "sync")
     headers = _headers(tenant, user)
 
@@ -81,7 +99,19 @@ def test_ui_agent_sync_chat_execution(client, db_session):
     assert isinstance(data["actions"], list)
 
 
-def test_ui_agent_sse_stream_chat(client, db_session):
+def test_ui_agent_sse_stream_chat(client, db_session, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-ui-agent")
+    monkeypatch.setattr(
+        "app.api.routers.ui_agent.stream_llm",
+        _mock_stream_llm_factory({
+            "say": "Clicking the add service button",
+            "actions": [{"type": "click", "ref": "add-srv-btn"}],
+            "continue": False,
+        }),
+    )
+
     tenant, user = _owner(db_session, "stream")
     headers = _headers(tenant, user)
 
@@ -116,7 +146,63 @@ def test_ui_agent_sse_stream_chat(client, db_session):
     assert "actions" in result_ev
 
 
-def test_ui_agent_session_final_and_timeline_lifecycle(client, db_session):
+def test_ui_agent_fails_closed_when_unconfigured_or_upstream_errors(client, db_session, monkeypatch):
+    from app.core.config import settings
+
+    tenant, user = _owner(db_session, "fail-closed")
+    headers = _headers(tenant, user)
+    payload = {
+        "session_id": "test-fail-closed-1",
+        "message": "Navigate to /admin",
+        "page_state": {"path": "/admin/dashboard", "elements": []},
+    }
+
+    # 1. Missing API key -> HTTP 503 for both /chat and /chat/stream
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+
+    res_chat_503 = client.post("/api/admin/ui-agent/chat", headers=headers, json=payload)
+    assert res_chat_503.status_code == 503
+
+    res_stream_503 = client.post("/api/admin/ui-agent/chat/stream", headers=headers, json=payload)
+    assert res_stream_503.status_code == 503
+
+    # 2. Upstream failure on /chat -> HTTP 502
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-ui-agent")
+
+    async def _failing_stream(messages):
+        raise RuntimeError("OpenAI upstream timeout")
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr("app.api.routers.ui_agent.stream_llm", _failing_stream)
+
+    res_chat_502 = client.post("/api/admin/ui-agent/chat", headers=headers, json=payload)
+    assert res_chat_502.status_code == 502
+
+    # 3. Mid-stream failure on /chat/stream -> SSE error event
+    res_stream_err = client.post("/api/admin/ui-agent/chat/stream", headers=headers, json=payload)
+    assert res_stream_err.status_code == 200
+    events = [
+        json.loads(line[6:])
+        for chunk in res_stream_err.text.strip().split("\n\n")
+        for line in chunk.split("\n")
+        if line.startswith("data: ")
+    ]
+    error_ev = next((ev for ev in events if ev.get("type") == "error"), None)
+    assert error_ev is not None
+    assert "OpenAI upstream timeout" in error_ev.get("detail", "")
+
+
+def test_ui_agent_session_final_and_timeline_lifecycle(client, db_session, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-ui-agent")
+    monkeypatch.setattr(
+        "app.api.routers.ui_agent.stream_llm",
+        _mock_stream_llm_factory({"say": "Inspected form", "actions": [], "continue": False}),
+    )
+
     tenant, user = _owner(db_session, "lifecycle")
     headers = _headers(tenant, user)
     session_id = "test-lifecycle-1"
@@ -163,7 +249,15 @@ def test_ui_agent_session_final_and_timeline_lifecycle(client, db_session):
     assert res_del.json()["ok"] is True
 
 
-def test_ui_agent_multi_tenant_isolation(client, db_session):
+def test_ui_agent_multi_tenant_isolation(client, db_session, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-ui-agent")
+    monkeypatch.setattr(
+        "app.api.routers.ui_agent.stream_llm",
+        _mock_stream_llm_factory({"say": "Handled tenant A", "actions": [], "continue": False}),
+    )
+
     tenant_a, user_a = _owner(db_session, "tenant-a")
     tenant_b, user_b = _owner(db_session, "tenant-b")
 

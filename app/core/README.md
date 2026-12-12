@@ -79,16 +79,16 @@ Subdomain resolution rules (in order of priority):
 
 | Host Header | Extracted Subdomain |
 |---|---|
-| `simplydemo.localhost:8000` | `simplydemo` |
+| `simplydemo.localhost:7080` | `simplydemo` |
 | `clinic.localhost:7070` | `clinic` |
 | `clinic.localhost` | `clinic` |
 | `simplydemo.bookopenapi.com` | `simplydemo` |
 | `simplydemo.dev.localhost` | `simplydemo` |
-| `localhost:8000` | *(none — falls back to X-Tenant)* |
+| `localhost:7080` | *(none — falls back to X-Tenant)* |
 | `www.example.com` | *(reserved — excluded)* |
 | `myservice.run.app` | *(Cloud Run — excluded)* |
 
-**RFC 6761 Compliance:** Port numbers are stripped before label parsing. Both `clinic.localhost` and `clinic.localhost:8000` are handled seamlessly without modifying `/etc/hosts`.
+**RFC 6761 Compliance:** Port numbers are stripped before label parsing. Both `clinic.localhost` and `clinic.localhost:7080` are handled seamlessly without modifying `/etc/hosts`.
 
 **Fallback chain:**
 1. Host-header subdomain (from `Host` or `X-Forwarded-Host`).
@@ -211,7 +211,7 @@ The health endpoint never crashes — each probe is wrapped in `try/except`. If 
 - **Hashed Identifiers in Caches**: OTP cache keys hash phone numbers (`fb:otp:{tenant_id}:{sha256(phone)}`) so cleartext customer numbers are never stored in cache keys.
 - **Mapbox Token Isolation**: The geocoding API token is server-side only; coordinates are what the API returns, not the token.
 - **JWT Purpose Isolation (`security.py`)**: `decode_access_token(token, expected_purpose=None)` fails closed (`None`) whenever `payload.get("purpose") != expected_purpose`, preventing single-purpose tokens (such as 2-minute `purpose="xai_ws_relay"` WebSocket relay JWTs) from being replayed on standard REST authentication endpoints.
-- **Production Default-Secret Fail-Closed Guards (`config.py`)**: In `APP_ENV in ("production", "prod")`, `Settings.validate_production_security` raises `ValueError` at startup if `FLEXPRICE_WEBHOOK_SECRET` (`""` / `"test-flexprice-webhook-secret"`), `FLEXPRICE_API_KEY` (`""` / `"test-flexprice-api-key"`), or `CODEX_CONTROL_CENTRE_TOKEN` (`""` / `"local_secret"`) retain empty or development default values (in addition to `LOCAL_AUTH_BYPASS`, `SECRET_KEY`, `PUBLIC_API_KEY`, SQLite, and `NEO4J_PASSWORD`).
+- **Production Default-Secret Fail-Closed Guards (`config.py`)**: In `APP_ENV in ("production", "prod")`, `Settings.validate_production_security` raises `ValueError` at startup if `FLEXPRICE_WEBHOOK_SECRET` (`""` / `"test-flexprice-webhook-secret"`), `FLEXPRICE_API_KEY` (`""` / `"test-flexprice-api-key"`), or `CODEX_CONTROL_CENTRE_TOKEN` (`""` / `"local_secret"`) retain empty or development default values, or if `FLEXPRICE_SANDBOX_PORTAL_URL` is non-empty (in addition to `LOCAL_AUTH_BYPASS`, `SECRET_KEY`, `PUBLIC_API_KEY`, SQLite, and `NEO4J_PASSWORD`).
 
 ---
 
@@ -238,5 +238,5 @@ python -m pytest tests/test_telemetry_privacy.py -v
 python -m pytest tests/test_telemetry_redaction.py -v
 
 # 4. Run Phase 5 governance, tenant resolution, and security isolation suite
-python -m pytest tests/test_tenant_resolution.py tests/test_security_isolation_remediation.py tests/test_auth_deactivated_and_config.py -v
+python -m pytest tests/test_tenant_resolution.py tests/test_security_isolation_remediation.py tests/test_auth_deactivated_and_config.py tests/test_wp5_fail_closed.py -v
 ```
