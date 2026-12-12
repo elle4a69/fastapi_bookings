@@ -117,7 +117,6 @@ const INITIAL_ALBUMS: MediaAlbum[] = [
     providerId: "prov-1",
     createdAt: "2026-07-15T10:00:00Z",
     coverUrl: "https://images.unsplash.com/photo-1576091160399-112ba8d25d1d?w=600&auto=format&fit=crop&q=80",
-    shortUrl: "http://localhost:8002/api/v1/alb-1"
   },
   {
     id: "alb-2",
@@ -126,7 +125,6 @@ const INITIAL_ALBUMS: MediaAlbum[] = [
     providerId: "prov-2",
     createdAt: "2026-07-20T14:30:00Z",
     coverUrl: "https://images.unsplash.com/photo-1512290900673-7002fffe935a?w=600&auto=format&fit=crop&q=80",
-    shortUrl: "http://localhost:8002/api/v1/alb-2"
   },
   {
     id: "alb-3",
@@ -135,30 +133,20 @@ const INITIAL_ALBUMS: MediaAlbum[] = [
     providerId: "prov-3",
     createdAt: "2026-08-01T09:15:00Z",
     coverUrl: "https://images.unsplash.com/photo-1629909613654-28e377c37b09?w=600&auto=format&fit=crop&q=80",
-    shortUrl: "http://localhost:8002/api/v1/alb-3"
   }
 ]
 
-// Short URL Service Generator Helper
-async function createShortUrl(longUrl: string, _resourceId?: string, _prefix?: "med" | "alb" | "upl"): Promise<string> {
-  try {
-    const res = await fetch("http://localhost:8002/api/v1/shorten/", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ long_url: longUrl }),
-    })
-    if (res.ok) {
-      const data = await res.json()
-      if (data?.short_url) {
-        const shortCode = data.short_url.split("/").pop()
-        return `http://localhost:8002/api/v1/${shortCode}`
-      }
-    }
-  } catch (err) {
-    console.warn("ShortURL service offline, fallback generated:", err)
+// Native Postgres Short URL Service Helper (fails closed on error)
+async function createShortUrl(targetUrl: string, expiresAt?: string | null): Promise<string> {
+  const res = await apiClient.post<{ short_path: string }>("/api/admin/short-links", {
+    kind: "general",
+    target_url: targetUrl,
+    ...(expiresAt ? { expires_at: expiresAt } : {}),
+  })
+  if (!res?.short_path) {
+    throw new Error("Short link service returned an invalid response.")
   }
-
-  return longUrl
+  return `${window.location.origin}${res.short_path}`
 }
 
 // Media Item Preview Component
@@ -349,7 +337,7 @@ export default function MediaPage() {
   const handleGeneratePublicUploadLink = async () => {
     const linkId = `upl-${Date.now()}`
     const token = Math.random().toString(36).substring(2, 10)
-    const longUrl = `http://localhost:7070/public/upload?token=${token}`
+    const targetPath = `/public/upload?token=${token}`
     
     let expiresAt: string | null = null
     const now = new Date()
@@ -364,7 +352,13 @@ export default function MediaPage() {
     }
 
     const maxUploads = linkMaxUploads === "unlimited" ? 0 : parseInt(linkMaxUploads, 10)
-    const shortUrl = await createShortUrl(longUrl, linkId, "upl")
+    let shortUrl: string
+    try {
+      shortUrl = await createShortUrl(targetPath, expiresAt)
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to create short link for public upload portal.")
+      return
+    }
 
     const newLink: PublicUploadLink = {
       id: linkId,
@@ -451,7 +445,13 @@ export default function MediaPage() {
 
     const newId = `alb-${Date.now()}`
     const cover = albumCoverUrl.trim() || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=600&auto=format&fit=crop&q=80"
-    const generatedShortUrl = await createShortUrl(cover, newId, "alb")
+    let generatedShortUrl: string
+    try {
+      generatedShortUrl = await createShortUrl(`/admin/media?album=${encodeURIComponent(newId)}`)
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to create short link for album.")
+      return
+    }
 
     const newAlbum: MediaAlbum = {
       id: newId,

@@ -469,4 +469,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 10:02:11Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 10:22:21Z by `scripts/index_living_docs.py`.*

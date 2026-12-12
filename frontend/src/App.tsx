@@ -312,6 +312,8 @@ function App() {
             <Route path="/book/upload" element={<PublicUploadPage />} />
             <Route path="/arrive" element={<ArrivalPage />} />
             <Route path="/arrive/:token" element={<ArrivalPage />} />
+            <Route path="/bookings" element={<Navigate to="/admin/bookings" replace />} />
+            <Route path="/arrivals" element={<Navigate to="/admin/sms-assistant" replace />} />
             <Route path="/403" element={<ErrorPage code="403" title="Permission denied" />} />
             <Route path="/404" element={<ErrorPage code="404" title="Page not found" />} />
             <Route path="/" element={<Navigate to="/admin" replace />} />

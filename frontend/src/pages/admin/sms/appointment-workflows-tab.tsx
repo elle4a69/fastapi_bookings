@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { ApiError, apiClient } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -91,17 +91,24 @@ const BUCKET_OPTIONS: { id: QueueBucket; label: string }[] = [
 ];
 
 function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    const detail = err.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    const nested = err.data?.error?.message;
+    if (typeof nested === "string" && nested.trim()) return nested;
+    if (err.message.trim()) return err.message;
+  }
   if (typeof err === "object" && err !== null) {
-    const maybeAxios = err as {
-      response?: { data?: { detail?: string; error?: { message?: string } } };
+    const maybeErr = err as {
+      data?: { detail?: string; error?: { message?: string } };
       message?: string;
     };
-    const detail = maybeAxios.response?.data?.detail;
+    const detail = maybeErr.data?.detail;
     if (typeof detail === "string" && detail.trim()) return detail;
-    const nested = maybeAxios.response?.data?.error?.message;
+    const nested = maybeErr.data?.error?.message;
     if (typeof nested === "string" && nested.trim()) return nested;
-    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
-      return maybeAxios.message;
+    if (typeof maybeErr.message === "string" && maybeErr.message.trim()) {
+      return maybeErr.message;
     }
   }
   return fallback;
@@ -159,10 +166,10 @@ export function AppointmentWorkflowsTab() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiClient.get<AppointmentWorkflowCaseItem[]>(
+      const items = await apiClient.get<AppointmentWorkflowCaseItem[]>(
         `/api/admin/appointment-workflows?bucket=${encodeURIComponent(targetBucket)}`
       );
-      setCases(Array.isArray(res.data) ? res.data : []);
+      setCases(Array.isArray(items) ? items : []);
     } catch (err) {
       setError(extractErrorMessage(err, "Failed to load appointment workflows."));
     } finally {
@@ -175,12 +182,12 @@ export function AppointmentWorkflowsTab() {
     setDetailError(null);
     setRescheduleError(null);
     try {
-      const res = await apiClient.get<AppointmentWorkflowCaseDetail>(
+      const item = await apiClient.get<AppointmentWorkflowCaseDetail>(
         `/api/admin/appointment-workflows/${caseId}`
       );
-      setDetail(res.data);
-      setNewStartLocal(toDatetimeLocalValue(res.data.booking_start_time));
-      setNewEndLocal(toDatetimeLocalValue(res.data.booking_end_time));
+      setDetail(item);
+      setNewStartLocal(toDatetimeLocalValue(item.booking_start_time));
+      setNewEndLocal(toDatetimeLocalValue(item.booking_end_time));
     } catch (err) {
       setDetailError(extractErrorMessage(err, "Failed to load workflow case detail."));
     } finally {
@@ -203,10 +210,9 @@ export function AppointmentWorkflowsTab() {
   const handleRunCheck = async () => {
     setRunningCheck(true);
     try {
-      const res = await apiClient.post<RunCheckSummary>(
+      const s = await apiClient.post<RunCheckSummary>(
         "/api/admin/appointment-workflows/run-check"
       );
-      const s = res.data;
       toast.success(
         `Checked ${s.checked_bookings} booking(s): ${s.cases_created} opened, ${s.check_ins_sent} check-ins, ${s.late_nudges_sent} nudges, ${s.escalated} escalated, ${s.auto_resolved} resolved.`
       );
@@ -231,11 +237,11 @@ export function AppointmentWorkflowsTab() {
     }
     setActionBusy(true);
     try {
-      const res = await apiClient.post<AppointmentWorkflowCaseDetail>(
+      const updated = await apiClient.post<AppointmentWorkflowCaseDetail>(
         `/api/admin/appointment-workflows/${detail.id}/eta`,
         { eta_minutes: mins }
       );
-      setDetail(res.data);
+      setDetail(updated);
       toast.success(`Recorded ${mins} min ETA.`);
       await fetchCases(bucket);
     } catch (err) {
@@ -250,11 +256,11 @@ export function AppointmentWorkflowsTab() {
     if (!detail) return;
     setActionBusy(true);
     try {
-      const res = await apiClient.post<AppointmentWorkflowCaseDetail>(
+      const updated = await apiClient.post<AppointmentWorkflowCaseDetail>(
         `/api/admin/appointment-workflows/${detail.id}/nudge`,
         { message: nudgeMessage.trim() || null }
       );
-      setDetail(res.data);
+      setDetail(updated);
       setNudgeMessage("");
       toast.success("Operational check-in nudge queued.");
       await fetchCases(bucket);
@@ -279,7 +285,7 @@ export function AppointmentWorkflowsTab() {
     const endIso = new Date(newEndLocal).toISOString();
     setActionBusy(true);
     try {
-      const res = await apiClient.post<AppointmentWorkflowCaseDetail>(
+      const updated = await apiClient.post<AppointmentWorkflowCaseDetail>(
         `/api/admin/appointment-workflows/${detail.id}/reschedule`,
         {
           new_start: startIso,
@@ -287,7 +293,7 @@ export function AppointmentWorkflowsTab() {
           notify_client: notifyClient,
         }
       );
-      setDetail(res.data);
+      setDetail(updated);
       toast.success("Booking rescheduled atomically (CONFIRMED status preserved).");
       await fetchCases(bucket);
     } catch (err) {
@@ -303,14 +309,14 @@ export function AppointmentWorkflowsTab() {
     if (!detail) return;
     setActionBusy(true);
     try {
-      const res = await apiClient.post<AppointmentWorkflowCaseDetail>(
+      const updated = await apiClient.post<AppointmentWorkflowCaseDetail>(
         `/api/admin/appointment-workflows/${detail.id}/resolve`,
         {
           resolution_reason: markNoShow ? "no_show" : resolveReason.trim() || "handled_by_staff",
           mark_no_show: markNoShow,
         }
       );
-      setDetail(res.data);
+      setDetail(updated);
       toast.success(
         markNoShow ? "Booking marked as No-Show and case resolved." : "Workflow case resolved."
       );
@@ -326,13 +332,13 @@ export function AppointmentWorkflowsTab() {
     if (!detail) return;
     setActionBusy(true);
     try {
-      const res = await apiClient.post<AppointmentWorkflowCaseDetail>(
+      const updated = await apiClient.post<AppointmentWorkflowCaseDetail>(
         `/api/admin/appointment-workflows/${detail.id}/pause`,
         { paused: !detail.automation_paused }
       );
-      setDetail(res.data);
+      setDetail(updated);
       toast.success(
-        res.data.automation_paused
+        updated.automation_paused
           ? "Automation paused for this case."
           : "Automation resumed for this case."
       );

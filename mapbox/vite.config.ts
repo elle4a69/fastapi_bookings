@@ -5,6 +5,7 @@ import react from '@vitejs/plugin-react';
 export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, process.cwd(), '');
     return {
+      base: '/map/',
       define: {
         // Generic placeholder — not used by the app
         'process.env.API_KEY': JSON.stringify('api-key-this-is-not-used-can-be-ignored!'),

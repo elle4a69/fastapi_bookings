@@ -157,6 +157,8 @@ from .api.routers import (
     ui_agent,
     support_tickets,
     admin_support_tickets,
+    short_links,
+    mobile_app,
 )
 from .services.business_assistant.gpt_live.router import router as gpt_live_router
 from .api.routers.voice import router as voice_router
@@ -650,6 +652,8 @@ app.include_router(media.router)
 app.include_router(ui_agent.router, prefix="/api/admin")
 app.include_router(support_tickets.router)
 app.include_router(admin_support_tickets.router)
+app.include_router(short_links.router)
+app.include_router(mobile_app.router)
 
 # Codex Control Centre Admin Routers
 app.include_router(

@@ -25,7 +25,7 @@ Production customer and administrative workflows have migrated to the primary fr
 mapbox/
 ├── package.json                          # Vite + React 18 + Mapbox-GL ^3.26.0 dependencies
 ├── package-lock.json                     # Pinned lockfile for reproducible builds
-├── vite.config.ts                        # Vite configuration (port 5180, strictPort, /api reverse proxy to http://localhost:7080)
+├── vite.config.ts                        # Vite configuration (base: '/map/', port 5180, strictPort, /api reverse proxy to http://localhost:7080)
 ├── vite-env.d.ts                         # Vite client type declarations and mapbox-gl CSS module typing
 ├── vertex-ai-proxy-interceptor.js        # Optional fetch/WebSocket interceptor proxying Vertex AI requests to local proxy
 ├── tsconfig.json                         # TypeScript compiler configuration
@@ -67,6 +67,7 @@ mapbox/
 - Node.js 18+ (npm)
 - Active FastAPI Bookings backend running on port `7080` (proxied from `/api` in `vite.config.ts`)
 - Canonical Mapbox Vite dev server port: `5180` (`strictPort: true`)
+- Production static hosting base path: `base: '/map/'` (built assets in `mapbox/dist/` are prefixed with `/map/assets/` and served behind Caddy `/map/*`)
 
 ### Environment Variables (`mapbox/.env`)
 | Variable | Description | Default / Example |

@@ -80,12 +80,12 @@ const getProviderAlbumShortUrl = (providerId: string | number): string => {
     try {
       const albums = JSON.parse(savedAlbumsRaw);
       const matchingAlbum = albums.find((a: any) => String(a.providerId) === String(providerId));
-      if (matchingAlbum?.shortUrl) {
+      if (matchingAlbum?.shortUrl && !String(matchingAlbum.shortUrl).includes("localhost:8002")) {
         return matchingAlbum.shortUrl;
       }
     } catch {}
   }
-  return `http://localhost:8002/api/v1/alb-prov-${providerId}`;
+  return "";
 };
 
 const AVATAR_MAX_DIMENSION = 256;
@@ -1412,6 +1412,7 @@ console.warn('Failed to update special day slot', err);
                           <Input
                             readOnly
                             value={getProviderAlbumShortUrl(selectedProvider.id)}
+                            placeholder="Click Copy to generate a short link"
                             className="bg-muted/30 font-mono text-xs text-primary"
                           />
                           <Button
@@ -1420,28 +1421,21 @@ console.warn('Failed to update special day slot', err);
                             type="button"
                             className="shrink-0 gap-1.5 min-h-[40px]"
                             onClick={async () => {
-                              const targetUrl = `${window.location.origin}/admin/media?provider=${selectedProvider.id}`;
-                              let finalShort = getProviderAlbumShortUrl(selectedProvider.id);
-                              
+                              const targetPath = `/admin/media?provider=${encodeURIComponent(String(selectedProvider.id))}`;
                               try {
-                                const res = await fetch("http://localhost:8002/api/v1/shorten/", {
-                                  method: "POST",
-                                  headers: { "Content-Type": "application/json" },
-                                  body: JSON.stringify({ long_url: targetUrl }),
+                                const res = await apiClient.post<{ short_path: string }>("/api/admin/short-links", {
+                                  kind: "general",
+                                  target_url: targetPath,
                                 });
-                                if (res.ok) {
-                                  const data = await res.json();
-                                  if (data?.short_url) {
-                                    const code = data.short_url.split("/").pop();
-                                    finalShort = `http://localhost:8002/api/v1/${code}`;
-                                  }
+                                if (!res?.short_path) {
+                                  throw new Error("Short link service returned an invalid response.");
                                 }
-                              } catch (err) {
-console.warn("Shortener API offline:", err);
+                                const finalShort = `${window.location.origin}${res.short_path}`;
+                                await navigator.clipboard.writeText(finalShort);
+                                toast.success("Provider's album short link copied to clipboard!");
+                              } catch (err: any) {
+                                toast.error(err?.message || "Failed to generate provider album short link.");
                               }
-
-                              navigator.clipboard.writeText(finalShort);
-                              toast.success("Provider's album short link copied to clipboard!");
                             }}
                           >
                             <Copy className="h-4 w-4" /> Copy
