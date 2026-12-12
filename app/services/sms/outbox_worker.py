@@ -40,6 +40,11 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
         jobs = query.all()
 
         if not jobs:
+            try:
+                from .bulk_campaign_service import process_bulk_sms_campaigns
+                await process_bulk_sms_campaigns(db)
+            except Exception as bulk_ex:
+                logger.error(f"Error in bulk SMS campaign processing: {bulk_ex}")
             return
 
         # 2. Acquire leases for processing (lock database rows atomically)
@@ -115,6 +120,33 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 message.status = "failed"
                 db.commit()
                 continue
+
+            # Dispatch-time opt-out defense-in-depth re-check (except single statutory STOP confirmation)
+            is_opt_out_confirmation = bool(
+                message.author_type == "system"
+                and (message.ai_metadata or {}).get("opt_out_confirmation")
+            )
+            if not is_opt_out_confirmation:
+                from .bulk_campaign_service import is_phone_opted_out
+
+                if is_phone_opted_out(
+                    db,
+                    conversation.tenant_id,
+                    account.id,
+                    conversation.customer_address,
+                ):
+                    logger.info(
+                        "Skipping SmsOutboundJob %s: recipient opted out on account %s.",
+                        job.id,
+                        account.id,
+                    )
+                    job.status = "FAILED"
+                    job.lease_token = None
+                    job.lease_expires_at = None
+                    job.error_log = "Recipient opted out of SMS on this account."
+                    message.status = "cancelled"
+                    db.commit()
+                    continue
 
             # Check rate limits & quiet hours
             from .rate_limit_service import check_rate_limit_and_quiet_hours
@@ -207,6 +239,13 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
             process_repeated_arrival_alerts(db)
         except Exception as arrival_ex:
             logger.error(f"Error in repeated arrival alerts execution: {arrival_ex}")
+
+        # Run bulk SMS campaign dispatch tick
+        try:
+            from .bulk_campaign_service import process_bulk_sms_campaigns
+            await process_bulk_sms_campaigns(db)
+        except Exception as bulk_ex:
+            logger.error(f"Error in bulk SMS campaign processing: {bulk_ex}")
 
     finally:
         if should_close:

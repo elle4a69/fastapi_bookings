@@ -14,6 +14,7 @@ import {
   Inbox, 
   BellRing,
   CalendarClock,
+  Megaphone,
   Sparkles,
 } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -23,6 +24,7 @@ import AssistantMessagesPage from "./sms/assistant-messages-page";
 import SmsInboxTab from "./sms/inbox";
 import SmsArrivalsTab from "./sms/arrivals-tab";
 import AppointmentWorkflowsTab from "./sms/appointment-workflows-tab";
+import CampaignsTab from "./sms/campaigns-tab";
 import SmsTriageTab from "./sms/triage-tab";
 import AssistantBootcampPage from "./sms/assistant-bootcamp-page";
 import BootcampSettingsTab from "./sms/bootcamp-settings-tab";
@@ -37,6 +39,7 @@ const TABS_CONFIG = [
   { id: "inbox", label: "Inbox", icon: Inbox, color: "text-foreground" },
   { id: "arrivals", label: "Arrivals", icon: BellRing, color: "text-amber-500" },
   { id: "workflows", label: "Workflows", icon: CalendarClock, color: "text-amber-500" },
+  { id: "campaigns", label: "Campaigns", icon: Megaphone, color: "text-emerald-500" },
   { id: "triage", label: "Draft Triage", icon: Sparkles, color: "text-indigo-500" },
   { id: "accounts", label: "SMS Lines", icon: UserSquare2, color: "text-foreground" },
   { id: "diagnostics", label: "Diagnostics", icon: Activity, color: "text-foreground" },
@@ -225,6 +228,11 @@ export default function SmsAssistantPage() {
           <TabsContent value="workflows" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
             <div tabIndex={0} role="region" aria-label="Appointment workflows panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
               <AppointmentWorkflowsTab />
+            </div>
+          </TabsContent>
+          <TabsContent value="campaigns" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
+            <div tabIndex={0} role="region" aria-label="Bulk SMS campaigns panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
+              <CampaignsTab />
             </div>
           </TabsContent>
           <TabsContent value="triage" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">

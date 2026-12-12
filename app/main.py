@@ -133,6 +133,7 @@ from .api.routers import (
     sms_conversations,
     sms_settings,
     sms_arrivals,
+    bulk_sms,
     appointment_workflows,
     public_arrival,
     web_push,
@@ -622,6 +623,7 @@ app.include_router(sms_accounts.router, prefix="/api/admin")
 app.include_router(sms_conversations.router, prefix="/api/admin")
 app.include_router(sms_settings.router, prefix="/api/admin")
 app.include_router(sms_arrivals.router, prefix="/api/admin")
+app.include_router(bulk_sms.router, prefix="/api/admin/bulk-sms")
 app.include_router(appointment_workflows.router, prefix="/api/admin")
 app.include_router(public_arrival.router)
 app.include_router(web_push.router, prefix="/api/admin/push")

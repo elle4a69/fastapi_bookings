@@ -38,7 +38,8 @@ def enqueue_outbound_message_transactional(
     status: str = "queued",  # 'queued', 'draft'
     parent_message_id: Optional[int] = None,
     customer_turn_ref: Optional[str] = None,
-    client_request_id: Optional[str] = None
+    client_request_id: Optional[str] = None,
+    allow_opted_out_confirmation: bool = False,
 ) -> SmsMessage:
     """Creates an SmsMessage and enqueues a delivery job in one transaction."""
     if account is not None and (
@@ -55,6 +56,18 @@ def enqueue_outbound_message_transactional(
         delivery_unavailable or getattr(conversation, "is_blocked", False)
     ):
         raise ValueError("Outbound delivery is disabled for this conversation.")
+
+    # Per-account opt-out gate (fail closed unless explicit statutory STOP confirmation)
+    if status == "queued" and account is not None and not allow_opted_out_confirmation:
+        from .bulk_campaign_service import is_phone_opted_out
+
+        if is_phone_opted_out(
+            db,
+            conversation.tenant_id,
+            account.id,
+            conversation.customer_address,
+        ):
+            raise ValueError("Recipient has opted out of SMS on this account.")
 
     # 0. Entitlement and Quota Check (WP3)
     if status == "queued":
@@ -146,6 +159,7 @@ def enqueue_outbound_message_transactional(
         parent_message_id=parent_message_id,
         client_request_id=client_request_id,
         customer_turn_ref=customer_turn_ref,
+        ai_metadata={"opt_out_confirmation": True} if allow_opted_out_confirmation else None,
         occurred_at=datetime.now(timezone.utc),
         received_at=datetime.now(timezone.utc)
     )

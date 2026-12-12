@@ -92,6 +92,7 @@ from .sms_arrival import SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSig
 from .web_push import WebPushSubscription
 from .sms_quick_tool import SmsQuickTool
 from .sms_booking_proposal import SmsBookingProposal
+from .bulk_sms import SmsOptOut, BulkSmsCampaign, BulkSmsRecipient
 
 # Curated Memory model
 from .curated_memory import CuratedMemory, KnowledgeProposal
@@ -234,6 +235,9 @@ __all__ = [
     "WebPushSubscription",
     "SmsQuickTool",
     "SmsBookingProposal",
+    "SmsOptOut",
+    "BulkSmsCampaign",
+    "BulkSmsRecipient",
     "CuratedMemory",
     "KnowledgeProposal",
     "KnowledgeGraphProjection",

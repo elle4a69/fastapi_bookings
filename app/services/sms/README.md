@@ -65,6 +65,7 @@ flowchart TD
 - [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
 - [bootcamp.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp.py): Isolated storage, calibrated traits, personas, and orchestration primitives (`BootcampRunner`) for SMS Bootcamp.
 - [bootcamp_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp_service.py): AI Bootcamp simulation service for Tori reply generation and information request resolution.
+- [bulk_campaign_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bulk_campaign_service.py): Native rate-limited, time-windowed Bulk SMS Campaigns (`process_bulk_sms_campaigns`, direct transport dispatch, crash recovery for expired `sending` leases as `INTERRUPTED_SEND`, fail-closed IANA `ZoneInfo` window checks, quota pause) and Per-Account `STOP`/`UNSTOP` opt-out enforcement (`is_phone_opted_out`, `handle_inbound_opt_out_keyword` with zero booking false positives).
 - [curator_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/curator_service.py): Master Spec Autonomous Knowledge Curator Service processing learning events, managing supersession lifecycles, deriving canonical behavioural rules, and enforcing fail-closed safety boundaries.
 - [inbound_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/inbound_service.py): Webhook signature check, non-`sms:received` event ignore handling, tenant self-sender loop protection, atomic savepoint idempotency receipts (`begin_nested()` + `IntegrityError`), conversation resolution, non-blocking appointment-workflow ETA/late/reschedule signal hook (`handle_inbound_sms_for_workflow`), and turn debouncing.
 - [operations_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/operations_service.py): Tenant/account-scoped staff lifecycle transitions, structural audit events, draft selection, and sanitized timeline assembly.
@@ -109,6 +110,7 @@ Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_booking
 - `arrival_messages`: Arrival v2 live customer/concierge/staff chat messages scoped by `arrival_session_id` and `tenant_id`.
 - `arrival_call_signals`: Persisted anonymized WebRTC audio signaling frames (`offer`, `answer`, `ice_candidate`, `hangup`, `reject`, 100 KB cap) scoped by `arrival_session_id` and `tenant_id`.
 - `sms_booking_proposals`: Short-lived server-owned proposals awaiting explicit cross-turn customer confirmation (`awaiting_confirmation`, `confirmed`, `rejected`, `expired`, `superseded`, `conflict`).
+- `sms_opt_outs`, `bulk_sms_campaigns`, `bulk_sms_recipients`: Per-account SMS opt-out registry and rate-limited, time-windowed bulk SMS campaign state & recipient delivery ledger (migration `c9f3a5b2d410`).
 
 ---
 
@@ -301,6 +303,9 @@ python -m pytest tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/tes
 
 # 9. Test Phase 3B-1 Native Arrival v2 (Public Arrival Page, Chat, Fail-Closed Concierge & Admin)
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_arrivals.py tests/test_public_arrival_v2.py -v
+
+# 10. Test Phase 3D Bulk SMS Campaigns & Per-Account STOP Opt-Out
+.\.venv\Scripts\python.exe -m pytest tests/test_bulk_sms_campaigns.py -v
 ```
 
 ---

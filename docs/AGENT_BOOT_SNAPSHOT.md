@@ -35,4 +35,4 @@ fastapi_bookings/
 - **Known Debt/Issues**: `python scripts/query_docs.py --known-issues`
 - **Rule 10 Gate**: `python scripts/verify_living_docs.py`
 
-*Generated automatically on 2026-12-12 09:32:06Z by scripts/index_living_docs.py*
+*Generated automatically on 2026-12-12 10:02:11Z by scripts/index_living_docs.py*

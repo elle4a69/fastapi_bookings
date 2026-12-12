@@ -145,7 +145,7 @@ The `app/services/resident_agent/` module provides persistent, autonomous codeba
 
 #### [SMS Assistant & Autonomous Dialogue Engine](app/services/sms/README.md) (`app/services/sms`)
 The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication. - Tenant-scoped direct SMS/MMS transp...
-- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_event_broker.py`, `arrival_concierge_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`, `outbox_worker.py`
+- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_event_broker.py`, `arrival_concierge_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `bulk_campaign_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -273,7 +273,7 @@ The `frontend/src/pages/admin/finance/` directory implements financial administr
 
 #### [SMS Assistant Control Center](frontend/src/pages/admin/sms/README.md) (`frontend/src/pages/admin/sms`)
 The `frontend/src/pages/admin/sms/` directory provides the command and operations center for the conversational SMS AI agent in **FastAPI Bookings**. It gives operational staff real-time visibility and intervention authority over inbound and outbound...
-- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `web-push.ts`, `push-sw.js`, `arrival-webrtc.ts`, `appointment-workflows-tab.tsx`, `arrival-page.tsx`, `triage-tab.tsx`
+- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `web-push.ts`, `push-sw.js`, `arrival-webrtc.ts`, `appointment-workflows-tab.tsx`, `campaigns-tab.tsx`, `arrival-page.tsx`
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 7 item(s) logged
 
@@ -428,7 +428,7 @@ The **Routing & Geospatial Services** subsystem provides decoupled dual-route ca
 
 #### [Data Models & Persistence Architecture](app/models/README.md) (`app/models`)
 The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schema for **FastAPI Bookings**....
-- **Key Files**: `__init__.py`, `additional_field.py`, `addon.py`, `appointment_workflow.py`, `audit.py`, `booking.py`, `booking_form.py`, `booking_series.py`, `booking_slot_allocation.py`, `business_assistant.py`, `calendar_note.py`, `category.py`
+- **Key Files**: `__init__.py`, `additional_field.py`, `addon.py`, `appointment_workflow.py`, `audit.py`, `booking.py`, `booking_form.py`, `booking_series.py`, `booking_slot_allocation.py`, `bulk_sms.py`, `business_assistant.py`, `calendar_note.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m py_compile app/models/*.py`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -469,4 +469,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 09:32:06Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 10:02:11Z by `scripts/index_living_docs.py`.*

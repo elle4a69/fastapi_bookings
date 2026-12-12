@@ -213,6 +213,31 @@ async def process_inbound_webhook(
     conversation.last_activity_at = datetime.now(timezone.utc)
     db.flush()
 
+    # 6a. Per-account STOP / UNSTOP keyword intercept (before workflow, autoresponder, and AI)
+    from .bulk_campaign_service import (
+        handle_inbound_opt_out_keyword,
+        is_phone_opted_out,
+    )
+
+    opt_out_result = handle_inbound_opt_out_keyword(
+        db=db,
+        tenant_id=account.tenant_id,
+        account=account,
+        conversation=conversation,
+        inbound_body=norm_msg.body,
+    )
+    if opt_out_result is not None:
+        db.commit()
+        return {
+            "status": "success",
+            "duplicate": False,
+            "conversation_id": conversation.id,
+            "autoresponder_sent": False,
+            "ai_job_enqueued": False,
+            "opt_out_action": opt_out_result["action"],
+            "opt_out_keyword": opt_out_result["keyword"],
+        }
+
     # 6b. Update any active appointment workflow case on ETA/late/reschedule phrases (non-blocking)
     try:
         from ..booking.appointment_workflow_service import handle_inbound_sms_for_workflow
@@ -224,6 +249,10 @@ async def process_inbound_webhook(
             exc_info=True,
         )
 
+    sender_opted_out = is_phone_opted_out(
+        db, account.tenant_id, account.id, norm_msg.sender
+    )
+
     # 7. Check for First-Contact Fixed Autoresponder
     autoresponder_sent = False
     if (
@@ -231,6 +260,7 @@ async def process_inbound_webhook(
         and account.autoresponder_text
         and conversation.state == "auto-reply"
         and not getattr(conversation, "is_blocked", False)
+        and not sender_opted_out
     ):
         # Check if autoresponder has already been sent in this conversation
         prior_autoresponder = db.query(SmsMessage).filter(
@@ -275,6 +305,7 @@ async def process_inbound_webhook(
         and getattr(conversation, "ai_enabled", True)
         and not getattr(conversation, "is_blocked", False)
         and not autoresponder_sent
+        and not sender_opted_out
     ):
         # Cancel any pending AI jobs for this conversation (burst debounce)
         db.query(SmsAiJob).filter(

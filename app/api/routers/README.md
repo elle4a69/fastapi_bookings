@@ -125,6 +125,7 @@ graph TD
 #### SMS, Omnichannel Messaging & AI Assistants
 - [conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/conversations.py): Channel-neutral omnichannel conversations API router.
 - [sms_accounts.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_accounts.py): Tenant SMS account/line CRUD, transport validation (`simulator`, `mobilemessage`, `android_gateway`), Fernet-encrypted credential persistence, `webhook_secret` redaction, and partial-update secret preservation.
+- [bulk_sms.py](file:///F:/Projects/fastapi_bookings/app/api/routers/bulk_sms.py): Tenant-scoped admin Bulk SMS Campaigns & Per-Account Opt-Outs router mounted at `/api/admin/bulk-sms` (`GET/POST /campaigns`, `GET /campaigns/{id}`, `POST /campaigns/{id}/{start,pause,cancel,retry-failed}`, `GET/POST /opt-outs`, `DELETE /opt-outs/{id}`).
 - [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations (structural list, detail/chat, header-authenticated SSE `/events`, and anonymized WebRTC signaling `/{arrival_id}/call/signal`).
 - [web_push.py](file:///F:/Projects/fastapi_bookings/app/api/routers/web_push.py): Authenticated, tenant- and user-scoped VAPID Web Push subscription router mounted at `/api/admin/push` (`GET /vapid-public-key`, `POST /subscribe`, `DELETE /subscribe`, `POST /test`), failing closed with HTTP `503` when VAPID keys are unset.
 - [sms_bootcamp.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_bootcamp.py): SMS Assistant UI Bootcamp simulation runs and isolated settings router.
@@ -276,6 +277,9 @@ pytest tests/test_wp5_fail_closed.py tests/test_ccc_bridge.py tests/test_audit_f
 
 # 12. Test Tenant-Scoped Direct SMS/MMS Transports & Webhook Hardening
 pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v
+
+# 13. Test Phase 3D Bulk SMS Campaigns & Per-Account STOP Opt-Out
+pytest tests/test_bulk_sms_campaigns.py -v
 ```
 
 ---

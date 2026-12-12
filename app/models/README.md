@@ -17,7 +17,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
 - **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
-- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`.
+- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
 - **Business Assistant**: `BusinessAssistantConversation`, `BusinessAssistantMessage`, `BusinessAssistantToolRun`, `BusinessAssistantMemory`, `BusinessAssistantOnboardingProgress`, `SupportTicketDeduplicationClaim`, `SupportTicketEvent`, `AssistantErrorLog`.
@@ -38,6 +38,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── booking_form.py           # BookingForm (persisted tenant-scoped configurable booking forms)
 ├── booking_series.py         # BookingSeries (recurring appointment series)
 ├── booking_slot_allocation.py# BookingSlotAllocation (discrete 15-minute slot allocation locking table)
+├── bulk_sms.py               # SmsOptOut (per-account opt-out), BulkSmsCampaign, BulkSmsRecipient (rate-limited time-windowed bulk SMS)
 ├── business_assistant.py     # BusinessAssistantConversation, BusinessAssistantMessage, BusinessAssistantToolRun, BusinessAssistantMemory, BusinessAssistantOnboardingProgress, SupportTicket
 ├── calendar_note.py          # CalendarNote (calendar annotations partitioned by tenant_id and provider_id)
 ├── category.py               # Category, ServiceCategory (service taxonomy)
