@@ -922,6 +922,9 @@ def confirm_sms_booking_proposal(
         raise
 
     db.refresh(booking)
+    from ..sms.booking_notification_service import enqueue_booking_confirmation_sms
+
+    confirmation_sms_result = enqueue_booking_confirmation_sms(db, booking)
     return {
         "success": True,
         "idempotent_replay": False,
@@ -934,6 +937,8 @@ def confirm_sms_booking_proposal(
         "tenant_timezone": tenant.timezone,
         "start_time": start_time_utc,
         "end_time": end_time_utc,
+        "confirmation_sms_enqueued": bool(confirmation_sms_result.get("enqueued")),
+        "confirmation_sms_result": confirmation_sms_result,
     }
 
 

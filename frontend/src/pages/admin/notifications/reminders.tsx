@@ -7,22 +7,37 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
-import { Plus, Clock, Save, ChevronRight } from "lucide-react";
+import { Plus, Clock, Save, Trash2, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { MobilePageShell, MobileBackButton } from "@/components/ui/mobile-page-shell";
 
 interface ReminderRule {
   id: string;
   name: string;
-  hoursTrigger: number;
-  direction: "BEFORE" | "AFTER";
-  templateId: string;
-  isActive: boolean;
+  channel: "sms" | "email" | "push";
+  event_type: "booking.start" | "booking.confirmed";
+  timing: "before" | "after";
+  offset_minutes: number;
+  template_id: string;
+  active: boolean;
 }
 
 interface Template {
   id: string;
   name: string;
+  channel?: string;
+}
+
+function formatRuleSummary(rule: ReminderRule): string {
+  if (rule.event_type === "booking.confirmed") {
+    return `${rule.channel.toUpperCase()} • On booking confirmed`;
+  }
+  const mins = rule.offset_minutes;
+  const durationLabel =
+    mins >= 60 && mins % 60 === 0
+      ? `${mins / 60} hr${mins === 60 ? "" : "s"}`
+      : `${mins} min`;
+  return `${rule.channel.toUpperCase()} • ${durationLabel} ${rule.timing} start`;
 }
 
 export default function RemindersPage() {
@@ -32,42 +47,51 @@ export default function RemindersPage() {
   const [mobileDetailView, setMobileDetailView] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (selectId?: string) => {
     try {
       setLoading(true);
       const [rulesRes, templatesRes] = await Promise.all([
         apiClient.get<any>("/api/admin/reminder-rules"),
-        apiClient.get<any>("/api/admin/notification-templates")
+        apiClient.get<any>("/api/admin/notification-templates"),
       ]);
       const rList = Array.isArray(rulesRes) ? rulesRes : rulesRes?.data || [];
       const tList = Array.isArray(templatesRes) ? templatesRes : templatesRes?.data || [];
 
       const normalizedRules: ReminderRule[] = rList.map((r: any) => ({
         id: String(r.id),
-        name: r.name,
-        hoursTrigger: Number(r.trigger_hours_before ?? r.hoursTrigger ?? 24),
-        direction: "BEFORE",
-        templateId: String(r.template_id || ""),
-        isActive: Boolean(r.active ?? r.isActive ?? true),
+        name: r.name || "Untitled Rule",
+        channel: (r.channel === "sms" || r.channel === "push" ? r.channel : "email") as ReminderRule["channel"],
+        event_type: (r.event_type === "booking.confirmed" ? "booking.confirmed" : "booking.start") as ReminderRule["event_type"],
+        timing: (r.timing === "after" ? "after" : "before") as ReminderRule["timing"],
+        offset_minutes: Number(r.offset_minutes ?? 60),
+        template_id: r.template_id != null ? String(r.template_id) : "",
+        active: Boolean(r.active ?? true),
       }));
 
       const normalizedTemplates: Template[] = tList.map((t: any) => ({
         id: String(t.id),
-        name: t.code || t.name || `Template ${t.id}`,
+        name: t.name || t.code || `Template ${t.id}`,
+        channel: t.channel,
       }));
 
       setRules(normalizedRules);
       setTemplates(normalizedTemplates);
-      if (normalizedRules.length > 0 && !selectedRule) {
-        setSelectedRule(normalizedRules[0]);
-      }
+      setSelectedRule((prev) => {
+        const targetId = selectId ?? prev?.id;
+        if (targetId) {
+          const found = normalizedRules.find((r) => r.id === targetId);
+          if (found) return found;
+        }
+        return normalizedRules.length > 0 ? normalizedRules[0] : null;
+      });
     } catch {
       toast.error("Failed to fetch reminder rules");
     } finally {
       setLoading(false);
     }
-  }, [selectedRule]);
+  }, []);
 
   useEffect(() => {
     fetchData();
@@ -75,22 +99,36 @@ export default function RemindersPage() {
 
   const handleSave = async () => {
     if (!selectedRule) return;
+    if (!selectedRule.name.trim()) {
+      toast.error("Rule name is required");
+      return;
+    }
     setSaving(true);
     try {
+      const isConfirmation = selectedRule.event_type === "booking.confirmed";
       const payload = {
-        name: selectedRule.name,
-        trigger_hours_before: selectedRule.hoursTrigger,
-        template_id: selectedRule.templateId ? Number(selectedRule.templateId) : null,
-        active: selectedRule.isActive,
+        name: selectedRule.name.trim(),
+        channel: selectedRule.channel,
+        event_type: selectedRule.event_type,
+        timing: isConfirmation ? "after" : selectedRule.timing,
+        offset_minutes: isConfirmation ? 0 : Math.max(1, Number(selectedRule.offset_minutes) || 60),
+        template_id: selectedRule.template_id ? Number(selectedRule.template_id) : null,
+        active: selectedRule.active,
       };
 
+      let savedId: string | undefined;
       if (selectedRule.id.startsWith("new_")) {
-        await apiClient.post("/api/admin/reminder-rules", payload);
+        const res = await apiClient.post<any>("/api/admin/reminder-rules", payload);
+        const created = res?.data ?? res;
+        if (created?.id != null) {
+          savedId = String(created.id);
+        }
       } else {
         await apiClient.put(`/api/admin/reminder-rules/${selectedRule.id}`, payload);
+        savedId = selectedRule.id;
       }
       toast.success("Reminder rule saved successfully");
-      fetchData();
+      await fetchData(savedId);
     } catch {
       toast.error("Failed to save reminder rule");
     } finally {
@@ -98,14 +136,39 @@ export default function RemindersPage() {
     }
   };
 
+  const handleDelete = async () => {
+    if (!selectedRule) return;
+    if (selectedRule.id.startsWith("new_")) {
+      const remaining = rules.filter((r) => r.id !== selectedRule.id);
+      setRules(remaining);
+      setSelectedRule(remaining.length > 0 ? remaining[0] : null);
+      setMobileDetailView(false);
+      return;
+    }
+    if (!confirm(`Delete reminder rule "${selectedRule.name}"?`)) return;
+    setDeleting(true);
+    try {
+      await apiClient.delete(`/api/admin/reminder-rules/${selectedRule.id}`);
+      toast.success("Reminder rule deleted");
+      setMobileDetailView(false);
+      await fetchData();
+    } catch {
+      toast.error("Failed to delete reminder rule");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const handleNewRule = () => {
     const newRule: ReminderRule = {
       id: `new_${Date.now()}`,
-      name: "New Reminder Rule",
-      hoursTrigger: 24,
-      direction: "BEFORE",
-      templateId: templates.length > 0 ? templates[0].id : "",
-      isActive: true,
+      name: "60-Min SMS Reminder",
+      channel: "sms",
+      event_type: "booking.start",
+      timing: "before",
+      offset_minutes: 60,
+      template_id: "",
+      active: true,
     };
     setRules([newRule, ...rules]);
     setSelectedRule(newRule);
@@ -120,9 +183,9 @@ export default function RemindersPage() {
   return (
     <MobilePageShell
       title="Reminder Rules"
-      description="Configure automated booking reminder schedules and notifications."
+      description="Configure automated booking confirmations and reminder schedules."
       actions={
-        <Button 
+        <Button
           onClick={handleNewRule}
           className="h-10 min-h-[44px] w-full sm:w-auto touch-manipulation gap-1.5 text-xs sm:text-sm font-medium"
         >
@@ -162,10 +225,17 @@ export default function RemindersPage() {
                       }`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="font-semibold text-xs sm:text-sm truncate">{rule.name}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-xs sm:text-sm truncate">{rule.name}</span>
+                          {!rule.active && (
+                            <Badge variant="outline" className="text-[10px] px-1.5 py-0">
+                              Paused
+                            </Badge>
+                          )}
+                        </div>
                         <div className="flex items-center gap-1.5 mt-0.5 text-[11px] opacity-80">
                           <Clock className="w-3 h-3 shrink-0" />
-                          <span>{rule.hoursTrigger} hours {rule.direction.toLowerCase()}</span>
+                          <span>{formatRuleSummary(rule)}</span>
                         </div>
                       </div>
                       <ChevronRight className="w-4 h-4 shrink-0 opacity-60 sm:hidden" />
@@ -184,8 +254,8 @@ export default function RemindersPage() {
               <CardHeader className="py-3 px-4 border-b flex flex-row items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <div className="sm:hidden">
-                    <MobileBackButton 
-                      label="Rules" 
+                    <MobileBackButton
+                      label="Rules"
                       onClick={() => setMobileDetailView(false)}
                       className="px-1.5 -ml-2"
                     />
@@ -195,11 +265,13 @@ export default function RemindersPage() {
                   </CardTitle>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <Label htmlFor="active-status" className="text-xs text-muted-foreground hidden sm:inline">Active</Label>
+                  <Label htmlFor="active-status" className="text-xs text-muted-foreground hidden sm:inline">
+                    Active
+                  </Label>
                   <Switch
                     id="active-status"
-                    checked={selectedRule.isActive}
-                    onCheckedChange={(checked) => setSelectedRule({ ...selectedRule, isActive: checked })}
+                    checked={selectedRule.active}
+                    onCheckedChange={(checked) => setSelectedRule({ ...selectedRule, active: checked })}
                   />
                 </div>
               </CardHeader>
@@ -209,43 +281,88 @@ export default function RemindersPage() {
                   <Input
                     value={selectedRule.name}
                     onChange={(e) => setSelectedRule({ ...selectedRule, name: e.target.value })}
-                    placeholder="e.g. 24h Before Reminder"
+                    placeholder="e.g. 60-Min SMS Reminder"
                     className="h-10 min-h-[44px] text-xs sm:text-sm"
                   />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                   <div className="space-y-1.5">
-                    <Label className="text-xs font-semibold">Hours Trigger</Label>
-                    <Input
-                      type="number"
-                      min={1}
-                      value={selectedRule.hoursTrigger}
-                      onChange={(e) => setSelectedRule({ ...selectedRule, hoursTrigger: parseInt(e.target.value) || 0 })}
-                      className="h-10 min-h-[44px] text-xs sm:text-sm"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-semibold">Direction</Label>
+                    <Label className="text-xs font-semibold">Channel</Label>
                     <select
                       className="flex h-10 min-h-[44px] w-full rounded-md border border-input bg-background px-3 py-2 text-xs sm:text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 touch-manipulation"
-                      value={selectedRule.direction}
-                      onChange={(e) => setSelectedRule({ ...selectedRule, direction: e.target.value as "BEFORE" | "AFTER" })}
+                      value={selectedRule.channel}
+                      onChange={(e) =>
+                        setSelectedRule({ ...selectedRule, channel: e.target.value as ReminderRule["channel"] })
+                      }
                     >
-                      <option value="BEFORE">Before Booking</option>
-                      <option value="AFTER">After Booking</option>
+                      <option value="sms">SMS</option>
+                      <option value="email">Email</option>
+                      <option value="push">Push</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold">Trigger Event</Label>
+                    <select
+                      className="flex h-10 min-h-[44px] w-full rounded-md border border-input bg-background px-3 py-2 text-xs sm:text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 touch-manipulation"
+                      value={selectedRule.event_type}
+                      onChange={(e) => {
+                        const nextEvent = e.target.value as ReminderRule["event_type"];
+                        setSelectedRule({
+                          ...selectedRule,
+                          event_type: nextEvent,
+                          timing: nextEvent === "booking.confirmed" ? "after" : "before",
+                          offset_minutes: nextEvent === "booking.confirmed" ? 0 : Math.max(1, selectedRule.offset_minutes || 60),
+                        });
+                      }}
+                    >
+                      <option value="booking.start">Booking Start (Scheduled Reminder)</option>
+                      <option value="booking.confirmed">Booking Confirmed (Instant Confirmation)</option>
                     </select>
                   </div>
                 </div>
+
+                {selectedRule.event_type === "booking.start" && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs font-semibold">Offset (Minutes)</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        value={selectedRule.offset_minutes}
+                        onChange={(e) =>
+                          setSelectedRule({
+                            ...selectedRule,
+                            offset_minutes: Math.max(0, parseInt(e.target.value, 10) || 0),
+                          })
+                        }
+                        className="h-10 min-h-[44px] text-xs sm:text-sm"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs font-semibold">Timing</Label>
+                      <select
+                        className="flex h-10 min-h-[44px] w-full rounded-md border border-input bg-background px-3 py-2 text-xs sm:text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 touch-manipulation"
+                        value={selectedRule.timing}
+                        onChange={(e) =>
+                          setSelectedRule({ ...selectedRule, timing: e.target.value as "before" | "after" })
+                        }
+                      >
+                        <option value="before">Before Booking Start</option>
+                        <option value="after">After Booking Start</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-1.5">
                   <Label className="text-xs font-semibold">Associated Template</Label>
                   <select
                     className="flex h-10 min-h-[44px] w-full rounded-md border border-input bg-background px-3 py-2 text-xs sm:text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 touch-manipulation"
-                    value={selectedRule.templateId}
-                    onChange={(e) => setSelectedRule({ ...selectedRule, templateId: e.target.value })}
+                    value={selectedRule.template_id}
+                    onChange={(e) => setSelectedRule({ ...selectedRule, template_id: e.target.value })}
                   >
-                    <option value="" disabled>Select a notification template</option>
+                    <option value="">Built-in default template</option>
                     {templates.map((tpl) => (
                       <option key={tpl.id} value={tpl.id}>
                         {tpl.name}
@@ -254,23 +371,35 @@ export default function RemindersPage() {
                   </select>
                 </div>
 
-                <div className="flex flex-col sm:flex-row justify-end gap-2 pt-4 border-t mt-auto">
-                  <Button 
+                <div className="flex flex-col sm:flex-row justify-between gap-2 pt-4 border-t mt-auto">
+                  <Button
                     type="button"
-                    variant="outline"
-                    onClick={() => setMobileDetailView(false)}
-                    className="sm:hidden h-10 min-h-[44px] w-full touch-manipulation text-xs"
-                  >
-                    Back to Rules
-                  </Button>
-                  <Button 
-                    onClick={handleSave} 
-                    disabled={saving}
+                    variant="destructive"
+                    onClick={handleDelete}
+                    disabled={deleting || saving}
                     className="h-10 min-h-[44px] w-full sm:w-auto touch-manipulation gap-1.5 text-xs sm:text-sm font-medium"
                   >
-                    <Save className="w-4 h-4 shrink-0" />
-                    <span>{saving ? "Saving..." : "Save Rule"}</span>
+                    <Trash2 className="w-4 h-4 shrink-0" />
+                    <span>{deleting ? "Deleting..." : "Delete Rule"}</span>
                   </Button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setMobileDetailView(false)}
+                      className="sm:hidden h-10 min-h-[44px] w-full touch-manipulation text-xs"
+                    >
+                      Back to Rules
+                    </Button>
+                    <Button
+                      onClick={handleSave}
+                      disabled={saving || deleting}
+                      className="h-10 min-h-[44px] w-full sm:w-auto touch-manipulation gap-1.5 text-xs sm:text-sm font-medium"
+                    >
+                      <Save className="w-4 h-4 shrink-0" />
+                      <span>{saving ? "Saving..." : "Save Rule"}</span>
+                    </Button>
+                  </div>
                 </div>
               </CardContent>
             </>

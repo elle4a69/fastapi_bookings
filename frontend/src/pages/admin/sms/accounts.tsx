@@ -23,10 +23,18 @@ interface SmsAccount {
   is_enabled: boolean;
   autoresponder_enabled: boolean;
   autoresponder_text?: string;
+  autoresponder_cooldown_days: number;
+  autoresponder_delay_seconds: number;
   ai_enabled: boolean;
   ai_mode: string;
   line_prompt?: string;
+  ai_debounce_min_seconds: number;
+  ai_debounce_max_seconds: number;
+  restrict_au_mobile_only: boolean;
   catchup_cutoff_days: number;
+  throughput_limit: number;
+  quiet_hours_start?: string | null;
+  quiet_hours_end?: string | null;
   has_credentials: boolean;
 }
 
@@ -45,9 +53,18 @@ export default function SmsAccountsTab() {
   const [isEnabled, setIsEnabled] = useState(true);
   const [autoresponderEnabled, setAutoresponderEnabled] = useState(false);
   const [autoresponderText, setAutoresponderText] = useState("");
+  const [autoresponderCooldownDays, setAutoresponderCooldownDays] = useState(30);
+  const [autoresponderDelaySeconds, setAutoresponderDelaySeconds] = useState(0);
   const [aiEnabled, setAiEnabled] = useState(false);
   const [aiMode, setAiMode] = useState("off");
   const [linePrompt, setLinePrompt] = useState("");
+  const [aiDebounceMinSeconds, setAiDebounceMinSeconds] = useState(30);
+  const [aiDebounceMaxSeconds, setAiDebounceMaxSeconds] = useState(120);
+  const [restrictAuMobileOnly, setRestrictAuMobileOnly] = useState(true);
+  const [catchupCutoffDays, setCatchupCutoffDays] = useState(30);
+  const [throughputLimit, setThroughputLimit] = useState(60);
+  const [quietHoursStart, setQuietHoursStart] = useState("");
+  const [quietHoursEnd, setQuietHoursEnd] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
@@ -83,9 +100,18 @@ export default function SmsAccountsTab() {
     setIsEnabled(true);
     setAutoresponderEnabled(false);
     setAutoresponderText("");
+    setAutoresponderCooldownDays(30);
+    setAutoresponderDelaySeconds(0);
     setAiEnabled(false);
     setAiMode("off");
     setLinePrompt("");
+    setAiDebounceMinSeconds(30);
+    setAiDebounceMaxSeconds(120);
+    setRestrictAuMobileOnly(true);
+    setCatchupCutoffDays(30);
+    setThroughputLimit(60);
+    setQuietHoursStart("");
+    setQuietHoursEnd("");
     setUsername("");
     setPassword("");
     setWebhookSecret("");
@@ -104,9 +130,18 @@ export default function SmsAccountsTab() {
     setIsEnabled(acc.is_enabled);
     setAutoresponderEnabled(acc.autoresponder_enabled);
     setAutoresponderText(acc.autoresponder_text || "");
+    setAutoresponderCooldownDays(acc.autoresponder_cooldown_days ?? 30);
+    setAutoresponderDelaySeconds(acc.autoresponder_delay_seconds ?? 0);
     setAiEnabled(acc.ai_enabled);
     setAiMode(acc.ai_mode);
     setLinePrompt(acc.line_prompt || "");
+    setAiDebounceMinSeconds(acc.ai_debounce_min_seconds ?? 30);
+    setAiDebounceMaxSeconds(acc.ai_debounce_max_seconds ?? 120);
+    setRestrictAuMobileOnly(acc.restrict_au_mobile_only ?? true);
+    setCatchupCutoffDays(acc.catchup_cutoff_days ?? 30);
+    setThroughputLimit(acc.throughput_limit ?? 60);
+    setQuietHoursStart(acc.quiet_hours_start || "");
+    setQuietHoursEnd(acc.quiet_hours_end || "");
     setUsername("");
     setPassword("");
     setWebhookSecret("");
@@ -137,6 +172,11 @@ export default function SmsAccountsTab() {
       }
     }
 
+    if (aiDebounceMinSeconds > aiDebounceMaxSeconds) {
+      toast.error("AI debounce min seconds must be less than or equal to max seconds.");
+      return;
+    }
+
     const payload = {
       display_name: displayName,
       provider_id: Number(providerId),
@@ -145,9 +185,18 @@ export default function SmsAccountsTab() {
       is_enabled: isEnabled,
       autoresponder_enabled: autoresponderEnabled,
       autoresponder_text: autoresponderText,
+      autoresponder_cooldown_days: Number(autoresponderCooldownDays) || 0,
+      autoresponder_delay_seconds: Number(autoresponderDelaySeconds) || 0,
       ai_enabled: aiEnabled,
       ai_mode: aiMode,
       line_prompt: linePrompt,
+      ai_debounce_min_seconds: Number(aiDebounceMinSeconds) || 0,
+      ai_debounce_max_seconds: Number(aiDebounceMaxSeconds) || 0,
+      restrict_au_mobile_only: restrictAuMobileOnly,
+      catchup_cutoff_days: Math.max(1, Number(catchupCutoffDays) || 30),
+      throughput_limit: Math.max(1, Number(throughputLimit) || 60),
+      quiet_hours_start: quietHoursStart.trim() || null,
+      quiet_hours_end: quietHoursEnd.trim() || null,
       credentials: Object.keys(credentials).length > 0 ? credentials : undefined
     };
 
@@ -264,7 +313,7 @@ export default function SmsAccountsTab() {
       </Card>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{editingAccount ? "Edit SMS Line" : "Add SMS Line"}</DialogTitle>
             <DialogDescription>Configure account connections, autoresponders, and AI rules.</DialogDescription>
@@ -373,9 +422,21 @@ export default function SmsAccountsTab() {
                 <Switch checked={autoresponderEnabled} onCheckedChange={setAutoresponderEnabled} />
               </div>
               {autoresponderEnabled && (
-                <div className="space-y-1">
-                  <Label>Autoresponder Text</Label>
-                  <Input placeholder="Hi {name}, thanks for contacting us! We'll reply soon." value={autoresponderText} onChange={e => setAutoresponderText(e.target.value)} />
+                <div className="space-y-2">
+                  <div className="space-y-1">
+                    <Label>Autoresponder Text</Label>
+                    <Input placeholder="Hi {name}, thanks for contacting us! We'll reply soon." value={autoresponderText} onChange={e => setAutoresponderText(e.target.value)} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label>Cooldown (Days)</Label>
+                      <Input type="number" min={0} max={365} value={autoresponderCooldownDays} onChange={e => setAutoresponderCooldownDays(parseInt(e.target.value, 10) || 0)} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label>Delay (Seconds)</Label>
+                      <Input type="number" min={0} max={3600} value={autoresponderDelaySeconds} onChange={e => setAutoresponderDelaySeconds(parseInt(e.target.value, 10) || 0)} />
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -391,25 +452,70 @@ export default function SmsAccountsTab() {
                 <Switch checked={aiEnabled} onCheckedChange={setAiEnabled} />
               </div>
               {aiEnabled && (
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <Label>AI Mode</Label>
-                    <Select value={aiMode} onValueChange={setAiMode}>
-                      <SelectTrigger aria-label="AI mode">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="draft">Draft/Review (Manual Send)</SelectItem>
-                        <SelectItem value="autopilot">Autopilot (Direct Send)</SelectItem>
-                      </SelectContent>
-                    </Select>
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label>AI Mode</Label>
+                      <Select value={aiMode} onValueChange={setAiMode}>
+                        <SelectTrigger aria-label="AI mode">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="draft">Draft/Review (Manual Send)</SelectItem>
+                          <SelectItem value="autopilot">Autopilot (Direct Send)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label>Line Prompt Profile</Label>
+                      <Input placeholder="E.g. Tori Persona" value={linePrompt} onChange={e => setLinePrompt(e.target.value)} />
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <Label>Line Prompt Profile</Label>
-                    <Input placeholder="E.g. Tori Persona" value={linePrompt} onChange={e => setLinePrompt(e.target.value)} />
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label>AI Debounce Min (Sec)</Label>
+                      <Input type="number" min={0} max={3600} value={aiDebounceMinSeconds} onChange={e => setAiDebounceMinSeconds(parseInt(e.target.value, 10) || 0)} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label>AI Debounce Max (Sec)</Label>
+                      <Input type="number" min={0} max={3600} value={aiDebounceMaxSeconds} onChange={e => setAiDebounceMaxSeconds(parseInt(e.target.value, 10) || 0)} />
+                    </div>
                   </div>
                 </div>
               )}
+            </div>
+
+            <Separator />
+
+            <div className="space-y-3">
+              <h4 className="font-semibold text-xs">Timing, Quiet Hours &amp; Safety</h4>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label>Quiet Hours Start (HH:MM)</Label>
+                  <Input placeholder="21:00" value={quietHoursStart} onChange={e => setQuietHoursStart(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <Label>Quiet Hours End (HH:MM)</Label>
+                  <Input placeholder="08:00" value={quietHoursEnd} onChange={e => setQuietHoursEnd(e.target.value)} />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label>Throughput Limit (Msgs/Min)</Label>
+                  <Input type="number" min={1} max={1000} value={throughputLimit} onChange={e => setThroughputLimit(parseInt(e.target.value, 10) || 1)} />
+                </div>
+                <div className="space-y-1">
+                  <Label>Catch-up Cutoff (Days)</Label>
+                  <Input type="number" min={1} max={365} value={catchupCutoffDays} onChange={e => setCatchupCutoffDays(parseInt(e.target.value, 10) || 1)} />
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <div className="flex flex-col gap-0.5">
+                  <Label>Restrict to AU Mobile Numbers Only</Label>
+                  <span className="text-muted-foreground text-[10px]">Ignore non-Australian mobile senders for AI replies</span>
+                </div>
+                <Switch checked={restrictAuMobileOnly} onCheckedChange={setRestrictAuMobileOnly} />
+              </div>
             </div>
           </div>
           <DialogFooter>

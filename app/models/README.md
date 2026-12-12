@@ -56,7 +56,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── management_review_request.py # ManagementReviewRequest (staff/owner escalation review queue)
 ├── media.py                  # Media (durable tenant assets, public website eligibility, private notes)
 ├── message_style_example.py  # MessageStyleExample (approved few-shot dialogue exemplars)
-├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog, DeviceToken, NotificationPreference
+├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog (with unique tenant-prefixed dedupe_key), DeviceToken, NotificationPreference
 ├── onboarding.py             # OnboardingPlan, OnboardingStep, OnboardingAuditLog (voice-first onboarding)
 ├── outbox.py                 # OutboxEvent, BookingEventType, BookingEvent (generic transactional outbox)
 ├── package.py                # ServicePackage, PackageStep (multi-step service bundles)
@@ -114,7 +114,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `d0a4b6c8e521` (`d0a4b6c8e521_add_short_links.py`, chained off `c9f3a5b2d410`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `f2c6d8e0a743` (`f2c6d8e0a743_port1b_notification_log_dedupe.py`, chained off `e1b5c7d9f632`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

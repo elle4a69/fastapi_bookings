@@ -100,6 +100,7 @@ class NotificationLog(Base):
     status = Column(String, nullable=False, default="queued")
     provider = Column(String, nullable=False, default="local-placeholder")
     gateway_response = Column(Text, nullable=True)
+    dedupe_key = Column(String(255), nullable=True, unique=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
     dispatched_at = Column(DateTime(timezone=True), nullable=True)

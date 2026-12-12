@@ -1043,6 +1043,9 @@ def propose_booking_tool(
                 "provider_name": proposal_result.get("provider_name"),
                 "start_time_local": proposal_result.get("start_time_local"),
                 "service_mode": proposal_result.get("service_mode"),
+                "confirmation_sms_enqueued": bool(
+                    confirm_result.get("confirmation_sms_enqueued", False)
+                ),
             }
         # Propagate escalation or conflict cleanly
         return {

@@ -292,6 +292,9 @@ def create_booking(
         raise
 
     db.refresh(booking)
+    if booking.status == BookingStatus.CONFIRMED:
+        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+        enqueue_booking_confirmation_sms(db, booking)
     return {"ok": True, "data": booking}
 
 
@@ -321,6 +324,7 @@ def update_booking(
     if current_user.role == "provider" and booking.provider_id != current_user.provider_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another provider's booking")
     update_data = booking_in.model_dump(exclude_unset=True)
+    orig_status = booking.status
     orig_date = booking.start_time.date() if booking.start_time else None
     orig_provider_id = booking.provider_id
 
@@ -347,6 +351,9 @@ def update_booking(
 
     db.commit()
     db.refresh(booking)
+    if orig_status != BookingStatus.CONFIRMED and booking.status == BookingStatus.CONFIRMED:
+        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+        enqueue_booking_confirmation_sms(db, booking)
     return {"ok": True, "data": booking}
 
 
@@ -382,6 +389,8 @@ def confirm_booking(
 
     db.commit()
     db.refresh(booking)
+    from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+    enqueue_booking_confirmation_sms(db, booking)
     return {"ok": True, "data": booking}
 
 

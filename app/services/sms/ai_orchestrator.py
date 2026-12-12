@@ -609,6 +609,8 @@ async def run_ai_orchestration(
     ai_reply = None
     verified_via_tools = False
     booking_confirmed_in_turn = False
+    confirmation_sms_enqueued_in_turn = False
+    confirmed_booking_id: Optional[int] = None
 
     if not openai_key or not str(openai_key).strip():
         logger.error(
@@ -650,6 +652,24 @@ async def run_ai_orchestration(
                         return True
                     if exec_rec.tool_name == "propose_booking" and res.get("booking_id"):
                         booking_confirmed_in_turn = True
+                        confirmed_booking_id = int(res["booking_id"])
+                        if res.get("confirmation_sms_enqueued"):
+                            confirmation_sms_enqueued_in_turn = True
+            if confirmation_sms_enqueued_in_turn:
+                db.add(
+                    SmsConversationEvent(
+                        tenant_id=conversation.tenant_id,
+                        conversation_id=conversation.id,
+                        type="ai_reply_short_circuited_confirmation_sms",
+                        meta={
+                            "turn_ref": turn_ref,
+                            "booking_id": confirmed_booking_id,
+                            "ai_mode": effective_ai_mode,
+                        },
+                    )
+                )
+                db.commit()
+                return True
             ai_reply = (turn_result.reply_text or "").strip()
             verified_via_tools = bool(turn_result.executed_tools)
         else:

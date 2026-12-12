@@ -14,6 +14,9 @@ from .transports.base import OutboundSmsCommand
 
 logger = logging.getLogger(__name__)
 
+_BOOKING_REMINDER_POLL_INTERVAL_SECONDS = 30
+_last_booking_reminder_check_at: datetime | None = None
+
 async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
     """Fetch and process enqueued SMS outbound jobs with lease locking."""
     should_close = False
@@ -256,6 +259,21 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
             await process_bulk_sms_campaigns(db)
         except Exception as bulk_ex:
             logger.error(f"Error in bulk SMS campaign processing: {bulk_ex}")
+
+        # Run due booking reminder SMS scan (throttled to ~30s)
+        try:
+            global _last_booking_reminder_check_at
+            tick_now = datetime.now(timezone.utc)
+            if (
+                _last_booking_reminder_check_at is None
+                or (tick_now - _last_booking_reminder_check_at).total_seconds()
+                >= _BOOKING_REMINDER_POLL_INTERVAL_SECONDS
+            ):
+                _last_booking_reminder_check_at = tick_now
+                from .booking_notification_service import process_due_booking_reminders
+                process_due_booking_reminders(db, now=tick_now)
+        except Exception as reminder_ex:
+            logger.error(f"Error in booking reminder SMS processing: {reminder_ex}")
 
     finally:
         if should_close:

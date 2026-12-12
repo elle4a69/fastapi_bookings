@@ -36,10 +36,18 @@ def redact_credentials(account: SmsAccount) -> SmsAccountResponse:
         sender_address=account.sender_address,
         autoresponder_enabled=account.autoresponder_enabled,
         autoresponder_text=account.autoresponder_text,
+        autoresponder_cooldown_days=account.autoresponder_cooldown_days,
+        autoresponder_delay_seconds=account.autoresponder_delay_seconds,
         ai_enabled=account.ai_enabled,
         ai_mode=account.ai_mode,
         line_prompt=account.line_prompt,
+        ai_debounce_min_seconds=account.ai_debounce_min_seconds,
+        ai_debounce_max_seconds=account.ai_debounce_max_seconds,
+        restrict_au_mobile_only=account.restrict_au_mobile_only,
         catchup_cutoff_days=account.catchup_cutoff_days,
+        throughput_limit=account.throughput_limit,
+        quiet_hours_start=account.quiet_hours_start,
+        quiet_hours_end=account.quiet_hours_end,
         is_enabled=account.is_enabled,
         has_credentials=has_creds,
         created_at=account.created_at,
@@ -77,10 +85,18 @@ async def create_sms_account(
         is_enabled=payload.is_enabled,
         autoresponder_enabled=payload.autoresponder_enabled,
         autoresponder_text=payload.autoresponder_text,
+        autoresponder_cooldown_days=payload.autoresponder_cooldown_days,
+        autoresponder_delay_seconds=payload.autoresponder_delay_seconds,
         ai_enabled=payload.ai_enabled,
         ai_mode=payload.ai_mode,
         line_prompt=payload.line_prompt,
-        catchup_cutoff_days=payload.catchup_cutoff_days
+        ai_debounce_min_seconds=payload.ai_debounce_min_seconds,
+        ai_debounce_max_seconds=payload.ai_debounce_max_seconds,
+        restrict_au_mobile_only=payload.restrict_au_mobile_only,
+        catchup_cutoff_days=payload.catchup_cutoff_days,
+        throughput_limit=payload.throughput_limit,
+        quiet_hours_start=payload.quiet_hours_start,
+        quiet_hours_end=payload.quiet_hours_end,
     )
     db.add(account)
     db.commit()
@@ -146,6 +162,12 @@ async def update_sms_account(
             if not value:
                 raise HTTPException(status_code=422, detail="Sender address must be a valid E.164 phone number.")
         setattr(account, field, value)
+
+    if account.ai_debounce_min_seconds > account.ai_debounce_max_seconds:
+        raise HTTPException(
+            status_code=422,
+            detail="ai_debounce_min_seconds must be less than or equal to ai_debounce_max_seconds.",
+        )
 
     account.updated_at = datetime.now(timezone.utc)
     db.commit()

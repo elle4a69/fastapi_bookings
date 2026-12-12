@@ -327,5 +327,8 @@ def create_public_booking(
         raise
 
     db.refresh(booking)
+    if booking.status == BookingStatus.CONFIRMED:
+        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+        enqueue_booking_confirmation_sms(db, booking)
     return {"ok": True, "data": booking}
 

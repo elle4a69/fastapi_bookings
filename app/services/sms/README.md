@@ -19,6 +19,7 @@ The SMS Assistant module owns:
 - Human takeover state management (`auto-reply` vs `human-takeover`).
 - Contactless self-arrival check-in chime and continuous background arrival alert chime worker (`start_arrival_alert_worker_loop`, polling every 60s).
 - Sanitized transactional outbox worker error logging preventing persistence of stack traces, paths, or secrets.
+- Opt-in Booking Confirmation SMS & Scheduled Booking Reminder Worker (`booking_notification_service.py`, `short_link_service.py`): deterministic `SmsAccount` selection, encrypted `/a/{code}` arrival short-link issuance & active-link reuse, `Tenant.timezone`-aware template rendering (`{name}`, `{service}`, `{provider}`, `{when}`, `{date}`, `{time}`, `{arrival_link}`), tenant-prefixed `NotificationLog.dedupe_key` idempotency (`f2c6d8e0a743`), 120-minute anti-spam lead-time guard, reschedule-aware dedupe reset, quiet-hours deferral without premature log writes, and `STOP` opt-out enforcement.
 
 This module deliberately avoids direct network dispatch inside request threads (delegating to transactional outbox workers), cross-tenant/account dialogue context sharing, and direct booking or durable-knowledge mutation from conversation routes. FastAPI Bookings remains the booking authority; the explicitly confirmed conversational-booking workflow is a separate delivery stage.
 
@@ -65,6 +66,8 @@ flowchart TD
 - [arrival_event_broker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_event_broker.py): Thread-safe, loop-safe async pub/sub SSE broker partitioned by `tenant_id` (staff) and `arrival_session_id` (customer) with periodic keepalive formatting.
 - [arrival_concierge_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_concierge_service.py): Fail-closed OpenAI Waiting Concierge for Arrival v2 customer chat (raises `ConciergeUnavailableError` -> HTTP `503` when `OPENAI_API_KEY` is missing or upstream fails; never substitutes synthetic fallback prose).
 - [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
+- [booking_notification_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_notification_service.py): Transactional opt-in booking confirmation SMS (`enqueue_booking_confirmation_sms`) and ~30s throttled scheduled booking reminder worker (`process_due_booking_reminders`) with deterministic `SmsAccount` selection, `NotificationLog.dedupe_key` idempotency, reschedule reset, lead-time guard, quiet-hours deferral, and `STOP` opt-out enforcement.
+- [short_link_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/short_link_service.py): Shared native Postgres arrival short-link helpers (`create_arrival_short_link`, `get_active_arrival_short_link`, `format_arrival_short_url`) used by both `app/api/routers/short_links.py` and `booking_notification_service.py`.
 - [bootcamp.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp.py): Isolated storage, calibrated traits, personas, and orchestration primitives (`BootcampRunner`) for SMS Bootcamp.
 - [bootcamp_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp_service.py): AI Bootcamp simulation service for Tori reply generation and information request resolution.
 - [bulk_campaign_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bulk_campaign_service.py): Native rate-limited, time-windowed Bulk SMS Campaigns (`process_bulk_sms_campaigns`, direct transport dispatch, crash recovery for expired `sending` leases as `INTERRUPTED_SEND`, fail-closed IANA `ZoneInfo` window checks, quota pause) and Per-Account `STOP`/`UNSTOP` opt-out enforcement (`is_phone_opted_out`, `handle_inbound_opt_out_keyword` with zero booking false positives).
@@ -102,7 +105,7 @@ MMS_MEDIA_DIR=/app/data/mms_media
 ```
 
 ### Models & Schema Dependencies
-Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/) (latest Port 1A migration `e1b5c7d9f632`):
+Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/) and [app/models/notification.py](file:///F:/Projects/fastapi_bookings/app/models/notification.py) (latest Port 1B migration `f2c6d8e0a743`):
 - `sms_accounts`: Gateway credentials, transport type, prompt profiles, AI mode (`off`, `draft`, `autopilot`), `autoresponder_cooldown_days`, `autoresponder_delay_seconds`, `ai_debounce_min_seconds`, `ai_debounce_max_seconds`, and `restrict_au_mobile_only`.
 - `sms_conversations`: Thread state, customer phone number, active client link, `unread_count`, `state`, and `deleted_at` (soft-delete with auto-reopen on new inbound SMS).
 - `sms_messages`: Individual SMS/MMS messages with direction, status, `customer_turn_ref`, and lightweight disk-backed `ai_metadata["attachments"]`.

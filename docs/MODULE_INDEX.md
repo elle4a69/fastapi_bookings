@@ -23,7 +23,7 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/schemas/` | Pydantic Schema Contracts | `__init__.py`, `booking.py`, `appointment_workflow.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/schemas/README.md) |
 | `app/services/assistant/` | Assistant Runtime Services | `__init__.py`, `runtime_context.py`, `runtime_service.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/assistant/README.md) |
 | `app/services/auth/` | Application Business Services | `__init__.py`, `google_oidc.py`, `platform_owner_authority.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/auth/README.md) |
-| `app/services/booking/` | Core Booking Engine | `__init__.py`, `operational_window.py`, `availability_service.py` | `py -3.11 -m pytest tests/test_dynamic_itinera...` | **Compliant (Rule 10)** | [README.md](app/services/booking/README.md) |
+| `app/services/booking/` | Core Booking Engine | `ai_orchestrator.py`, `__init__.py`, `operational_window.py` | `py -3.11 -m pytest tests/test_dynamic_itinera...` | **Compliant (Rule 10)** | [README.md](app/services/booking/README.md) |
 | `app/services/business_assistant/gpt_live/` | Business Assistant Foundation | `session_config.json`, `runtime.py`, `router.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/business_assistant/gpt_live/README.md) |
 | `app/services/business_assistant/onboarding/` | Business Assistant Foundation | `__init__.py`, `errors.py`, `schemas.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/business_assistant/onboarding/README.md) |
 | `app/services/business_assistant/` | Business Assistant Foundation | `business_assistant.py`, `onboarding.py`, `schemas.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/business_assistant/README.md) |
@@ -145,7 +145,7 @@ The `app/services/resident_agent/` module provides persistent, autonomous codeba
 
 #### [SMS Assistant & Autonomous Dialogue Engine](app/services/sms/README.md) (`app/services/sms`)
 The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication. - Tenant-scoped direct SMS/MMS transp...
-- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_event_broker.py`, `arrival_concierge_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `bulk_campaign_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`
+- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_event_broker.py`, `arrival_concierge_service.py`, `booking_facade.py`, `booking_notification_service.py`, `short_link_service.py`, `bootcamp.py`, `bootcamp_service.py`, `bulk_campaign_service.py`, `curator_service.py`, `inbound_service.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -181,7 +181,7 @@ The **Channel-Neutral Messaging Module** introduces an omnichannel domain model 
 
 #### [Booking Domain Service & Dynamic Itinerary Engine](app/services/booking/README.md) (`app/services/booking`)
 The `app.services.booking` module is the authoritative domain engine for: - **5-Segment Operational Window Engine**: Calculating exact operational boundaries for in-call and out-call appointments:   `[Inbound Operational Travel] -> [Pre-Buffer] -> [C...
-- **Key Files**: `__init__.py`, `operational_window.py`, `availability_service.py`, `slot_allocation_service.py`, `itinerary_service.py`, `appointment_workflow_service.py`, `conversational_booking_service.py`
+- **Key Files**: `ai_orchestrator.py`, `__init__.py`, `operational_window.py`, `availability_service.py`, `slot_allocation_service.py`, `itinerary_service.py`, `appointment_workflow_service.py`, `conversational_booking_service.py`
 - **Verification**: `py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
@@ -469,4 +469,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 10:22:21Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 22:48:02Z by `scripts/index_living_docs.py`.*

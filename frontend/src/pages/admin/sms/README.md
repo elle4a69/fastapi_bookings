@@ -17,7 +17,7 @@ Key responsibilities:
 ### Directory Layout
 ```
 frontend/src/pages/admin/sms/
-├── accounts.tsx                # Tenant SMS lines & transport adapters (Simulator, MobileMessage, Android SMS Gateway)
+├── accounts.tsx                # Tenant SMS lines & transport adapters (Simulator, MobileMessage, Android SMS Gateway) plus quiet hours, throughput, catch-up cutoff, autoresponder cooldown/delay, AI debounce bounds & AU mobile safety controls
 ├── agent-console-tab.tsx       # Honest unavailable-state notice; no coding-worker controls or generated activity
 ├── appointment-workflows-tab.tsx # Autonomous appointment monitoring queue, ETA/nudge/resolve controls & atomic reschedule drawer
 ├── arrivals-tab.tsx            # Customer arrivals monitoring & acknowledgement board

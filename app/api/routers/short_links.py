@@ -28,13 +28,19 @@ from ...models.sms_arrival import SmsArrivalSession
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...services.sms.arrival_service import arrival_expires_at, hash_arrival_token
+from ...services.sms.short_link_service import (
+    ShortLinkExpiredError,
+    ShortLinkNotFoundError,
+    ShortLinkUnavailableError,
+    ShortLinkValidationError,
+    create_arrival_short_link,
+    generate_short_code,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["short-links"])
 
-_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-_CODE_LENGTH = 8
 _MAX_URL_LENGTH = 2048
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
@@ -187,7 +193,7 @@ def _validate_general_target_url(raw_url: Optional[str], request: Request) -> st
 
 
 def _generate_short_code() -> str:
-    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+    return generate_short_code()
 
 
 @router.post(
@@ -232,64 +238,46 @@ async def create_short_link(
             )
 
         raw_token = payload.arrival_token.get_secret_value().strip()
-        row = (
-            db.query(SmsArrivalSession, Booking)
-            .join(Booking, Booking.id == SmsArrivalSession.booking_id)
-            .filter(
-                SmsArrivalSession.id == payload.arrival_session_id,
-                Booking.tenant_id == tenant.id,
+        try:
+            short_link = create_arrival_short_link(
+                db,
+                tenant_id=tenant.id,
+                arrival_session_id=payload.arrival_session_id,
+                raw_token=raw_token,
+                created_by_user_id=admin.id,
+                expires_at=resolved_expires_at,
+                commit=True,
+                now=now,
             )
-            .first()
-        )
-        if row is None:
+        except ShortLinkNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Arrival session not found.",
-            )
-        arrival_session, booking = row
-
-        try:
-            token_digest = hash_arrival_token(raw_token)
-        except Exception:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid arrival token.",
+                detail=str(exc),
             ) from None
-
-        if not hmac.compare_digest(token_digest, arrival_session.token):
+        except ShortLinkValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Arrival token does not match arrival session.",
-            )
-
-        session_expires_at = arrival_expires_at(arrival_session, booking)
-        if session_expires_at <= now:
+                detail=str(exc),
+            ) from None
+        except ShortLinkExpiredError as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Arrival session has expired.",
-            )
-
-        if resolved_expires_at is not None:
-            if resolved_expires_at <= now:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="expires_at must be in the future.",
-                )
-            resolved_expires_at = min(resolved_expires_at, session_expires_at)
-        else:
-            resolved_expires_at = session_expires_at
-
-        try:
-            encrypted_fragment = encrypt_arrival_fragment(raw_token)
-        except ValueError as exc:
-            logger.error("Failed to encrypt arrival short link fragment: %s", exc)
+                detail=str(exc),
+            ) from None
+        except ShortLinkUnavailableError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Short link encryption is unavailable.",
+                detail=str(exc),
             ) from None
 
-        arrival_session_id = arrival_session.id
-        validated_target_url = None
+        return ShortLinkCreateResponse(
+            id=short_link.id,
+            code=short_link.code,
+            kind=short_link.kind,
+            short_path=f"/a/{short_link.code}",
+            expires_at=short_link.expires_at,
+            created_at=short_link.created_at,
+        )
 
     short_link: Optional[ShortLink] = None
     for _ in range(5):
