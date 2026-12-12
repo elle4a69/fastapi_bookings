@@ -198,8 +198,6 @@ from contextlib import asynccontextmanager
 async def app_lifespan(app: FastAPI):
     curator_stop_event = None
     curator_worker_task = None
-    projection_stop_event = None
-    projection_worker_task = None
     arrival_alert_stop_event = None
     arrival_alert_worker_task = None
 
@@ -236,20 +234,6 @@ async def app_lifespan(app: FastAPI):
                 logging.getLogger(__name__).info("Curator background worker task started")
             except Exception as exc:
                 logging.getLogger(__name__).warning("Failed starting curator worker: %s", exc)
-
-        if settings.PROJECTION_WORKER_ENABLED:
-            try:
-                from .services.knowledge.projection_worker import start_projection_worker_loop
-                projection_stop_event = asyncio.Event()
-                projection_worker_task = asyncio.create_task(
-                    start_projection_worker_loop(
-                        interval_seconds=settings.PROJECTION_WORKER_INTERVAL_SECONDS,
-                        stop_event=projection_stop_event,
-                    )
-                )
-                logging.getLogger(__name__).info("Projection background worker task started")
-            except Exception as exc:
-                logging.getLogger(__name__).warning("Failed starting projection worker: %s", exc)
 
     # Codex Control Centre initialization and startup sweep
     try:
@@ -293,13 +277,6 @@ async def app_lifespan(app: FastAPI):
             await asyncio.wait_for(arrival_alert_worker_task, timeout=5.0)
         except Exception as exc:
             logging.getLogger(__name__).warning("Arrival alert worker shutdown error: %s", exc)
-
-    if projection_stop_event and projection_worker_task:
-        try:
-            projection_stop_event.set()
-            await asyncio.wait_for(projection_worker_task, timeout=5.0)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Projection worker shutdown error: %s", exc)
 
     if curator_stop_event and curator_worker_task:
         try:

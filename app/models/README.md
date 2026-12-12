@@ -19,7 +19,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
 - **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsChatwootBinding`, `SmsQuickTool`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
-- **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `KnowledgeGraphProjection`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
+- **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
 - **Business Assistant**: `BusinessAssistantConversation`, `BusinessAssistantMessage`, `BusinessAssistantToolRun`, `BusinessAssistantMemory`, `BusinessAssistantOnboardingProgress`, `SupportTicketDeduplicationClaim`, `SupportTicketEvent`, `AssistantErrorLog`.
 - **Support Tickets**: `SupportTicket`, `SupportTicketMessage`, `SupportTicketAuditEvent` (tenant-scoped support tickets with threaded messages, append-only audit events, triage priority, idempotency, error context, and external codex thread coordination).
 
@@ -49,7 +49,6 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── gdpr_consent.py           # GdprConsent compatibility export module
 ├── general_systems.py        # PluginState, GdprConsent (plugin toggles and GDPR consent logs)
 ├── invitation.py             # TenantInvitation (single-use cryptographic tokens, roles, status lifecycle)
-├── knowledge_projection.py   # KnowledgeGraphProjection (outbox ledger bridging PostgreSQL to Graphiti/Neo4j)
 ├── learning_event.py         # LearningEvent (human-in-the-loop learning signals & worker leasing)
 ├── location.py               # Location, LocationProvider, LocationService, LocationCategory, LocationProduct
 ├── management_review_request.py # ManagementReviewRequest (staff/owner escalation review queue)
@@ -97,8 +96,6 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
   * HNSW Cosine Index: `ix_curated_memories_embedding_hnsw` on `embedding` using `hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)` (migration `j1k2m3n4p5q6`).
 - [`BookingSlotAllocation`](file:///f:/Projects/fastapi_bookings/app/models/booking_slot_allocation.py#L17):
   * `UniqueConstraint("provider_id", "slot_time", name="uq_provider_slot_allocation")`: Discrete 15-minute slot allocation locking table.
-- [`KnowledgeGraphProjection`](file:///f:/Projects/fastapi_bookings/app/models/knowledge_projection.py#L35):
-  * Outbox ledger tracking synchronization status (`pending`, `processing`, `projected`, `retry`, `dead_letter`) to Graphiti.
 - [`SmsBootcampMessage`](file:///f:/Projects/fastapi_bookings/app/models/sms_bootcamp.py#L77):
   * `status = Column(String(32), nullable=False, default="pending", server_default="pending")`: Real database column backed by linear migration `k2m3n4p5q6r7`, superseding previous property hack.
 - [`SupportTicket`](file:///f:/Projects/fastapi_bookings/app/models/support_ticket.py#L32):

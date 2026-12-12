@@ -101,7 +101,7 @@ export const ProvenanceLifecycleDrawer: React.FC<ProvenanceLifecycleDrawerProps>
             {title}
           </SheetTitle>
           <SheetDescription className="text-xs text-muted-foreground">
-            Full deterministic audit trail spanning relational authority, Graphiti projection outbox, and Redis cache epoch invalidation.
+            Full deterministic audit trail spanning relational authority, PostgreSQL pgvector semantic indexing, and Redis cache epoch invalidation.
           </SheetDescription>
         </SheetHeader>
 
@@ -171,11 +171,11 @@ export const ProvenanceLifecycleDrawer: React.FC<ProvenanceLifecycleDrawerProps>
           </div>
         </div>
 
-        {/* Section 3: Epistemic Graph & Projection Outbox */}
+        {/* Section 3: PostgreSQL pgvector Provenance */}
         <div className="space-y-2.5">
           <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider flex items-center gap-1.5">
             <Network className="h-3.5 w-3.5 text-indigo-500" />
-            3. Epistemic Graph & Outbox Projection
+            3. PostgreSQL pgvector Provenance
           </h4>
 
           <div className="p-3.5 rounded-lg border bg-card space-y-2 text-xs font-mono">
@@ -187,18 +187,18 @@ export const ProvenanceLifecycleDrawer: React.FC<ProvenanceLifecycleDrawerProps>
             </div>
 
             <div className="flex items-center justify-between text-muted-foreground">
-              <span>Projection Status:</span>
+              <span>Storage / Index Status:</span>
               <Badge
                 variant="outline"
                 className="text-[10px] capitalize bg-primary/5 text-primary border-primary/20"
               >
-                {memory?.graph_projection_status || node?.projection_status || 'projected'}
+                {(memory?.graph_projection_status || node?.projection_status || 'postgres_primary').replace(/_/g, ' ')}
               </Badge>
             </div>
 
             {memory?.projection_id && (
               <div className="flex items-center justify-between text-muted-foreground">
-                <span>Projection Outbox ID:</span>
+                <span>Index Reference ID:</span>
                 <span className="text-foreground truncate max-w-[220px]">
                   {memory.projection_id}
                 </span>

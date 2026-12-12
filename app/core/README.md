@@ -183,14 +183,13 @@ Raw spans are scrubbed by `_FilteringSpanExporter` / `SanitizedSpanProxy`:
 
 ### 5.5 Admin System Health Endpoint
 
-The `GET /api/admin/system/health` endpoint (implemented in [`app/api/routers/system.py`](file:///f:/Projects/fastapi_bookings/app/api/routers/system.py)) uses two functions from `app/core/` to measure live service latency:
+The `GET /api/admin/system/health` endpoint (implemented in [`app/api/routers/system.py`](file:///f:/Projects/fastapi_bookings/app/api/routers/system.py)) uses `app/core/redis.py` and the injected SQLAlchemy session to measure live service latency:
 
 | Core Function | Used By | Purpose |
 |---|---|---|
 | `get_redis_client()` in `redis.py` | `_check_redis()` | Issue a real `PING` and measure round-trip ms |
-| `get_neo4j_driver()` in `graphiti_client.py` | `_check_neo4j()` | Run `RETURN 1` and measure round-trip ms |
 
-The health endpoint never crashes — each probe is wrapped in `try/except`. If Redis or Neo4j is unavailable the service is reported as `"down"` and `api_status` is set to `"degraded"`.
+The health endpoint never crashes — each probe is wrapped in `try/except`. If Redis or PostgreSQL is unavailable the service is reported as `"down"` and `api_status` is set to `"degraded"`.
 
 **Background workers:** No Celery/ARQ queue system is configured. The endpoint reports `background_workers` as `{ status: "ok", latency_ms: null, detail: "source=none; no distributed task queue is configured" }` rather than inventing a fake count.
 
@@ -211,7 +210,7 @@ The health endpoint never crashes — each probe is wrapped in `try/except`. If 
 - **Hashed Identifiers in Caches**: OTP cache keys hash phone numbers (`fb:otp:{tenant_id}:{sha256(phone)}`) so cleartext customer numbers are never stored in cache keys.
 - **Mapbox Token Isolation**: The geocoding API token is server-side only; coordinates are what the API returns, not the token.
 - **JWT Purpose Isolation (`security.py`)**: `decode_access_token(token, expected_purpose=None)` fails closed (`None`) whenever `payload.get("purpose") != expected_purpose`, preventing single-purpose tokens (such as 2-minute `purpose="xai_ws_relay"` WebSocket relay JWTs) from being replayed on standard REST authentication endpoints.
-- **Production Default-Secret Fail-Closed Guards (`config.py`)**: In `APP_ENV in ("production", "prod")`, `Settings.validate_production_security` raises `ValueError` at startup if `FLEXPRICE_WEBHOOK_SECRET` (`""` / `"test-flexprice-webhook-secret"`), `FLEXPRICE_API_KEY` (`""` / `"test-flexprice-api-key"`), or `CODEX_CONTROL_CENTRE_TOKEN` (`""` / `"local_secret"`) retain empty or development default values, or if `FLEXPRICE_SANDBOX_PORTAL_URL` is non-empty (in addition to `LOCAL_AUTH_BYPASS`, `SECRET_KEY`, `PUBLIC_API_KEY`, SQLite, and `NEO4J_PASSWORD`).
+- **Production Default-Secret Fail-Closed Guards (`config.py`)**: In `APP_ENV in ("production", "prod")`, `Settings.validate_production_security` raises `ValueError` at startup if `FLEXPRICE_WEBHOOK_SECRET` (`""` / `"test-flexprice-webhook-secret"`), `FLEXPRICE_API_KEY` (`""` / `"test-flexprice-api-key"`), or `CODEX_CONTROL_CENTRE_TOKEN` (`""` / `"local_secret"`) retain empty or development default values, or if `FLEXPRICE_SANDBOX_PORTAL_URL` is non-empty (in addition to `LOCAL_AUTH_BYPASS`, `SECRET_KEY`, `PUBLIC_API_KEY`, and SQLite).
 
 ---
 

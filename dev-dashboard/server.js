@@ -281,7 +281,6 @@ function enrichContainer(c) {
     group = 'FastAPI Bookings';
     if (name.includes('postgres')) role = 'PostgreSQL 16 + pgvector Database';
     else if (name.includes('redis')) role = 'Redis 7 Cache & Task Queue';
-    else if (name.includes('neo4j')) role = 'Neo4j 5 Graph Database';
     else role = 'FastAPI Application Container';
   } else if (name.includes('shorturls')) {
     group = 'ShortURLs';

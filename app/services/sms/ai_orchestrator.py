@@ -455,7 +455,6 @@ def _safe_local_reply(
     normalized = message_body.strip().lower()
     from ..knowledge.gateway import knowledge_gateway
     from ..knowledge.types import RetrievalQuery
-    from ...core.config import settings
     try:
         res = knowledge_gateway.retrieve(
             RetrievalQuery(
@@ -474,33 +473,6 @@ def _safe_local_reply(
     except Exception:
         pass
 
-    if settings.GRAPH_KNOWLEDGE_ENABLED:
-        # Phase 13: Stop legacy reads of SmsKnowledgeEntry when GRAPH_KNOWLEDGE_ENABLED is True (Spec 27, 46)
-        return "[[HANDOFF: inquiry requires staff assistance]]"
-
-    entries_query = db.query(SmsKnowledgeEntry).filter(
-        SmsKnowledgeEntry.tenant_id == conversation.tenant_id,
-        SmsKnowledgeEntry.status == "approved",
-        or_(
-            SmsKnowledgeEntry.provider_id.is_(None),
-            SmsKnowledgeEntry.provider_id == conversation.provider_id,
-        ),
-    )
-    if conversation.sms_account_id is not None:
-        entries_query = entries_query.filter(
-            or_(
-                SmsKnowledgeEntry.sms_account_id.is_(None),
-                SmsKnowledgeEntry.sms_account_id == conversation.sms_account_id,
-            )
-        )
-    else:
-        entries_query = entries_query.filter(SmsKnowledgeEntry.sms_account_id.is_(None))
-    entries = entries_query.all()
-    for entry in entries:
-        category = (entry.category or "").lower()
-        keywords = [word.lower() for word in entry.text.split() if len(word) > 4]
-        if (category and category in normalized) or any(word in normalized for word in keywords):
-            return entry.text
     return "[[HANDOFF: inquiry requires staff assistance]]"
 
 def run_local_rules_engine(

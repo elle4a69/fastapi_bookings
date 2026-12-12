@@ -13,6 +13,8 @@ from app.services.knowledge.types import (
     KnowledgeScope,
     RetrievalQuery,
     RetrievalResult,
+    format_group_id,
+    resolve_query_group_ids,
 )
 from app.services.knowledge.policy import (
     is_dynamic_operational_data,
@@ -26,11 +28,6 @@ from app.services.knowledge.cache import (
     hash_query,
     increment_provider_epoch,
     increment_tenant_epoch,
-)
-from app.services.knowledge.graphiti_client import (
-    format_group_id,
-    ping_neo4j,
-    resolve_query_group_ids,
 )
 from app.services.knowledge.gateway import KnowledgeGateway
 
@@ -165,28 +162,26 @@ class TestRedisCacheAndEpochs:
 
 
 class TestKnowledgeGateway:
-    """Test KnowledgeGateway fallback, cache hit, and validation behavior."""
+    """Test KnowledgeGateway primary PostgreSQL retrieval, cache hit, and validation behavior."""
 
-    def test_gateway_fallback_when_disabled(self, monkeypatch):
-        monkeypatch.setattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False)
+    def test_gateway_retrieve_and_cache_hit(self, db_session):
         gateway = KnowledgeGateway()
         query = RetrievalQuery(
             tenant_id=1,
             provider_id=2,
             query="What is the cancellation policy?",
         )
-        # When GRAPH_KNOWLEDGE_ENABLED is False
-        result = gateway.retrieve(query)
+        result = gateway.retrieve(query, db=db_session)
         assert isinstance(result, RetrievalResult)
-        assert result.metadata.get("enabled") is False
+        assert result.metadata.get("rollout_mode") == "pgvector_primary"
         assert result.metadata.get("cache_hit") is False
         assert isinstance(result.facts, list)
 
         # Subsequent retrieval for same query hits the cache
-        cached_result = gateway.retrieve(query)
+        cached_result = gateway.retrieve(query, db=db_session)
         assert cached_result.metadata.get("cache_hit") is True
 
-    def test_gateway_invalidation_busts_cache(self):
+    def test_gateway_invalidation_busts_cache(self, db_session):
         gateway = KnowledgeGateway()
         gateway.invalidate(tenant_id=2, provider_id=4)
         query = RetrievalQuery(
@@ -194,17 +189,17 @@ class TestKnowledgeGateway:
             provider_id=4,
             query="Cancellation grace period?",
         )
-        r1 = gateway.retrieve(query)
+        r1 = gateway.retrieve(query, db=db_session)
         assert r1.metadata.get("cache_hit") is False
 
-        r2 = gateway.retrieve(query)
+        r2 = gateway.retrieve(query, db=db_session)
         assert r2.metadata.get("cache_hit") is True
 
         # Invalidate provider cache
         gateway.invalidate(tenant_id=2, provider_id=4)
 
         # Cache should now miss
-        r3 = gateway.retrieve(query)
+        r3 = gateway.retrieve(query, db=db_session)
         assert r3.metadata.get("cache_hit") is False
 
     def test_gateway_publish_policy_rejection(self):
@@ -235,64 +230,3 @@ class TestKnowledgeGateway:
         )
         # Publishing a valid item succeeds and invalidates cache
         assert gateway.publish(valid_item) is True
-
-    def test_gateway_publish_invokes_add_episode_with_contract_args(self, monkeypatch):
-        from datetime import datetime
-        from unittest.mock import MagicMock
-        from app.services.knowledge import graphiti_client
-        from app.core.config import settings
-
-        monkeypatch.setattr(settings, "GRAPH_KNOWLEDGE_ENABLED", True)
-        mock_client = MagicMock()
-        monkeypatch.setattr(graphiti_client, "_graphiti_instance", mock_client)
-        monkeypatch.setattr(graphiti_client, "_indices_initialized", True)
-        monkeypatch.setattr(graphiti_client, "ping_neo4j", lambda: True)
-
-        gateway = KnowledgeGateway()
-        valid_item = KnowledgeItem(
-            scope=KnowledgeScope(tenant_id=42, provider_id=7),
-            kind=KnowledgeKind.durable_fact,
-            text="Patients can book online 24/7.",
-            authority=Authority.explicit_provider_instruction,
-        )
-        success = gateway.publish(valid_item)
-        assert success is True
-        mock_client.add_episode.assert_called_once()
-        kwargs = mock_client.add_episode.call_args[1]
-        assert kwargs["name"] == "item_durable_fact"
-        assert kwargs["episode_body"] == "Patients can book online 24/7."
-        assert kwargs["source_description"] == "Knowledge gateway event for tenant 42"
-        assert kwargs["group_id"] == "tenant:42:provider:7"
-        assert isinstance(kwargs["reference_time"], datetime)
-
-    def test_neo4j_connectivity_ping_mocked(self, monkeypatch):
-        # Verify ping_neo4j returns True when driver connectivity succeeds
-        from unittest.mock import MagicMock
-        from app.services.knowledge import graphiti_client
-
-        mock_driver = MagicMock()
-        mock_driver.verify_connectivity.return_value = None
-        monkeypatch.setattr(graphiti_client, "get_neo4j_driver", lambda: mock_driver)
-
-        assert ping_neo4j() is True
-        mock_driver.verify_connectivity.assert_called_once()
-
-    def test_neo4j_connectivity_fallback_on_error(self, monkeypatch):
-        # Verify ping_neo4j fails gracefully without throwing when driver raises error
-        from unittest.mock import MagicMock
-        from app.services.knowledge import graphiti_client
-
-        mock_driver = MagicMock()
-        mock_driver.verify_connectivity.side_effect = RuntimeError("Connection refused")
-        monkeypatch.setattr(graphiti_client, "get_neo4j_driver", lambda: mock_driver)
-
-        assert ping_neo4j() is False
-
-    def test_graphiti_client_fallback_when_offline(self, monkeypatch):
-        # When Neo4j is offline/unreachable, get_graphiti_client returns None
-        from app.services.knowledge import graphiti_client
-        monkeypatch.setattr(graphiti_client, "ping_neo4j", lambda: False)
-        monkeypatch.setattr(graphiti_client, "_graphiti_instance", None)
-
-        client = graphiti_client.get_graphiti_client()
-        assert client is None

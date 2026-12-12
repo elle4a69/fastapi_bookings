@@ -135,7 +135,7 @@ def test_health_endpoint_requires_authentication(unauthed_client):
 def test_health_endpoint_returns_valid_shape(health_client, monkeypatch):
     """Authenticated admin gets a well-formed SystemHealthResponse.
 
-    Redis and Neo4j are patched to return 'ok' so we can assert the full
+    Redis is patched to return 'ok' so we can assert the full
     happy-path shape without needing live external services in CI.
     The postgres check always exercises a real (in-memory) DB session.
     """
@@ -145,11 +145,7 @@ def test_health_endpoint_returns_valid_shape(health_client, monkeypatch):
     def fake_redis_ok():
         return ServiceHealthCheck(status="ok", latency_ms=0.5)
 
-    def fake_neo4j_ok():
-        return ServiceHealthCheck(status="ok", latency_ms=1.2)
-
     monkeypatch.setattr(system_module, "_check_redis", fake_redis_ok)
-    monkeypatch.setattr(system_module, "_check_neo4j", fake_neo4j_ok)
 
     client, _user, _tenant = health_client
     response = client.get("/api/admin/system/health")
@@ -159,6 +155,7 @@ def test_health_endpoint_returns_valid_shape(health_client, monkeypatch):
 
     # Top-level api_status
     assert data["api_status"] in ("operational", "degraded", "down")
+    assert "neo4j" not in data
 
     # postgres: real SELECT 1 on in-memory SQLite
     pg = data["postgres"]
@@ -170,11 +167,6 @@ def test_health_endpoint_returns_valid_shape(health_client, monkeypatch):
     rd = data["redis"]
     assert rd["status"] == "ok"
     assert rd["latency_ms"] == 0.5
-
-    # neo4j: patched ok
-    n4j = data["neo4j"]
-    assert n4j["status"] == "ok"
-    assert n4j["latency_ms"] == 1.2
 
     # background_workers: truthful null-source report
     bw = data["background_workers"]
@@ -205,12 +197,7 @@ def test_health_endpoint_degraded_when_redis_down(health_client, monkeypatch):
             detail="Connection refused",
         )
 
-    def fake_neo4j_none():
-        # Neo4j not configured in this scenario
-        return None
-
     monkeypatch.setattr(system_module, "_check_redis", fake_redis_down)
-    monkeypatch.setattr(system_module, "_check_neo4j", fake_neo4j_none)
 
     client, _user, _tenant = health_client
     response = client.get("/api/admin/system/health")
@@ -221,53 +208,3 @@ def test_health_endpoint_degraded_when_redis_down(health_client, monkeypatch):
     assert data["redis"]["status"] == "down"
     assert data["redis"]["latency_ms"] is None
     assert "Connection refused" in (data["redis"].get("detail") or "")
-
-
-def test_health_endpoint_degraded_when_neo4j_down(health_client, monkeypatch):
-    """When Neo4j is down the api_status must be 'degraded'."""
-    from app.api.routers import system as system_module
-    from app.schemas.general_systems import ServiceHealthCheck
-
-    def fake_redis_ok():
-        return ServiceHealthCheck(status="ok", latency_ms=0.3)
-
-    def fake_neo4j_down():
-        return ServiceHealthCheck(
-            status="down",
-            latency_ms=None,
-            detail="ServiceUnavailable",
-        )
-
-    monkeypatch.setattr(system_module, "_check_redis", fake_redis_ok)
-    monkeypatch.setattr(system_module, "_check_neo4j", fake_neo4j_down)
-
-    client, _user, _tenant = health_client
-    response = client.get("/api/admin/system/health")
-    assert response.status_code == 200, response.text
-
-    data = response.json()
-    assert data["api_status"] == "degraded"
-    assert data["neo4j"]["status"] == "down"
-
-
-def test_health_endpoint_operational_when_neo4j_absent(health_client, monkeypatch):
-    """When neo4j returns None (not configured) api_status is 'operational' if postgres+redis ok."""
-    from app.api.routers import system as system_module
-    from app.schemas.general_systems import ServiceHealthCheck
-
-    def fake_redis_ok():
-        return ServiceHealthCheck(status="ok", latency_ms=0.3)
-
-    def fake_neo4j_none():
-        return None
-
-    monkeypatch.setattr(system_module, "_check_redis", fake_redis_ok)
-    monkeypatch.setattr(system_module, "_check_neo4j", fake_neo4j_none)
-
-    client, _user, _tenant = health_client
-    response = client.get("/api/admin/system/health")
-    assert response.status_code == 200, response.text
-
-    data = response.json()
-    assert data["api_status"] == "operational"
-    assert data["neo4j"] is None

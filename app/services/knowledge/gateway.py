@@ -14,13 +14,13 @@ from typing import Any, Dict, List, Optional, Union
 
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.services.knowledge.types import (
     KnowledgeItem,
     KnowledgeKind,
     KnowledgeScope,
     RetrievalQuery,
     RetrievalResult,
+    resolve_query_group_ids,
 )
 from app.services.knowledge.policy import (
     is_dynamic_operational_data,
@@ -37,11 +37,6 @@ from app.services.knowledge.cache import (
     increment_provider_epoch,
     increment_tenant_epoch,
     set_cached_knowledge,
-)
-from app.services.knowledge import graphiti_client
-from app.services.knowledge.graphiti_client import (
-    get_graphiti_client,
-    resolve_query_group_ids,
 )
 from app.services.knowledge.retrieval import (
     retrieve_bounded_knowledge,
@@ -175,9 +170,10 @@ class KnowledgeGateway:
         )
 
     def publish(self, item: KnowledgeItem) -> bool:
-        """Stage or ingest a knowledge item into Graphiti.
+        """Validate a knowledge item against policy and invalidate its cache epoch.
 
         Rejects dynamic operational data (Spec 19) or safety violations.
+        Canonical persistence occurs in PostgreSQL CuratedMemory via the curator services.
         """
         # 1. Policy checks
         if is_dynamic_operational_data(item.text):
@@ -188,70 +184,7 @@ class KnowledgeGateway:
             logger.warning("Rejected safety violation from knowledge ingestion: %s", item.text[:50])
             return False
 
-        # 2. Check feature flags
-        is_write_active = settings.GRAPH_KNOWLEDGE_ENABLED or settings.GRAPH_SHADOW_WRITE
-        if not is_write_active:
-            logger.debug("Graph write skipped (GRAPH_KNOWLEDGE_ENABLED and GRAPH_SHADOW_WRITE are false)")
-            # Invalidate cache so any updated local representations are purged
-            self.invalidate(item.scope.tenant_id, item.scope.provider_id)
-            return True
-
-        # 3. Graphiti ingestion
-        client = graphiti_client.get_graphiti_client()
-        if client is not None:
-            try:
-                # Add episode if available
-                add_ep = getattr(client, "add_episode", None)
-                if add_ep is not None:
-                    import asyncio
-                    import inspect
-                    source_description = f"Knowledge gateway event for tenant {item.scope.tenant_id}"
-                    reference_time = _utc_now()
-                    if inspect.iscoroutinefunction(add_ep):
-                        try:
-                            loop = asyncio.get_running_loop()
-                        except RuntimeError:
-                            loop = None
-
-                        try:
-                            if loop is not None and loop.is_running():
-                                import concurrent.futures
-                                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                                    pool.submit(
-                                        lambda: asyncio.run(
-                                            client.add_episode(
-                                                name=f"item_{item.kind.value}",
-                                                episode_body=item.text,
-                                                source_description=source_description,
-                                                reference_time=reference_time,
-                                                group_id=item.scope.group_id,
-                                            )
-                                        )
-                                    ).result(timeout=5.0)
-                            else:
-                                asyncio.run(
-                                    client.add_episode(
-                                        name=f"item_{item.kind.value}",
-                                        episode_body=item.text,
-                                        source_description=source_description,
-                                        reference_time=reference_time,
-                                        group_id=item.scope.group_id,
-                                    )
-                                )
-                        except Exception as exc:
-                            logger.warning("Graphiti add_episode failed: %s", exc)
-                    else:
-                        client.add_episode(
-                            name=f"item_{item.kind.value}",
-                            episode_body=item.text,
-                            source_description=source_description,
-                            reference_time=reference_time,
-                            group_id=item.scope.group_id,
-                        )
-            except Exception as exc:
-                logger.error("Failed to publish item to Graphiti: %s", exc)
-
-        # 4. Invalidate cache epoch
+        # 2. Invalidate cache epoch
         self.invalidate(item.scope.tenant_id, item.scope.provider_id)
         return True
 

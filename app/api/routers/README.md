@@ -269,8 +269,8 @@ pytest tests/test_role_hierarchy.py -v
 # 5. Test numeric bounds on path parameters
 pytest tests/test_numeric_id_bounds.py -v
 
-# 6. Test granular readiness & diagnostics
-pytest tests/test_production_readiness_drills.py -k test_drill_11 -v
+# 6. Test system health & diagnostics
+pytest tests/test_system_health.py tests/test_wp5_fail_closed.py -v
 
 # 7. Test Assistant Studio policy persistence, scoping lockdown & importer dry-run safety
 pytest tests/test_assistant_studio_policy_and_scoping.py tests/test_assistant_studio_api.py tests/test_curator_import_safety.py -v
@@ -305,7 +305,6 @@ Performs **live connectivity probes** against every service dependency and retur
 |---|---|---|
 | **PostgreSQL / SQLite** | `SELECT 1` via injected DB session | Yes |
 | **Redis** | `PING` via `get_redis_client()` sync pool | Yes |
-| **Neo4j** | `RETURN 1` via driver session (only when `GRAPH_KNOWLEDGE_ENABLED=True`) | Yes |
 | **Background Workers** | `null` / `source=none` — no Celery/ARQ configured | None |
 
 If any probe fails: service is marked `"down"`, `api_status` becomes `"degraded"`. Each check is individually `try/except`-wrapped — the endpoint never crashes.
@@ -319,9 +318,8 @@ If any probe fails: service is marked `"down"`, `api_status` becomes `"degraded"
 The router layer provides unauthenticated public readiness checks (`/health/granular`, `/readiness`) and admin-scoped diagnostics (`/diagnostics/readiness`, `/api/admin/diagnostics/readiness`):
 - **PostgreSQL Database Connectivity**: Verified via lightweight `SELECT 1` ping.
 - **Redis Cache Subsystem**: Checked via real sync ping against connection pool.
-- **Neo4j / Graphiti Engine**: Validated through driver connectivity and `ping_neo4j()` session execution.
-- **Background Outbox Lag**: Quantifies pending and dead-letter projection queues (`knowledge_graph_projections`) and learning events (`learning_events`).
-- **Telemetry & Celery Worker Status**: Evaluates tracing initialization and worker queue responsiveness.
+- **Background Queue Lag**: Quantifies pending `learning_events` awaiting curation.
+- **Telemetry & Worker Status**: Evaluates tracing initialization and curator worker responsiveness.
 - **Response Format**: Status 200 with `status: "ready"` if all critical subsystems are online; Status 503 with degraded component details if any core dependency fails.
 
 ### 8.3 Platform SaaS Deep Readiness Probe (WP5: `GET /api/platform/health/readiness` & `/health/ready`)

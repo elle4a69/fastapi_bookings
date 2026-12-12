@@ -161,15 +161,18 @@ def test_pipeline_status_endpoint(curator_env, client: TestClient):
         "Event Trigger",
         "Unified Curator",
         "Relational Authority",
-        "Projection Worker",
+        "Vector Index (pgvector)",
         "Epistemic Graph",
         "Gateway & Cache",
     ]
+    assert data["postgres_online"] is True
+    assert data["vector_store_online"] is True
 
     qc = data["queue_counters"]
     assert qc["active_memories"] >= 2
     assert "pending_curation" in qc
-    assert "neo4j_node_count" in qc
+    assert "vector_indexed_count" in qc
+    assert qc["pending_projections"] == 0
     assert "redis_cache_hit_ratio" in qc
 
 
@@ -183,13 +186,13 @@ def test_list_curated_memories_and_filters(curator_env, client: TestClient):
     items = resp.json()
     assert len(items) == 2
 
-    # Check projection status mapping
+    # Check projection status mapping (PostgreSQL primary)
     mem1_item = next(i for i in items if i["id"] == curator_env["mem1"].id)
-    assert mem1_item["graph_projection_status"] == "projected"
+    assert mem1_item["graph_projection_status"] == "postgres_primary"
     assert mem1_item["is_tenant_shared"] is False
 
     mem2_item = next(i for i in items if i["id"] == curator_env["mem2"].id)
-    assert mem2_item["graph_projection_status"] == "none"
+    assert mem2_item["graph_projection_status"] == "postgres_primary"
     assert mem2_item["is_tenant_shared"] is True
 
     # 2. Filter by provider
@@ -244,7 +247,7 @@ def test_create_curated_memory_success(db_session, curator_env, client: TestClie
     assert data["category"] == "facilities"
     assert data["authority"] == "owner_verified"
     assert data["status"] == "active"
-    assert data["graph_projection_status"] == "pending"
+    assert data["graph_projection_status"] == "postgres_primary"
 
     # Verify real DB persistence
     mem = db_session.query(CuratedMemory).filter(CuratedMemory.id == data["id"]).first()
@@ -252,15 +255,13 @@ def test_create_curated_memory_success(db_session, curator_env, client: TestClie
     assert mem.tenant_id == curator_env["tenant_a"].id
     assert mem.content_hash is not None
 
-    # Verify real projection outbox record was created
+    # Verify no Neo4j projection outbox record was created
     proj = (
         db_session.query(KnowledgeGraphProjection)
         .filter(KnowledgeGraphProjection.curated_memory_id == mem.id)
         .first()
     )
-    assert proj is not None
-    assert proj.status == "pending"
-    assert proj.graph_group_id == f"tenant:{curator_env['tenant_a'].id}:provider:{curator_env['provider_a1'].id}"
+    assert proj is None
 
 
 def test_create_curated_memory_rejects_dynamic_leak(curator_env, client: TestClient):
@@ -361,30 +362,6 @@ def test_quarantine_and_retract_curated_memory(db_session, curator_env, client: 
     assert mem_del.status == "superseded"
 
 
-def test_reproject_curated_memory(db_session, curator_env, client: TestClient):
-    """POST /api/admin/assistant-studio/curator/memories/{id}/reproject enqueues outbox projection."""
-    headers = _auth_headers(curator_env["tenant_a"], curator_env["admin_a"])
-    mem_id = curator_env["mem2"].id  # Originally had no projection
-
-    resp = client.post(
-        f"/api/admin/assistant-studio/curator/memories/{mem_id}/reproject",
-        headers=headers,
-    )
-    assert resp.status_code == status.HTTP_200_OK
-    data = resp.json()
-    assert data["ok"] is True
-    assert data["status"] == "pending"
-
-    # Verify real projection outbox record exists in DB
-    proj = (
-        db_session.query(KnowledgeGraphProjection)
-        .filter(KnowledgeGraphProjection.curated_memory_id == mem_id)
-        .first()
-    )
-    assert proj is not None
-    assert proj.status == "pending"
-
-
 def test_get_epistemic_graph_nodes_and_edges(curator_env, client: TestClient):
     """GET /api/admin/assistant-studio/curator/graph-nodes builds graph structure with central provider."""
     headers = _auth_headers(curator_env["tenant_a"], curator_env["admin_a"])
@@ -420,6 +397,8 @@ def test_get_epistemic_graph_nodes_and_edges(curator_env, client: TestClient):
     # Verify directed edges have ontological labels
     edge_relations = {e["relation"] for e in edges}
     assert any(r in edge_relations for r in ["SUPPORTED_BY", "APPLIES_WHEN", "PREFERS", "HAS_BOUNDARY"])
+    assert graph["stats"]["postgres_online"] is True
+    assert graph["stats"]["vector_store_online"] is True
 
 
 def test_cross_tenant_isolation_boundary(curator_env, client: TestClient):
@@ -447,14 +426,7 @@ def test_cross_tenant_isolation_boundary(curator_env, client: TestClient):
     )
     assert resp_del.status_code == status.HTTP_404_NOT_FOUND
 
-    # 4. Tenant B cannot reproject Tenant A's memory
-    resp_reproj = client.post(
-        f"/api/admin/assistant-studio/curator/memories/{mem_a_id}/reproject",
-        headers=headers_b,
-    )
-    assert resp_reproj.status_code == status.HTTP_404_NOT_FOUND
-
-    # 5. Tenant B cannot query graph using Tenant A's provider
+    # 4. Tenant B cannot query graph using Tenant A's provider
     resp_graph = client.get(
         f"/api/admin/assistant-studio/curator/graph-nodes?provider_id={curator_env['provider_a1'].id}",
         headers=headers_b,

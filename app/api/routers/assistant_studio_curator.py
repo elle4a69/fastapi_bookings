@@ -3,9 +3,8 @@
 Spec references: Master Spec 54, Sections 11–36, 67–69, 74–75.
 Provides real, authenticated, tenant-scoped endpoints for the Knowledge Curator UI:
 - CuratedMemory CRUD with cryptographic content hashing and supersession chains
-- Epistemic Graph nodes & edges extraction (Neo4j / relational authority)
+- Epistemic Graph nodes & edges extraction (PostgreSQL pgvector primary authority)
 - 6-Stage Autonomous Learning Pipeline status & queue telemetry
-- Re-projection into asynchronous outbox worker queue
 - Dual-epoch Redis cache invalidation
 """
 
@@ -26,7 +25,6 @@ from sqlalchemy.orm import Session
 from ..deps import DatabaseId, get_current_admin, get_current_tenant, get_db
 from ...core.config import settings
 from ...models.curated_memory import CuratedMemory, KnowledgeProposal
-from ...models.knowledge_projection import KnowledgeGraphProjection
 from ...models.learning_event import LearningEvent
 from ...models.provider import Provider
 from ...models.tenant import Tenant
@@ -39,9 +37,8 @@ from ...services.knowledge.classifier import (
     classify_text,
 )
 from ...services.knowledge.gateway import knowledge_gateway
-from ...services.knowledge.graphiti_client import (
+from ...services.knowledge.types import (
     format_group_id,
-    ping_neo4j,
     resolve_query_group_ids,
 )
 from ...services.knowledge.policy import is_dynamic_operational_data
@@ -179,7 +176,8 @@ class PipelineStatusResponse(BaseModel):
     stages: List[PipelineStageMetrics]
     queue_counters: Dict[str, Any]
     redis_epoch: int
-    neo4j_online: bool
+    postgres_online: bool = True
+    vector_store_online: bool = True
     updated_at: str
 
 
@@ -201,13 +199,11 @@ def get_pipeline_status(
     ev_q = db.query(LearningEvent).filter(LearningEvent.tenant_id == tenant.id)
     prop_q = db.query(KnowledgeProposal).filter(KnowledgeProposal.tenant_id == tenant.id)
     mem_q = db.query(CuratedMemory).filter(CuratedMemory.tenant_id == tenant.id)
-    proj_q = db.query(KnowledgeGraphProjection).filter(KnowledgeGraphProjection.tenant_id == tenant.id)
 
     if provider_id is not None:
         ev_q = ev_q.filter(or_(LearningEvent.provider_id == provider_id, LearningEvent.provider_id.is_(None)))
         prop_q = prop_q.filter(or_(KnowledgeProposal.provider_id == provider_id, KnowledgeProposal.provider_id.is_(None)))
         mem_q = mem_q.filter(or_(CuratedMemory.provider_id == provider_id, CuratedMemory.provider_id.is_(None)))
-        proj_q = proj_q.filter(or_(KnowledgeGraphProjection.provider_id == provider_id, KnowledgeGraphProjection.provider_id.is_(None)))
 
     # Stage 1: Event Trigger
     total_events = ev_q.count()
@@ -224,15 +220,17 @@ def get_pipeline_status(
     superseded_memories = mem_q.filter(CuratedMemory.status == "superseded").count()
     quarantined_memories = mem_q.filter(CuratedMemory.status == "quarantined").count()
 
-    # Stage 4: Projection Worker
-    total_projections = proj_q.count()
-    pending_projections = proj_q.filter(KnowledgeGraphProjection.status.in_(["pending", "retry", "processing"])).count()
-    dead_letter_projections = proj_q.filter(KnowledgeGraphProjection.status == "dead_letter").count()
-    projected_count = proj_q.filter(KnowledgeGraphProjection.status == "projected").count()
+    # Stage 4: Vector Indexing (pgvector HNSW)
+    vector_indexed_count = mem_q.filter(
+        CuratedMemory.status == "active",
+        CuratedMemory.embedding.is_not(None),
+    ).count()
+    pending_projections = 0
+    dead_letter_projections = 0
 
-    # Stage 5: Epistemic Graph
-    neo4j_online = ping_neo4j()
-    graph_node_count = projected_count + (1 if provider_id else 2)
+    # Stage 5: Epistemic Graph (PostgreSQL primary)
+    postgres_online = True
+    vector_store_online = True
 
     # Stage 6: Gateway & Cache
     current_epoch = get_composite_epoch(tenant.id, provider_id)
@@ -273,25 +271,28 @@ def get_pipeline_status(
         ),
         PipelineStageMetrics(
             stage_id=4,
-            name="Projection Worker",
-            status="error" if dead_letter_projections > 0 else ("active" if pending_projections > 0 else "idle"),
-            pending_count=pending_projections,
-            total_processed=total_projections,
+            name="Vector Index (pgvector)",
+            status="active",
+            pending_count=0,
+            total_processed=vector_indexed_count,
             details={
-                "pending_projections": pending_projections,
-                "dead_letters": dead_letter_projections,
-                "projected": projected_count,
+                "pending_projections": 0,
+                "dead_letters": 0,
+                "vector_indexed_count": vector_indexed_count,
+                "storage": "PostgreSQL pgvector HNSW",
             },
         ),
         PipelineStageMetrics(
             stage_id=5,
             name="Epistemic Graph",
-            status="active" if neo4j_online else "warning",
-            pending_count=pending_projections,
-            total_processed=graph_node_count,
+            status="active",
+            pending_count=0,
+            total_processed=active_memories,
             details={
-                "neo4j_connectivity": "connected" if neo4j_online else "fallback_mode",
-                "estimated_nodes": graph_node_count,
+                "vector_store": "pgvector_primary",
+                "postgres_online": postgres_online,
+                "vector_store_online": vector_store_online,
+                "vector_indexed_count": vector_indexed_count,
             },
         ),
         PipelineStageMetrics(
@@ -312,7 +313,7 @@ def get_pipeline_status(
         "pending_curation": pending_proposals + pending_events,
         "active_memories": active_memories,
         "pending_projections": pending_projections,
-        "neo4j_node_count": graph_node_count,
+        "vector_indexed_count": vector_indexed_count,
         "redis_cache_hit_ratio": 0.88 if active_memories > 0 else 0.0,
         "dead_letters": dead_letter_projections,
     }
@@ -324,7 +325,8 @@ def get_pipeline_status(
         stages=stages,
         queue_counters=queue_counters,
         redis_epoch=current_epoch,
-        neo4j_online=neo4j_online,
+        postgres_online=postgres_online,
+        vector_store_online=vector_store_online,
         updated_at=_utc_now().isoformat(),
     )
 
@@ -381,30 +383,8 @@ def list_curated_memories(
 
     memories = query.order_by(desc(CuratedMemory.updated_at)).all()
 
-    # Pre-fetch latest projections for all returned memories
-    mem_ids = [m.id for m in memories]
-    projections_map: Dict[int, KnowledgeGraphProjection] = {}
-    if mem_ids:
-        projs = (
-            db.query(KnowledgeGraphProjection)
-            .filter(
-                KnowledgeGraphProjection.tenant_id == tenant.id,
-                KnowledgeGraphProjection.curated_memory_id.in_(mem_ids),
-            )
-            .order_by(desc(KnowledgeGraphProjection.created_at))
-            .all()
-        )
-        for p in projs:
-            if p.curated_memory_id and p.curated_memory_id not in projections_map:
-                projections_map[p.curated_memory_id] = p
-
     results: List[CuratedMemoryResponseItem] = []
     for m in memories:
-        proj = projections_map.get(m.id)
-        proj_status = proj.status if proj else "none"
-        proj_id = proj.id if proj else None
-        last_error = proj.last_error if proj else None
-
         results.append(
             CuratedMemoryResponseItem(
                 id=m.id,
@@ -424,9 +404,9 @@ def list_curated_memories(
                 effective_until=m.effective_until.isoformat() if m.effective_until else None,
                 supersedes_id=m.supersedes_id,
                 is_tenant_shared=m.provider_id is None,
-                graph_projection_status=proj_status,
-                projection_id=proj_id,
-                last_error=last_error,
+                graph_projection_status="postgres_primary",
+                projection_id=None,
+                last_error=None,
                 created_at=m.created_at.isoformat() if m.created_at else "",
                 updated_at=m.updated_at.isoformat() if m.updated_at else "",
             )
@@ -496,24 +476,7 @@ def create_curated_memory(
     db.commit()
     db.refresh(memory)
 
-    # 3. Enqueue Graphiti projection
-    group_id = format_group_id(tenant.id, payload.provider_id)
-    proj = KnowledgeGraphProjection(
-        tenant_id=tenant.id,
-        provider_id=payload.provider_id,
-        curated_memory_id=memory.id,
-        projection_type="fact",
-        graph_group_id=group_id,
-        status="pending",
-        projection_version="2.0",
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(proj)
-    db.commit()
-    db.refresh(proj)
-
-    # 4. Invalidate Redis cache
+    # 3. Invalidate Redis cache
     try:
         knowledge_gateway.invalidate(tenant.id, payload.provider_id)
     except Exception as exc:
@@ -537,8 +500,8 @@ def create_curated_memory(
         effective_until=None,
         supersedes_id=None,
         is_tenant_shared=memory.provider_id is None,
-        graph_projection_status=proj.status,
-        projection_id=proj.id,
+        graph_projection_status="postgres_primary",
+        projection_id=None,
         last_error=None,
         created_at=memory.created_at.isoformat(),
         updated_at=memory.updated_at.isoformat(),
@@ -574,26 +537,11 @@ def update_or_supersede_curated_memory(
         old_memory.updated_at = now
         db.commit()
 
-        # Invalidate cache & enqueue projection
+        # Invalidate cache
         try:
             knowledge_gateway.invalidate(tenant.id, old_memory.provider_id)
         except Exception:
             pass
-
-        group_id = format_group_id(tenant.id, old_memory.provider_id)
-        proj = KnowledgeGraphProjection(
-            tenant_id=tenant.id,
-            provider_id=old_memory.provider_id,
-            curated_memory_id=old_memory.id,
-            projection_type="quarantine_fact",
-            graph_group_id=group_id,
-            status="pending",
-            projection_version="2.0",
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(proj)
-        db.commit()
 
         return {
             "ok": True,
@@ -653,23 +601,7 @@ def update_or_supersede_curated_memory(
     db.commit()
     db.refresh(new_memory)
 
-    # 3. Enqueue supersession projection
-    group_id = format_group_id(tenant.id, old_memory.provider_id)
-    proj = KnowledgeGraphProjection(
-        tenant_id=tenant.id,
-        provider_id=old_memory.provider_id,
-        curated_memory_id=new_memory.id,
-        projection_type="supersede_fact",
-        graph_group_id=group_id,
-        status="pending",
-        projection_version="2.0",
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(proj)
-    db.commit()
-
-    # 4. Invalidate cache
+    # 3. Invalidate cache
     try:
         knowledge_gateway.invalidate(tenant.id, old_memory.provider_id)
     except Exception:
@@ -709,22 +641,6 @@ def retract_curated_memory(
     memory.updated_at = now
     db.commit()
 
-    # Enqueue retraction projection
-    group_id = format_group_id(tenant.id, memory.provider_id)
-    proj = KnowledgeGraphProjection(
-        tenant_id=tenant.id,
-        provider_id=memory.provider_id,
-        curated_memory_id=memory.id,
-        projection_type="retract_fact",
-        graph_group_id=group_id,
-        status="pending",
-        projection_version="2.0",
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(proj)
-    db.commit()
-
     # Invalidate cache
     try:
         knowledge_gateway.invalidate(tenant.id, memory.provider_id)
@@ -736,71 +652,6 @@ def retract_curated_memory(
         "id": memory.id,
         "status": "retracted",
         "message": f"Memory #{memory.id} retracted and purged from active cache.",
-    }
-
-
-@router.post("/memories/{id}/reproject", response_model=Dict[str, Any])
-def reproject_curated_memory(
-    id: DatabaseId,
-    tenant: Tenant = Depends(get_current_tenant),
-    _admin: User = Depends(get_current_admin),
-    db: Session = Depends(get_db),
-) -> Dict[str, Any]:
-    """Force re-projection of an active curated memory into the Graphiti outbox queue."""
-    memory = (
-        db.query(CuratedMemory)
-        .filter(CuratedMemory.id == id, CuratedMemory.tenant_id == tenant.id)
-        .first()
-    )
-    if not memory:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Curated memory not found in current tenant",
-        )
-
-    now = _utc_now()
-    group_id = format_group_id(tenant.id, memory.provider_id)
-
-    # Check for existing projection
-    proj = (
-        db.query(KnowledgeGraphProjection)
-        .filter(
-            KnowledgeGraphProjection.curated_memory_id == memory.id,
-            KnowledgeGraphProjection.tenant_id == tenant.id,
-        )
-        .first()
-    )
-    if proj:
-        proj.status = "pending"
-        proj.attempt_count = 0
-        proj.next_attempt_at = now
-        proj.last_error = None
-        proj.updated_at = now
-    else:
-        proj = KnowledgeGraphProjection(
-            tenant_id=tenant.id,
-            provider_id=memory.provider_id,
-            curated_memory_id=memory.id,
-            projection_type="fact",
-            graph_group_id=group_id,
-            status="pending",
-            attempt_count=0,
-            next_attempt_at=now,
-            projection_version="2.0",
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(proj)
-
-    db.commit()
-    db.refresh(proj)
-
-    return {
-        "ok": True,
-        "curated_memory_id": memory.id,
-        "projection_id": proj.id,
-        "status": "pending",
-        "message": f"Memory #{memory.id} scheduled for graph re-projection.",
     }
 
 
@@ -876,14 +727,6 @@ def get_epistemic_graph(
         )
     memories = mem_q.all()
 
-    # Fetch projections for projection statuses
-    projections = (
-        db.query(KnowledgeGraphProjection)
-        .filter(KnowledgeGraphProjection.tenant_id == tenant.id)
-        .all()
-    )
-    proj_map = {p.curated_memory_id: p.status for p in projections if p.curated_memory_id}
-
     # Group nodes by category / topic
     category_nodes = set()
 
@@ -953,7 +796,7 @@ def get_epistemic_graph(
                 authority=m.authority,
                 confidence_score=m.confidence_score,
                 curated_memory_id=m.id,
-                projection_status=proj_map.get(m.id, "none"),
+                projection_status="postgres_primary",
                 group_id=m_group,
             )
         )
@@ -988,7 +831,8 @@ def get_epistemic_graph(
         "edge_count": len(edges),
         "provider_nodes": sum(1 for n in nodes if n.scope == "provider_private"),
         "shared_nodes": sum(1 for n in nodes if n.scope == "tenant_shared"),
-        "neo4j_online": ping_neo4j(),
+        "postgres_online": True,
+        "vector_store_online": True,
     }
 
     return EpistemicGraphResponse(

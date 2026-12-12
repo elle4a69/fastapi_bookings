@@ -17,9 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.models.curated_memory import CuratedMemory, KnowledgeProposal
-from app.models.knowledge_projection import KnowledgeGraphProjection
 from app.models.learning_event import LearningEvent, compute_text_diff
 from app.services.curation.pii_scrubber import scrub_pii
 from app.services.knowledge.gateway import knowledge_gateway
@@ -751,35 +749,9 @@ class UnifiedCurator:
         db.flush()
 
         # -------------------------------------------------------------
-        # Step 8: Graph Projection Outbox Enqueueing (Atomic in DB tx)
+        # Step 8: Knowledge Cache Invalidation (PostgreSQL pgvector is primary)
         # -------------------------------------------------------------
         projection_id: Optional[str] = None
-        if settings.GRAPH_SHADOW_WRITE or settings.GRAPH_KNOWLEDGE_ENABLED:
-            graph_group_id = (
-                f"tenant:{event.tenant_id}:provider:{event.provider_id}"
-                if event.provider_id is not None
-                else f"tenant:{event.tenant_id}:shared"
-            )
-
-            projection = KnowledgeGraphProjection(
-                tenant_id=event.tenant_id,
-                provider_id=event.provider_id,
-                learning_event_id=str(event.id) if event.id else None,
-                curated_memory_id=new_memory.id,
-                projection_type=projection_type,
-                graph_group_id=graph_group_id,
-                status="pending",
-                projection_version="2.0",
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(projection)
-            db.flush()
-            projection_id = projection.id
-
-        # -------------------------------------------------------------
-        # Step 9: Knowledge Cache Invalidation
-        # -------------------------------------------------------------
         knowledge_gateway.invalidate(event.tenant_id, event.provider_id)
 
         # Resolve any pending proposals associated with this event/content strictly within scope
@@ -874,15 +846,11 @@ class UnifiedCurator:
         mem_q = db.query(CuratedMemory).filter(CuratedMemory.tenant_id == tenant_id)
         prop_q = db.query(KnowledgeProposal).filter(KnowledgeProposal.tenant_id == tenant_id)
         ev_q = db.query(LearningEvent).filter(LearningEvent.tenant_id == tenant_id)
-        proj_q = db.query(KnowledgeGraphProjection).filter(
-            KnowledgeGraphProjection.tenant_id == tenant_id
-        )
 
         if provider_id is not None:
             mem_q = mem_q.filter(CuratedMemory.provider_id == provider_id)
             prop_q = prop_q.filter(KnowledgeProposal.provider_id == provider_id)
             ev_q = ev_q.filter(LearningEvent.provider_id == provider_id)
-            proj_q = proj_q.filter(KnowledgeGraphProjection.provider_id == provider_id)
 
         all_memories = mem_q.all()
         active_count = sum(1 for m in all_memories if m.status == "active")
@@ -905,12 +873,8 @@ class UnifiedCurator:
         processed_events = ev_q.filter(LearningEvent.status == "processed").count()
         pending_events = ev_q.filter(LearningEvent.status == "pending").count()
 
-        pending_projections = proj_q.filter(
-            KnowledgeGraphProjection.status == "pending"
-        ).count()
-        projected_count = proj_q.filter(
-            KnowledgeGraphProjection.status == "projected"
-        ).count()
+        pending_projections = 0
+        projected_count = 0
 
         tenant_scope_memories = sum(1 for m in all_memories if m.provider_id is None)
         provider_scope_memories = sum(1 for m in all_memories if m.provider_id is not None)

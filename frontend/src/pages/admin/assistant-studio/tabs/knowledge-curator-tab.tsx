@@ -221,7 +221,7 @@ export const KnowledgeCuratorTab: React.FC<KnowledgeCuratorTabProps> = ({ select
             </Badge>
           </div>
           <p className="text-sm text-muted-foreground mt-0.5">
-            Truthful, multi-tenant knowledge lifecycle management: 6-stage evolutionary pipeline, relational authority, Neo4j epistemic graph, and Redis dual-epoch invalidation.
+            Truthful, multi-tenant knowledge lifecycle management: 6-stage evolutionary pipeline, relational authority, PostgreSQL pgvector semantic index, and Redis dual-epoch invalidation.
           </p>
         </div>
 

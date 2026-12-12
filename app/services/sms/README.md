@@ -971,7 +971,7 @@ Mounted under `/api/admin/sms/bootcamp`:
 Bootcamp dialogue generation in `bootcamp_service.py` is architecturally unified with the production `ai_orchestrator.py` message pipeline:
 - **Global Prompts & Policies**: When executing with tenant context, Bootcamp loads `SmsPromptProfile` (active global system prompt) and `SmsBootcampSettings` (style profile and custom training notes) directly from the database.
 - **Provider & Services Configuration**: Active `Service` and `Provider` records are loaded and mounted via `UnifiedPromptBuilder.with_structured_config(provider, services)`.
-- **Knowledge Retrieval**: Calls `knowledge_gateway.retrieve(...)` matching production (epistemic curator, Graphiti episodic memory, Redis epoch cache, provider rules).
+- **Knowledge Retrieval**: Calls `knowledge_gateway.retrieve(...)` matching production (epistemic curator, PostgreSQL `pgvector` semantic retrieval, Redis epoch cache, provider rules).
 - **Clean Dialogue**: All artificial and hardcoded prefixes (such as "We really care about taking great care of you!") are eliminated. Agent dialogue reflects authentic tenant policy, knowledge, and calibrated style traits without boilerplate prefixes.
 
 ### Verification Commands

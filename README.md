@@ -1,6 +1,6 @@
 # FastAPI Bookings — Multi-Tenant Autonomous Booking & Knowledge Platform
 
-FastAPI Bookings is a high-concurrency, multi-tenant appointment scheduling, provider operations, and autonomous learning platform. Built with Python, FastAPI, SQLAlchemy, Alembic, Vite/React, and Neo4j/Graphiti, the platform provides discrete calendar slot allocation, double-booking prevention, automated SMS/AI conversational workflows, and continuous epistemic knowledge graph curation with sub-millisecond Redis caching.
+FastAPI Bookings is a high-concurrency, multi-tenant appointment scheduling, provider operations, and autonomous learning platform. Built with Python, FastAPI, SQLAlchemy, Alembic, Vite/React, and PostgreSQL `pgvector`, the platform provides discrete calendar slot allocation, double-booking prevention, automated SMS/AI conversational workflows, and continuous semantic knowledge curation with sub-millisecond Redis caching.
 
 ---
 
@@ -9,7 +9,7 @@ FastAPI Bookings is a high-concurrency, multi-tenant appointment scheduling, pro
 FastAPI Bookings is authoritative for:
 - **Tenants, Providers, and Users**: Multi-tenant isolation across organizations, staff providers, resources, and customers.
 - **Scheduling & Availability**: Real-time slot computation, calendar holds, discrete double-booking lockouts, and schedule rules.
-- **Autonomous Learning & Memory**: Long-term epistemic memory curation, automated PII sanitization, and temporal knowledge graphs.
+- **Autonomous Learning & Memory**: Long-term epistemic memory curation, automated PII sanitization, and PostgreSQL `pgvector` HNSW semantic retrieval.
 - **Omnichannel Dialogue & Booking**: Conversational AI booking orchestration, SMS arrival notices, and customer self-service portals.
 
 ### High-Level Architecture Topology
@@ -38,13 +38,11 @@ flowchart TD
 
     subgraph Workers["Autonomous Background Workers"]
         CuratorDaemon["Curator Worker (app.services.knowledge.curator_worker)"]
-        ProjectionDaemon["Projection Worker (app.services.knowledge.projection_worker)"]
     end
 
     subgraph Storage["Backing Persistence Layer"]
         PG[("PostgreSQL 16 + pgvector\n(Port 5433 / Internal 5432)")]
         RedisCache[("Redis 7 In-Memory Cache\n(Port 6380 / Internal 6379)")]
-        Neo4jGraph[("Neo4j 5 Community Graph\n(Bolt 7687 / HTTP 7474)")]
     end
 
     PWA --> Uvicorn
@@ -58,14 +56,11 @@ flowchart TD
 
     KnowledgeGW --> RedisCache
     KnowledgeGW --> PG
-    KnowledgeGW --> Neo4jGraph
 
     SchedService --> PG
     BookingEngine --> PG
 
     CuratorDaemon <--> PG
-    ProjectionDaemon <--> PG
-    ProjectionDaemon --> Neo4jGraph
     CuratorDaemon --> RedisCache
 ```
 
@@ -86,19 +81,14 @@ flowchart TD
 - **Build Output**: Static assets compiled to `frontend/dist/` for edge CDN or reverse-proxy serving.
 
 ### Backing Stores & Infrastructure
-- **Relational Store**: PostgreSQL 16 with `pgvector` extension for transactional relational records, slot allocations, outbox events, and curated memory vectors. Default dev port: `5433` (internal: `5432`).
+- **Relational & Vector Store**: PostgreSQL 16 with `pgvector` extension (HNSW cosine index) for transactional relational records, slot allocations, outbox events, and curated memory vectors. Default dev port: `5433` (internal: `5432`).
 - **Ephemeral State & Cache**: Redis 7 Alpine for distributed rate limiting, composite epoch cache invalidation, and session locks. Default dev port: `6380` (internal: `6379`).
-- **Epistemic Knowledge Graph**: Neo4j 5 Community Edition with APOC plugins for Graphiti episodic memory, temporal relationships, and ontological entity projections. Ports: Bolt `7687`, HTTP `7474`.
 
 ### Dedicated Background Workers
 1. **`curator-worker` (`app/services/knowledge/curator_worker.py`)**:
    - Polls and claims uncurated `LearningEvent` rows using transactional lease locks (`lease_owner`, `lease_expires_at`).
-   - Executes the 9-step continuous curation pipeline: validation, PII scrubbing, dynamic operational data rejection, safety quarantining, supersession tracking, and atomic persistence into `CuratedMemory`.
-   - Atomically enqueues pending projections into the `KnowledgeGraphProjection` ledger and invalidates Redis tenant/provider epochs.
-2. **`projection-worker` (`app/services/knowledge/projection_worker.py`)**:
-   - Polls and leases `pending` or `retry` items from the `knowledge_graph_projections` ledger using database row locks (`skip_locked`).
-   - Constructs ontological Graphiti episodes (nodes, edge predicates, temporal validity, rich provenance) and projects them into Neo4j.
-   - Enforces exponential backoff on transient errors and transitions exhausted attempts to `dead_letter` status.
+   - Executes the 9-step continuous curation pipeline: validation, PII scrubbing, dynamic operational data rejection, safety quarantining, supersession tracking, and atomic persistence into `CuratedMemory` (with `pgvector` embeddings).
+   - Atomically invalidates Redis tenant/provider epochs so updated facts take effect immediately.
 
 ---
 
@@ -111,9 +101,9 @@ flowchart TD
    & "f:\Projects\fastapi_bookings\.venv\Scripts\Activate.ps1"
    ```
 
-2. **Start Local Infrastructure** (PostgreSQL on `5433`, Redis on `6380`, Neo4j on `7474`/`7687`):
+2. **Start Local Infrastructure** (PostgreSQL on `5433`, Redis on `6380`):
    ```bash
-   docker compose up -d db redis fastapi-bookings-neo4j
+   docker compose up -d db redis
    ```
 
 3. **Apply Database Migrations**:
@@ -135,7 +125,7 @@ flowchart TD
 
 ### Docker Production Deployment
 
-The production deployment leverages `docker-compose.prod.yml`, running all internal dependencies within an isolated private bridge network (`fastapi_bookings_internal`). Databases, caches, and graph stores have zero public port bindings.
+The production deployment leverages `docker-compose.prod.yml`, running all internal dependencies within an isolated private bridge network (`fastapi_bookings_internal`). Databases and caches have zero public port bindings.
 
 ```bash
 # 1. Provide validated production environment variables
@@ -152,10 +142,8 @@ curl -f http://127.0.0.1:7080/api/v1/diagnostics/readiness
 ### Production Service Roster
 - **`fastapi_bookings_web`**: 4-worker Uvicorn ASGI server binding to `127.0.0.1:7080`.
 - **`fastapi_bookings_curator_worker`**: Dedicated background daemon processing `LearningEvent` items.
-- **`fastapi_bookings_projection_worker`**: Dedicated background daemon projecting ledger items to Neo4j Graphiti.
 - **`fastapi_bookings_postgres_prod`**: PostgreSQL 16 + pgvector with healthcheck (`pg_isready`).
 - **`fastapi_bookings_redis_prod`**: Redis 7 Alpine with append-only persistence and authenticated connection.
-- **`fastapi_bookings_neo4j_prod`**: Neo4j 5 Community Edition with APOC plugins and tuned heap memory.
 
 ---
 
@@ -169,13 +157,10 @@ The platform features an autonomous, closed-loop epistemic memory pipeline that 
 flowchart LR
     A["Provider Actions /\nSMS Bootcamp"] --> B["LearningEvent\n(Ingress Record)"]
     B --> C["UnifiedCurator\n(9-Step Pipeline)"]
-    C --> D["CuratedMemory\n(PostgreSQL Store)"]
-    D --> E["ProjectionWorker\n(Leasing Daemon)"]
-    E --> F["Neo4j Graph\n(Graphiti Episodes)"]
+    C --> D["CuratedMemory\n(PostgreSQL + pgvector HNSW)"]
     C --> G["Redis Epoch Cache\n(Instant Invalidation)"]
-    F --> H["KnowledgeGateway\n(Bounded Channels)"]
+    D --> H["KnowledgeGateway\n(Bounded Channels)"]
     G --> H
-    D -. Fallback .-> H
     H --> I["UnifiedPromptBuilder\n(Master Spec 54)"]
     I --> J["Autonomous AI Response"]
 ```
@@ -186,14 +171,13 @@ flowchart LR
 2. **Curation**: The `UnifiedCurator` runs the event through 9 validation filters:
    - Scope and boundary validation (`tenant_id`, `provider_id`).
    - Automated PII and credential scrubbing.
-   - Dynamic operational data rejection (rejects live booking slots, quotes, time-sensitive holds from polluting graph memory).
+   - Dynamic operational data rejection (rejects live booking slots, quotes, time-sensitive holds from polluting durable memory).
    - System safety and prompt-injection quarantining.
    - Semantic deduplication and supersession marking (`supersedes_memory_id`).
-3. **Relational Persistence**: Approved knowledge is written to `CuratedMemory` and an outbox record is inserted into `knowledge_graph_projections`.
-4. **Graph Projection**: The `ProjectionWorker` claims the ledger item, builds an ontological Graphiti episode (`Entity`, `Predicate`, `Boundary`, `TemporalValidity`), and projects it into Neo4j.
-5. **Epoch Invalidation**: The Redis composite epoch (`tenant_epoch:provider_epoch`) is incremented, immediately busting stale cached retrievals in $O(1)$ time without expensive wildcard key deletions.
-6. **Bounded Retrieval**: When conversational prompts require factual or behavioral context, the `KnowledgeGateway` performs bounded multi-channel retrieval (Facts, Behaviors, Examples) against Neo4j or safe PostgreSQL fallback paths.
-7. **Prompt Assembly**: The `UnifiedPromptBuilder` merges operational constraints, curated knowledge, and conversation history according to strict hierarchical precedence.
+3. **Relational & Vector Persistence**: Approved knowledge is written to PostgreSQL `CuratedMemory` with `pgvector` HNSW indexing (`ix_curated_memories_embedding_hnsw`).
+4. **Epoch Invalidation**: The Redis composite epoch (`tenant_epoch:provider_epoch`) is incremented, immediately busting stale cached retrievals in $O(1)$ time without expensive wildcard key deletions.
+5. **Bounded Retrieval**: When conversational prompts require factual or behavioral context, the `KnowledgeGateway` performs bounded multi-channel retrieval (Facts, Behaviors, Examples) against PostgreSQL `pgvector` with Redis epoch caching.
+6. **Prompt Assembly**: The `UnifiedPromptBuilder` merges operational constraints, curated knowledge, and conversation history according to strict hierarchical precedence.
 
 ---
 
@@ -223,18 +207,14 @@ When assembling prompts for conversational AI, the following strict hierarchy is
 ## 5. Data Safety & Isolation
 
 ### Multi-Tenant & Provider Isolation
-- Every database query and graph query must explicitly partition by `tenant_id`.
+- Every database query and vector retrieval query must explicitly partition by `tenant_id`.
 - Provider-specific knowledge and settings must never leak into shared tenant space or cross provider boundaries.
-- Neo4j Graphiti groups strictly partition into:
+- Knowledge partitions strictly separate:
   - `tenant:{tenant_id}:shared` (for tenant-wide rules, policies, and locations).
   - `tenant:{tenant_id}:provider:{provider_id}` (for private provider preferences, styles, and overrides).
 
-### Zero-DDL Feature Flag Rollback Safety
-- Knowledge graph projections and Graphiti retrievals are gated behind feature flags:
-  - `GRAPH_KNOWLEDGE_ENABLED=false`: Instantly reverts retrieval to the PostgreSQL `CuratedMemory` fallback path without runtime DDL or schema teardown.
-  - `GRAPH_SHADOW_WRITE=true`: Allows shadow projection to Neo4j while keeping PostgreSQL authoritative.
-  - `GRAPH_SHADOW_READ=true`: Compares Graphiti retrieval against PostgreSQL fallback retrieval with zero customer-facing impact.
-  - `GRAPH_CANARY_PROVIDER_IDS` / `GRAPH_CANARY_TENANT_IDS`: Enables fine-grained canary rollouts by provider or tenant ID.
+### PostgreSQL `pgvector` Primary Retrieval Architecture
+- All curated knowledge is stored and retrieved directly from PostgreSQL `CuratedMemory` using `pgvector` HNSW cosine similarity indexing (`ix_curated_memories_embedding_hnsw`) and Redis composite-epoch caching, with zero external graph database dependencies.
 
 ### Security, Privacy & Safety Guidelines
 
@@ -272,8 +252,7 @@ fastapi_bookings/
 │   │   └── database.py           # Engine creation, connection pooling, and session factory
 │   ├── models/                   # SQLAlchemy ORM declarative models
 │   │   ├── booking.py            # Booking records, statuses, and allocations
-│   │   ├── curated_memory.py     # Curated epistemic memory and knowledge proposals
-│   │   ├── knowledge_projection.py # Knowledge graph projection ledger
+│   │   ├── curated_memory.py     # Curated epistemic memory (pgvector) and knowledge proposals
 │   │   ├── learning_event.py     # Raw learning events for continuous curation
 │   │   ├── provider.py           # Service providers and staff
 │   │   └── ...
@@ -281,14 +260,12 @@ fastapi_bookings/
 │   ├── services/                 # Business logic and domain engines
 │   │   ├── booking/              # Authoritative booking orchestration
 │   │   ├── scheduling/           # Availability algorithms and double-booking guards
-│   │   ├── knowledge/            # Autonomous Knowledge Graph Subsystem
+│   │   ├── knowledge/            # Autonomous Knowledge & pgvector Subsystem
 │   │   │   ├── curator.py        # 9-step UnifiedCurator pipeline
 │   │   │   ├── curator_worker.py # Background leasing worker for LearningEvents
-│   │   │   ├── projection_worker.py # Background leasing worker for Neo4j Graphiti
 │   │   │   ├── gateway.py        # KnowledgeGateway API
-│   │   │   ├── retrieval.py      # Bounded multi-channel retrieval & safe fallback
-│   │   │   ├── cache.py          # Redis composite epoch cache
-│   │   │   └── shadow_evaluator.py # Shadow evaluation & canary gating
+│   │   │   ├── retrieval.py      # Bounded multi-channel pgvector retrieval
+│   │   │   └── cache.py          # Redis composite epoch cache
 │   │   └── sms/                  # SMS dialogue engine, webhook dispatch, and arrivals
 │   └── main.py                   # FastAPI application factory and ASGI entrypoint
 ├── frontend/                     # Vite + React 18 TypeScript frontend web application
@@ -305,7 +282,7 @@ fastapi_bookings/
 ├── requirements-dev.txt          # Development, linting, and testing dependencies
 └── tests/                        # Comprehensive pytest test suite
     ├── conftest.py               # Test harness, fixtures, and synthetic tenant seeds
-    └── test_production_rollout_stages.py # Full canary verification suite
+    └── test_knowledge_curator_api.py # Assistant Studio Curator API verification suite
 ```
 
 ---
@@ -318,7 +295,7 @@ FastAPI Bookings exposes comprehensive health and readiness probes designed for 
 | :--- | :--- | :--- |
 | `GET /health` | Public | Basic HTTP liveness probe (`{"ok": true}`). |
 | `GET /ready` | Public | Shallow database readiness check (`SELECT 1`). |
-| `GET /health/granular` | Public | Comprehensive component-level readiness reporting the status of FastAPI, PostgreSQL, Redis, Neo4j, Projection Worker, and Curator Worker. |
+| `GET /health/granular` | Public | Comprehensive component-level readiness reporting the status of FastAPI, PostgreSQL, Redis, and Curator Worker. |
 | `GET /readiness` | Public | Alias to `/health/granular` for automated container orchestrators. |
 | `GET /api/v1/diagnostics/readiness` | Public | Granular JSON health schema adhering to Version 1 API specifications. |
 | `GET /api/admin/diagnostics/metrics` | Admin | Real-time projection backlog depth, dead letter counts, rollout mode, error rates, and canary configurations. |
@@ -342,9 +319,6 @@ FastAPI Bookings exposes comprehensive health and readiness probes designed for 
 Always verify changes with the project test suites before committing:
 
 ```powershell
-# Run backend production canary rollout verification suite
-& "f:\Projects\fastapi_bookings\.venv\Scripts\python.exe" -m pytest tests/test_production_rollout_stages.py -v
-
 # Run targeted knowledge subsystem tests
 & "f:\Projects\fastapi_bookings\.venv\Scripts\python.exe" -m pytest tests/test_knowledge_*.py -v
 

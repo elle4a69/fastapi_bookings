@@ -113,7 +113,7 @@ export const KnowledgeLedgerTable: React.FC<KnowledgeLedgerTableProps> = ({
         provider_id: selectedProvider?.id ?? null,
         authority: 'owner_verified',
       });
-      toast.success('Curated memory created and scheduled for graph projection!');
+      toast.success('Curated memory created and indexed in PostgreSQL pgvector!');
       setIsAddOpen(false);
       setAddUserQuery('');
       setAddIdealResponse('');
@@ -191,20 +191,6 @@ export const KnowledgeLedgerTable: React.FC<KnowledgeLedgerTableProps> = ({
       onRefresh();
     } catch (err: any) {
       toast.error(err?.message || 'Failed to retract memory');
-    } finally {
-      setActionProcessingId(null);
-    }
-  };
-
-  // Action: Re-Project Memory
-  const handleReproject = async (memory: CuratedMemoryItem) => {
-    setActionProcessingId(memory.id);
-    try {
-      await apiClient.post(`/api/admin/assistant-studio/curator/memories/${memory.id}/reproject`);
-      toast.success(`Memory #${memory.id} scheduled for graph re-projection.`);
-      onRefresh();
-    } catch (err: any) {
-      toast.error(err?.message || 'Failed to schedule re-projection');
     } finally {
       setActionProcessingId(null);
     }
@@ -323,7 +309,7 @@ export const KnowledgeLedgerTable: React.FC<KnowledgeLedgerTableProps> = ({
                 <TableHead className="min-w-[180px]">Trigger / Query</TableHead>
                 <TableHead className="min-w-[240px]">Curated Fact Response</TableHead>
                 <TableHead className="w-24">Status</TableHead>
-                <TableHead className="w-28">Graph State</TableHead>
+                <TableHead className="w-32">Storage State</TableHead>
                 <TableHead className="w-24 text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -426,23 +412,30 @@ export const KnowledgeLedgerTable: React.FC<KnowledgeLedgerTableProps> = ({
                         </Badge>
                       </TableCell>
 
-                      {/* Graph Projection State */}
+                      {/* PostgreSQL / pgvector Storage State */}
                       <TableCell>
-                        <Badge
-                          variant="outline"
-                          className={`text-[9px] font-mono capitalize ${
-                            m.graph_projection_status === 'projected'
-                              ? 'border-emerald-500/30 text-emerald-600 bg-emerald-500/5'
-                              : m.graph_projection_status === 'pending'
-                              ? 'border-blue-500/30 text-blue-600 bg-blue-500/5'
-                              : m.graph_projection_status === 'dead_letter'
-                              ? 'border-destructive text-destructive bg-destructive/10'
-                              : 'border-muted text-muted-foreground'
-                          }`}
-                        >
-                          <Cpu className="h-2.5 w-2.5 mr-1" />
-                          {m.graph_projection_status}
-                        </Badge>
+                        {(() => {
+                          const storageStatus = m.graph_projection_status || 'postgres_primary';
+                          return (
+                            <Badge
+                              variant="outline"
+                              className={`text-[9px] font-mono capitalize ${
+                                storageStatus === 'postgres_primary' || storageStatus === 'projected'
+                                  ? 'border-emerald-500/30 text-emerald-600 bg-emerald-500/5'
+                                  : storageStatus === 'pending'
+                                  ? 'border-blue-500/30 text-blue-600 bg-blue-500/5'
+                                  : storageStatus === 'dead_letter'
+                                  ? 'border-destructive text-destructive bg-destructive/10'
+                                  : 'border-muted text-muted-foreground'
+                              }`}
+                            >
+                              <Cpu className="h-2.5 w-2.5 mr-1" />
+                              {storageStatus === 'postgres_primary'
+                                ? 'pgvector Primary'
+                                : storageStatus.replace(/_/g, ' ')}
+                            </Badge>
+                          );
+                        })()}
                       </TableCell>
 
                       {/* Actions */}
@@ -480,17 +473,6 @@ export const KnowledgeLedgerTable: React.FC<KnowledgeLedgerTableProps> = ({
                                 title="Quarantine Fact"
                               >
                                 <AlertTriangle className="h-3.5 w-3.5" />
-                              </Button>
-
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="h-7 w-7 text-muted-foreground hover:text-blue-600"
-                                onClick={() => handleReproject(m)}
-                                disabled={isProcessing}
-                                title="Re-project to Graph"
-                              >
-                                <RefreshCw className={`h-3.5 w-3.5 ${isProcessing ? 'animate-spin' : ''}`} />
                               </Button>
 
                               <Button
@@ -621,7 +603,7 @@ export const KnowledgeLedgerTable: React.FC<KnowledgeLedgerTableProps> = ({
               Edit Fact #{editingMemory?.id} (Immutable Supersession)
             </DialogTitle>
             <DialogDescription className="text-xs">
-              In accordance with Master Spec 54, existing facts are never overwritten destructively. Editing marks #{editingMemory?.id} as superseded and generates a new active fact with cryptographic link and projection outbox event.
+              In accordance with Master Spec 54, existing facts are never overwritten destructively. Editing marks #{editingMemory?.id} as superseded and generates a new active fact with cryptographic link in PostgreSQL pgvector.
             </DialogDescription>
           </DialogHeader>
 

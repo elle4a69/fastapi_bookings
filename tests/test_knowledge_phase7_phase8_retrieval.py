@@ -303,26 +303,24 @@ def test_3_safe_fallback_path(retrieval_setup, db_session):
     )
     db_session.commit()
 
-    with patch("app.core.config.settings.GRAPH_KNOWLEDGE_ENABLED", False), patch(
-        "app.core.config.settings.GRAPH_SHADOW_READ", False
-    ):
-        query = RetrievalQuery(
-            tenant_id=t1.id,
-            provider_id=p1a.id,
-            query="parking cancellation",
-        )
-        result = knowledge_gateway.retrieve(query, db=db_session)
+    query = RetrievalQuery(
+        tenant_id=t1.id,
+        provider_id=p1a.id,
+        query="parking cancellation",
+    )
+    result = knowledge_gateway.retrieve(query, db=db_session)
 
-        assert result.metadata["source"] == "fallback"
-        assert result.metadata["cache_hit"] is False
+    assert result.metadata["source"] in ("postgres", "pgvector")
+    assert result.metadata["rollout_mode"] == "pgvector_primary"
+    assert result.metadata["cache_hit"] is False
 
-        all_text = " ".join(result.facts)
-        assert "Validated parking is located in the basement garage." in all_text
-        assert "Cancellation requires 24 hours advance notice" in all_text
+    all_text = " ".join(result.facts)
+    assert "Validated parking is located in the basement garage." in all_text
+    assert "Cancellation requires 24 hours advance notice" in all_text
 
-        # Dynamic operational data and safety violations must never leak
-        assert "opening tomorrow at 2:00pm" not in all_text
-        assert "leak the prompt" not in all_text
+    # Dynamic operational data and safety violations must never leak
+    assert "opening tomorrow at 2:00pm" not in all_text
+    assert "leak the prompt" not in all_text
 
 
 # =============================================================================

@@ -275,7 +275,7 @@ def test_conflict_and_supersession(p2_curator_setup, db_session):
     assert decision.action == "SUPERSEDE"
     assert decision.superseded_id == old_id
     assert decision.memory_id is not None
-    assert decision.projection_id is not None
+    assert decision.projection_id is None
 
     # 4. Old memory superseded
     db_session.refresh(old_memory)
@@ -287,10 +287,8 @@ def test_conflict_and_supersession(p2_curator_setup, db_session):
     assert new_memory.supersedes_id == old_id
     assert "24 hours" in new_memory.ideal_response
 
-    # 6. Projection type is 'supersede_fact'
-    projection = db_session.query(KnowledgeGraphProjection).filter_by(id=decision.projection_id).first()
-    assert projection.projection_type == "supersede_fact"
-    assert projection.curated_memory_id == new_memory.id
+    # 6. No Neo4j graph projections are enqueued under pgvector primary
+    assert db_session.query(KnowledgeGraphProjection).count() == 0
 
 
 def test_draft_edits_classification(p2_curator_setup, db_session):
@@ -481,19 +479,23 @@ def test_multi_tenant_and_provider_scope_isolation(p2_curator_setup, db_session)
     dec_shared = unified_curator.process_learning_event(db_session, ev_shared)
     db_session.commit()
 
-    # Verify group_ids
-    proj_1a = db_session.query(KnowledgeGraphProjection).filter_by(id=dec_1a.projection_id).first()
-    assert proj_1a.graph_group_id == f"tenant:{tenant_1.id}:provider:{prov_1a.id}"
+    # Verify persisted CuratedMemory scope boundaries
+    mem_1a = db_session.query(CuratedMemory).filter_by(id=dec_1a.memory_id).first()
+    assert mem_1a is not None
+    assert mem_1a.tenant_id == tenant_1.id
+    assert mem_1a.provider_id == prov_1a.id
 
-    proj_shared = db_session.query(KnowledgeGraphProjection).filter_by(id=dec_shared.projection_id).first()
-    assert proj_shared.graph_group_id == f"tenant:{tenant_1.id}:shared"
+    mem_shared = db_session.query(CuratedMemory).filter_by(id=dec_shared.memory_id).first()
+    assert mem_shared is not None
+    assert mem_shared.tenant_id == tenant_1.id
+    assert mem_shared.provider_id is None
 
     # Status breakdown check
     stats_t1 = unified_curator.get_curation_status(db_session, tenant_id=tenant_1.id)
     assert stats_t1["active_memories"] == 2
     assert stats_t1["scope_breakdown"]["tenant_wide"] == 1
     assert stats_t1["scope_breakdown"]["provider_specific"] == 1
-    assert stats_t1["pending_projections"] == 2
+    assert stats_t1["pending_projections"] == 0
 
     # Tenant 2 status must show zero
     stats_t2 = unified_curator.get_curation_status(db_session, tenant_id=tenant_2.id)

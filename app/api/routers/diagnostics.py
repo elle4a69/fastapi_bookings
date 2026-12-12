@@ -155,34 +155,29 @@ def get_diagnostics_metrics(
 ) -> Any:
     """Expose alert metrics, error thresholds, and rollout configuration (Sections 32, 33)."""
     from ...core.config import settings
-    from ...models.knowledge_projection import KnowledgeGraphProjection
+    from ...models.curated_memory import CuratedMemory
 
-    rollout_mode = "graph_live" if getattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False) else (
-        "canary" if (getattr(settings, "GRAPH_CANARY_PROVIDER_IDS", []) or getattr(settings, "GRAPH_CANARY_TENANT_IDS", [])) else "fallback"
-    )
+    rollout_mode = "pgvector_primary"
     feature_flags = {
-        "graph_knowledge_enabled": bool(getattr(settings, "GRAPH_KNOWLEDGE_ENABLED", False)),
-        "graph_shadow_write": bool(getattr(settings, "GRAPH_SHADOW_WRITE", False)),
-        "graph_shadow_read": bool(getattr(settings, "GRAPH_SHADOW_READ", False)),
-        "canary_provider_ids": list(getattr(settings, "GRAPH_CANARY_PROVIDER_IDS", [])),
-        "canary_tenant_ids": list(getattr(settings, "GRAPH_CANARY_TENANT_IDS", [])),
+        "vector_store": "pgvector",
+        "curator_worker_enabled": bool(getattr(settings, "CURATOR_WORKER_ENABLED", True)),
     }
     thresholds = {
         "error_rate_pct_limit": 1.0,
         "p95_latency_ms_limit": 200.0,
-        "max_projection_backlog": 500,
         "cross_tenant_leakage_tolerance": 0,
     }
 
     try:
-        backlog = db.query(KnowledgeGraphProjection).filter(
-            KnowledgeGraphProjection.status.in_(["pending", "retry", "processing"])
+        active_memories = db.query(CuratedMemory).filter(
+            CuratedMemory.status == "active"
         ).count()
-        dead_letters = db.query(KnowledgeGraphProjection).filter(
-            KnowledgeGraphProjection.status == "dead_letter"
+        indexed_memories = db.query(CuratedMemory).filter(
+            CuratedMemory.status == "active",
+            CuratedMemory.embedding.is_not(None),
         ).count()
     except Exception:
-        logger.exception("Diagnostics database query failed while computing projection metrics")
+        logger.exception("Diagnostics database query failed while computing knowledge metrics")
         return JSONResponse(
             status_code=503,
             content={
@@ -201,8 +196,8 @@ def get_diagnostics_metrics(
         "feature_flags": feature_flags,
         "thresholds": thresholds,
         "metrics": {
-            "projection_backlog": backlog,
-            "dead_letters": dead_letters,
+            "active_memories": active_memories,
+            "indexed_memories": indexed_memories,
             "error_rate_pct": 0.0,
         },
     }
@@ -214,8 +209,6 @@ class GranularHealthStatus(BaseModel):
     fastapi: str
     postgresql: str
     redis: str
-    neo4j: str
-    projection_worker: str
     curator_worker: str
 
 
@@ -224,7 +217,6 @@ def check_granular_system_readiness(db: Optional[Session] = None) -> Dict[str, A
     from sqlalchemy.sql import text
     from ...core.config import settings
     from ...core.redis import ping as redis_ping
-    from ...services.knowledge.graphiti_client import ping_neo4j
 
     pg_healthy = False
     if db is not None:
@@ -243,15 +235,11 @@ def check_granular_system_readiness(db: Optional[Session] = None) -> Dict[str, A
             pg_healthy = False
 
     redis_healthy = bool(redis_ping())
-    neo4j_healthy = bool(ping_neo4j())
-    projection_worker_healthy = bool(getattr(settings, "PROJECTION_WORKER_ENABLED", True))
     curator_worker_healthy = bool(getattr(settings, "CURATOR_WORKER_ENABLED", True))
 
     all_healthy = (
         pg_healthy
         and redis_healthy
-        and neo4j_healthy
-        and projection_worker_healthy
         and curator_worker_healthy
     )
 
@@ -260,8 +248,6 @@ def check_granular_system_readiness(db: Optional[Session] = None) -> Dict[str, A
         "fastapi": "healthy",
         "postgresql": "healthy" if pg_healthy else "unhealthy",
         "redis": "healthy" if redis_healthy else "unhealthy",
-        "neo4j": "healthy" if neo4j_healthy else "unhealthy",
-        "projection_worker": "healthy" if projection_worker_healthy else "unhealthy",
         "curator_worker": "healthy" if curator_worker_healthy else "unhealthy",
     }
 

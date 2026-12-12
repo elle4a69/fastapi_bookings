@@ -192,7 +192,7 @@ export interface CuratedMemoryItem {
   effective_until?: string | null;
   supersedes_id?: number | null;
   is_tenant_shared: boolean;
-  graph_projection_status: 'none' | 'pending' | 'processing' | 'projected' | 'retry' | 'dead_letter' | string;
+  graph_projection_status?: 'postgres_primary' | 'none' | 'pending' | 'processing' | 'projected' | 'retry' | 'dead_letter' | string;
   projection_id?: string | null;
   last_error?: string | null;
   created_at: string;
@@ -235,7 +235,7 @@ export interface EpistemicGraphData {
     edge_count: number;
     provider_nodes: number;
     shared_nodes: number;
-    neo4j_online: boolean;
+    vector_store_online: boolean;
   };
 }
 
@@ -256,13 +256,13 @@ export interface PipelineStatusData {
   queue_counters: {
     pending_curation: number;
     active_memories: number;
-    pending_projections: number;
-    neo4j_node_count: number;
+    pending_projections?: number;
+    vector_indexed_count: number;
     redis_cache_hit_ratio: number;
     dead_letters: number;
   };
   redis_epoch: number;
-  neo4j_online: boolean;
+  vector_store_online: boolean;
   updated_at: string;
 }
 

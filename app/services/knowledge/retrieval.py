@@ -2,7 +2,7 @@
 
 Spec references: Sections 46, 47, 48, 53, 54, 55, 66, 96.
 Implements bounded retrieval channels (Facts, Behaviour, Examples) with
-strict multi-tenant/provider isolation and safe PostgreSQL fallback.
+strict multi-tenant/provider isolation backed by PostgreSQL pgvector HNSW.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from app.services.knowledge.types import (
     KnowledgeScope,
     RetrievalQuery,
     RetrievalResult,
+    resolve_query_group_ids,
 )
 from app.services.knowledge.policy import (
     is_dynamic_operational_data,
@@ -34,10 +35,6 @@ from app.services.knowledge.policy import (
 )
 from app.services.knowledge.cache import (
     get_composite_epoch,
-)
-from app.services.knowledge.graphiti_client import (
-    get_graphiti_client,
-    resolve_query_group_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -221,47 +218,19 @@ class BoundedKnowledgeRetriever:
             logger.warning("Safety violation detected in knowledge query: %s", norm_query.query)
             return RetrievalResult(metadata={"safety_violation": True, "cache_hit": False})
 
-        # 1. Attempt Graphiti retrieval if enabled (Spec 46)
-        source = "fallback"
-        from app.services.knowledge.shadow_evaluator import is_canary_active, resolve_rollout_mode
-        rollout_mode = resolve_rollout_mode(norm_query.tenant_id, norm_query.provider_id)
+        # Execute primary PostgreSQL pgvector bounded retrieval across all 3 channels
+        rollout_mode = "pgvector_primary"
         group_ids = resolve_query_group_ids(norm_query.tenant_id, norm_query.provider_id)
-        is_graph_active = (
-            bool(settings.GRAPH_KNOWLEDGE_ENABLED)
-            or bool(settings.GRAPH_SHADOW_READ)
-            or is_canary_active(norm_query.tenant_id, norm_query.provider_id)
-        )
+        source = "pgvector" if norm_query.embedding is not None else "postgres"
 
-        graph_facts: List[KnowledgeItem] = []
-        graph_behaviour: List[KnowledgeItem] = []
-        graph_examples: List[KnowledgeItem] = []
-
-        if is_graph_active:
-            try:
-                g_facts, g_behaviour, g_examples = self._retrieve_from_graphiti(norm_query, group_ids)
-                if g_facts or g_behaviour or g_examples:
-                    graph_facts = g_facts[:settings.KNOWLEDGE_FACTS_LIMIT]
-                    graph_behaviour = g_behaviour[:settings.KNOWLEDGE_BEHAVIOUR_LIMIT]
-                    graph_examples = g_examples[:settings.KNOWLEDGE_EXAMPLES_LIMIT]
-                    source = "graphiti"
-            except Exception as exc:
-                logger.warning("Graphiti search failed, activating safe fallback: %s", exc)
-
-        # 2. If Graphiti did not produce results, execute safe fallback path (Spec 66)
-        if not (graph_facts or graph_behaviour or graph_examples):
-            source = "fallback"
-            fact_items = self.retrieve_facts(norm_query, db=effective_db, limit=settings.KNOWLEDGE_FACTS_LIMIT)
-            behaviour_items = self.retrieve_behaviour(norm_query, db=effective_db, limit=settings.KNOWLEDGE_BEHAVIOUR_LIMIT)
-            example_items = self.retrieve_examples(norm_query, db=effective_db, limit=settings.KNOWLEDGE_EXAMPLES_LIMIT)
-        else:
-            fact_items = graph_facts
-            behaviour_items = graph_behaviour
-            example_items = graph_examples
+        fact_items = self.retrieve_facts(norm_query, db=effective_db, limit=settings.KNOWLEDGE_FACTS_LIMIT)
+        behaviour_items = self.retrieve_behaviour(norm_query, db=effective_db, limit=settings.KNOWLEDGE_BEHAVIOUR_LIMIT)
+        example_items = self.retrieve_examples(norm_query, db=effective_db, limit=settings.KNOWLEDGE_EXAMPLES_LIMIT)
 
         epoch = get_composite_epoch(norm_query.tenant_id, norm_query.provider_id)
         all_items: List[KnowledgeItem] = list(fact_items) + list(behaviour_items) + list(example_items)
 
-        # Telemetry: structured logging distinguishing rollout mode without raw query text or PII
+        # Telemetry: structured logging without raw query text or PII
         logger.info(
             "Knowledge retrieval complete: tenant_id=%s provider_id=%s source=%s rollout_mode=%s "
             "facts_count=%d behaviour_count=%d examples_count=%d cache_hit=%s",
@@ -286,8 +255,6 @@ class BoundedKnowledgeRetriever:
                 "epoch": epoch,
                 "group_ids": group_ids,
                 "cache_hit": False,
-                "enabled": bool(settings.GRAPH_KNOWLEDGE_ENABLED),
-                "shadow_read": bool(settings.GRAPH_SHADOW_READ),
                 "facts_count": len(fact_items),
                 "behaviour_count": len(behaviour_items),
                 "examples_count": len(example_items),
@@ -301,21 +268,21 @@ class BoundedKnowledgeRetriever:
         channel_limit: int,
         db: Optional[Session] = None,
     ) -> List[KnowledgeItem]:
-        """Internal worker fetching bounded items for a specific kind set via safe fallback."""
+        """Internal worker fetching bounded items for a specific kind set from PostgreSQL."""
         if db is not None:
-            return self._query_database_fallback(query, target_kinds, channel_limit, db)
+            return self._query_postgres_primary(query, target_kinds, channel_limit, db)
         else:
             with SessionLocal() as session:
-                return self._query_database_fallback(query, target_kinds, channel_limit, session)
+                return self._query_postgres_primary(query, target_kinds, channel_limit, session)
 
-    def _query_database_fallback(
+    def _query_postgres_primary(
         self,
         query: RetrievalQuery,
         target_kinds: Set[KnowledgeKind],
         channel_limit: int,
         session: Session,
     ) -> List[KnowledgeItem]:
-        """Query PostgreSQL CuratedMemory and approved SmsKnowledgeEntry with strict multi-tenant isolation (Spec 66)."""
+        """Query PostgreSQL CuratedMemory (pgvector HNSW cosine primary) and approved SmsKnowledgeEntry with strict multi-tenant isolation."""
         now = datetime.now(timezone.utc)
         query_tokens = [w.lower() for w in re.findall(r"\w+", query.query) if len(w) >= 3]
 
@@ -490,98 +457,6 @@ class BoundedKnowledgeRetriever:
 
         bounded_items = [c[1] for c in candidates[:channel_limit]]
         return bounded_items
-
-    def _retrieve_from_graphiti(
-        self,
-        query: RetrievalQuery,
-        group_ids: List[str],
-    ) -> Tuple[List[KnowledgeItem], List[KnowledgeItem], List[KnowledgeItem]]:
-        """Query Graphiti client and categorize results into 3 channels."""
-        client = get_graphiti_client()
-        if client is None:
-            return [], [], []
-
-        facts: List[KnowledgeItem] = []
-        behaviour: List[KnowledgeItem] = []
-        examples: List[KnowledgeItem] = []
-
-        import asyncio
-        import inspect
-
-        search_fn = getattr(client, "search", None)
-        if search_fn is None:
-            return [], [], []
-
-        edges = []
-        total_limit = (
-            settings.KNOWLEDGE_FACTS_LIMIT
-            + settings.KNOWLEDGE_BEHAVIOUR_LIMIT
-            + settings.KNOWLEDGE_EXAMPLES_LIMIT
-        )
-
-        if inspect.iscoroutinefunction(search_fn):
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    import concurrent.futures
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                        edges = pool.submit(
-                            lambda: asyncio.run(
-                                client.search(
-                                    query=query.query,
-                                    group_ids=group_ids,
-                                    num_results=total_limit,
-                                )
-                            )
-                        ).result(timeout=5.0)
-                else:
-                    edges = loop.run_until_complete(
-                        client.search(
-                            query=query.query,
-                            group_ids=group_ids,
-                            num_results=total_limit,
-                        )
-                    )
-            except Exception as err:
-                logger.warning("Graphiti search coroutine failed: %s", err)
-                return [], [], []
-        else:
-            edges = client.search(
-                query=query.query,
-                group_ids=group_ids,
-                num_results=total_limit,
-            )
-
-        for edge in (edges or []):
-            fact_str = getattr(edge, "fact", str(edge))
-            # Determine kind
-            edge_type = str(getattr(edge, "type", "")).lower()
-            name = str(getattr(edge, "name", "")).lower()
-
-            if any(k in edge_type or k in name for k in ("behaviour", "behavior", "rule", "instruction")):
-                kind = KnowledgeKind.behaviour_rule
-                target_list = behaviour
-            elif any(k in edge_type or k in name for k in ("example", "style", "guidance")):
-                kind = KnowledgeKind.style_example
-                target_list = examples
-            else:
-                kind = KnowledgeKind.durable_fact
-                target_list = facts
-
-            item = KnowledgeItem(
-                scope=KnowledgeScope(
-                    tenant_id=query.tenant_id,
-                    provider_id=query.provider_id,
-                    is_tenant_shared=(query.provider_id is None),
-                ),
-                kind=kind,
-                text=fact_str,
-                authority=Authority.explicit_provider_instruction,
-                metadata={"source": "graphiti"},
-            )
-            target_list.append(item)
-
-        return facts, behaviour, examples
 
     @staticmethod
     def _resolve_memory_kind(mem: CuratedMemory) -> KnowledgeKind:

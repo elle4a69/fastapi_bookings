@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session
 
 from ..deps import get_current_admin, get_current_tenant, get_db
 from app.models.curated_memory import CuratedMemory, KnowledgeProposal
-from app.models.knowledge_projection import KnowledgeGraphProjection
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.knowledge.curator import unified_curator, utc_now
@@ -165,25 +164,8 @@ async def supersede_memory(
     memory.status = "superseded"
     memory.updated_at = now
 
-    # Invalidate cache & enqueue projection
+    # Invalidate cache
     knowledge_gateway.invalidate(tenant.id, memory.provider_id)
-    graph_group_id = (
-        f"tenant:{tenant.id}:provider:{memory.provider_id}"
-        if memory.provider_id is not None
-        else f"tenant:{tenant.id}:shared"
-    )
-    proj = KnowledgeGraphProjection(
-        tenant_id=tenant.id,
-        provider_id=memory.provider_id,
-        curated_memory_id=memory.id,
-        projection_type="supersede_fact",
-        graph_group_id=graph_group_id,
-        status="pending",
-        projection_version="2.0",
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(proj)
 
     db.commit()
     db.refresh(memory)
@@ -213,25 +195,8 @@ async def restore_memory(
     memory.status = "active"
     memory.updated_at = now
 
-    # Invalidate cache & enqueue projection
+    # Invalidate cache
     knowledge_gateway.invalidate(tenant.id, memory.provider_id)
-    graph_group_id = (
-        f"tenant:{tenant.id}:provider:{memory.provider_id}"
-        if memory.provider_id is not None
-        else f"tenant:{tenant.id}:shared"
-    )
-    proj = KnowledgeGraphProjection(
-        tenant_id=tenant.id,
-        provider_id=memory.provider_id,
-        curated_memory_id=memory.id,
-        projection_type="upsert_fact",
-        graph_group_id=graph_group_id,
-        status="pending",
-        projection_version="2.0",
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(proj)
 
     db.commit()
     db.refresh(memory)
@@ -278,15 +243,6 @@ async def get_memory_provenance(
             detail="Curated memory not found.",
         )
 
-    projections = (
-        db.query(KnowledgeGraphProjection)
-        .filter(
-            KnowledgeGraphProjection.tenant_id == tenant.id,
-            KnowledgeGraphProjection.curated_memory_id == memory.id,
-        )
-        .all()
-    )
-
     superseded_by = (
         db.query(CuratedMemory)
         .filter(
@@ -312,19 +268,7 @@ async def get_memory_provenance(
         "created_at": memory.created_at,
         "updated_at": memory.updated_at,
         "last_verified_at": memory.last_verified_at,
-        "projections": [
-            {
-                "id": p.id,
-                "projection_type": p.projection_type,
-                "status": p.status,
-                "graph_group_id": p.graph_group_id,
-                "attempt_count": p.attempt_count,
-                "last_error": p.last_error,
-                "created_at": p.created_at,
-                "projected_at": p.projected_at,
-            }
-            for p in projections
-        ],
+        "projections": [],
     }
 
 
@@ -369,83 +313,3 @@ async def list_quarantined_proposals(
             for p in proposals
         ],
     }
-
-
-@router.get("/projections/status")
-@router.get("/projections")
-async def get_projections_status(
-    limit: int = Query(50, ge=1, le=200),
-    tenant: Tenant = Depends(get_current_tenant),
-    _admin: User = Depends(get_current_admin),
-    db: Session = Depends(get_db),
-):
-    """Retrieve status counts and recent entries in the graph projection ledger (Spec 80)."""
-    base_q = db.query(KnowledgeGraphProjection).filter(
-        KnowledgeGraphProjection.tenant_id == tenant.id
-    )
-    all_projs = base_q.all()
-
-    counts = {
-        "total": len(all_projs),
-        "pending": sum(1 for p in all_projs if p.status == "pending"),
-        "processing": sum(1 for p in all_projs if p.status == "processing"),
-        "completed": sum(1 for p in all_projs if p.status == "completed"),
-        "failed": sum(1 for p in all_projs if p.status == "failed"),
-        "dead_letter": sum(1 for p in all_projs if p.status == "dead_letter"),
-    }
-
-    recent = (
-        base_q.order_by(KnowledgeGraphProjection.created_at.desc())
-        .limit(limit)
-        .all()
-    )
-
-    return {
-        "ok": True,
-        "counts": counts,
-        "items": [
-            {
-                "id": p.id,
-                "curated_memory_id": p.curated_memory_id,
-                "projection_type": p.projection_type,
-                "status": p.status,
-                "attempt_count": p.attempt_count,
-                "graph_group_id": p.graph_group_id,
-                "last_error": p.last_error,
-                "created_at": p.created_at,
-                "projected_at": p.projected_at,
-            }
-            for p in recent
-        ],
-    }
-
-
-@router.post("/projections/retry-failed")
-async def retry_failed_projections(
-    tenant: Tenant = Depends(get_current_tenant),
-    _admin: User = Depends(get_current_admin),
-    db: Session = Depends(get_db),
-):
-    """Reset failed/dead_letter projections back to pending for worker retry (Spec 80)."""
-    now = utc_now()
-    failed_projs = (
-        db.query(KnowledgeGraphProjection)
-        .filter(
-            KnowledgeGraphProjection.tenant_id == tenant.id,
-            KnowledgeGraphProjection.status.in_(["failed", "dead_letter"]),
-        )
-        .all()
-    )
-
-    count = len(failed_projs)
-    for p in failed_projs:
-        p.status = "pending"
-        p.attempt_count = 0
-        p.next_attempt_at = now
-        p.lease_owner = None
-        p.lease_expires_at = None
-        p.last_error = None
-        p.updated_at = now
-
-    db.commit()
-    return {"ok": True, "retried_count": count}

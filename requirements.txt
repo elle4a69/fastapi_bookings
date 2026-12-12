@@ -27,5 +27,3 @@ aiosqlite>=0.20.0
 langchain-core>=0.3.0
 langgraph>=0.2.0
 redis>=5.0.0
-graphiti-core==0.30.2
-neo4j>=5.26.0

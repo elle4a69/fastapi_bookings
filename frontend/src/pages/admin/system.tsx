@@ -18,7 +18,6 @@ interface SystemHealthResponse {
   api_status: 'operational' | 'degraded' | 'down';
   postgres: ServiceHealthCheck;
   redis: ServiceHealthCheck;
-  neo4j: ServiceHealthCheck | null;
   background_workers: ServiceHealthCheck | null;
   checked_at: string; // ISO-8601 datetime
 }
@@ -214,7 +213,6 @@ export default function SystemPage() {
           <CardContent className="divide-y">
             <ServiceRow label="PostgreSQL" check={health.postgres} />
             <ServiceRow label="Redis" check={health.redis} />
-            {health.neo4j && <ServiceRow label="Neo4j" check={health.neo4j} />}
             {health.background_workers && (
               <ServiceRow label="Background Workers" check={health.background_workers} />
             )}

@@ -85,9 +85,10 @@ def test_diagnostics_metrics_healthy_path_returns_200(client: TestClient):
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "healthy"
+    assert body["rollout_mode"] == "pgvector_primary"
     assert isinstance(body["metrics"], dict)
-    assert "projection_backlog" in body["metrics"]
-    assert "dead_letters" in body["metrics"]
+    assert "active_memories" in body["metrics"]
+    assert "indexed_memories" in body["metrics"]
 
 
 def test_public_clients_terms_returns_501(client: TestClient):
@@ -193,7 +194,6 @@ def test_config_rejects_flexprice_sandbox_portal_url_in_production(env_name: str
             DATABASE_URL="postgresql://user:pass@localhost:5432/prod_db",
             SECRET_KEY="prod-strong-secret-key",
             PUBLIC_API_KEY="prod-public-api-key",
-            GRAPH_KNOWLEDGE_ENABLED=False,
             FLEXPRICE_WEBHOOK_SECRET="prod-webhook-secret",
             FLEXPRICE_API_KEY="prod-flexprice-api-key",
             CODEX_CONTROL_CENTRE_TOKEN="prod-ccc-token",

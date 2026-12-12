@@ -90,6 +90,5 @@ class SystemHealthResponse(BaseModel):
     api_status: Literal["operational", "degraded", "down"]
     postgres: ServiceHealthCheck
     redis: ServiceHealthCheck
-    neo4j: Optional[ServiceHealthCheck] = None
     background_workers: Optional[ServiceHealthCheck] = None
     checked_at: datetime

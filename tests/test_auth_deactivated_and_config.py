@@ -156,7 +156,6 @@ def _base_prod_kwargs() -> dict:
         "SECRET_KEY": "prod-super-strong-secret-key",
         "PUBLIC_API_KEY": "prod-public-api-key",
         "DATABASE_URL": "postgresql+psycopg2://user:pass@db:5432/bookings",
-        "NEO4J_PASSWORD": "prod-neo4j-password",
         "FLEXPRICE_WEBHOOK_SECRET": "prod-flexprice-webhook-secret",
         "FLEXPRICE_API_KEY": "prod-flexprice-api-key",
         "CODEX_CONTROL_CENTRE_TOKEN": "prod-ccc-secret-token",

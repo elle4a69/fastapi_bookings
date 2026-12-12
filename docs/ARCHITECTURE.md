@@ -92,7 +92,7 @@ Every inbound HTTP request undergoes tenant scoping before routing:
 - **Engine**: SQLAlchemy 2.0 ORM with asynchronous capabilities (`async_database_url` via `asyncpg` / `aiosqlite`).
 - **Migrations & Schema Evolution**: Alembic manages incremental migrations ([alembic/versions/](file:///f:/Projects/fastapi_bookings/alembic/versions/)). When bootstrapping an empty database, [alembic/env.py](file:///f:/Projects/fastapi_bookings/alembic/env.py) provisions tables via `target_metadata.create_all()` and stamps the database at current `head`. Note that legacy pre-Alembic tables (53 tables) and certain newer models (`curated_memories`, `tenant_websites`, `client_disputes`) lack discrete `create_table` revision files, relying on bootstrap stamping or runtime initialization helpers (`init_website_tables()`, `init_dispute_tables()`).
 - **Dialect Handling**: Supports PostgreSQL 15+ for production environments (enforcing row-level pessimistic locking `FOR UPDATE SKIP LOCKED` and native pgvector types) and SQLite 3.38+ for developer testing (where `FOR UPDATE` is ignored and pgvector distance is simulated in Python). Production environments explicitly forbid SQLite (`ValueError` raised in [app/core/config.py](file:///f:/Projects/fastapi_bookings/app/core/config.py)).
-- **Vector Storage & pgvector**: The `curated_memories` table features a 1536-dimensional vector column (`embedding vector(1536)` via `pgvector.sqlalchemy.Vector`). Native pgvector cosine distance queries (`<=>`) are implemented in [app/engine/prompt_assembler.py](file:///f:/Projects/fastapi_bookings/app/engine/prompt_assembler.py), while the active runtime SMS pipeline retrieves knowledge via Graphiti/Neo4j with safe fallback to token-based keyword ranking or in-memory Python cosine similarity. No IVFFlat or HNSW vector indexes are defined in models or migrations; queries perform sequential table scans.
+- **Vector Storage & pgvector**: The `curated_memories` table features a 1536-dimensional vector column (`embedding vector(1536)` via `pgvector.sqlalchemy.Vector`) indexed by the PostgreSQL HNSW cosine index `ix_curated_memories_embedding_hnsw`. Both [app/engine/prompt_assembler.py](file:///f:/Projects/fastapi_bookings/app/engine/prompt_assembler.py) and the active runtime SMS/knowledge pipeline retrieve knowledge directly from PostgreSQL `pgvector` with Redis composite-epoch caching, falling back to token-based keyword ranking or in-memory cosine similarity on SQLite test engines.
 
 ### 3.2 Integer Bounds & Identifier Safety
 To prevent integer overflow vulnerabilities across 32-bit and 64-bit boundaries, database IDs are constrained in [app/api/deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py):
@@ -278,32 +278,26 @@ python scripts/verify_zero_console_errors.py
 
 ---
 
-## 10. Knowledge Architecture & Graphiti Autonomous Learning (Specs 26, 27, 46, 54, 65, 83–87, 108, 109)
+## 10. Knowledge Architecture & Autonomous Learning (`pgvector`) (Specs 26, 27, 46, 54, 65, 83–87, 108, 109)
 
-The **Knowledge Subsystem** provides a governed, multi-tenant epistemic architecture integrating Neo4j/Graphiti with PostgreSQL authoritative ground truth and Redis retrieval caching.
+The **Knowledge Subsystem** provides a governed, multi-tenant epistemic architecture built directly on PostgreSQL `pgvector` HNSW authoritative storage and Redis composite-epoch retrieval caching.
 
 ```mermaid
 flowchart TD
     ProviderAction["1. Provider Action<br/>(Info Request Answer / Bootcamp Teaching / Draft Edit)"]
     LearningEvent["2. LearningEvent Ingestion<br/>(Transactional Outbox, PII Scrubbed)"]
     UnifiedCurator["3. Unified Curator Pipeline<br/>(Scope, Dynamic Rejection, Safety Quarantining)"]
-    PostgreSQL["4. PostgreSQL Ground Truth<br/>(CuratedMemory active / superseded)"]
-    ProjectionLedger["5. Projection Ledger Outbox<br/>(knowledge_graph_projections)"]
-    GraphitiWorker["6. Graphiti Background Worker<br/>(skip-locked leasing, exponential retry)"]
-    GraphitiNeo4j["7. Graphiti / Neo4j Graph<br/>(Groups: tenant:{id}:provider:{id} / tenant:{id}:shared)"]
-    RedisCache["8. Redis Retrieval Cache<br/>(Key: ...:knowledge:{epoch}:{query_hash})"]
-    KnowledgeGateway["9. Knowledge Gateway<br/>(Bounded Multi-Channel: <=5 Facts, <=3 Rules, <=2 Examples)"]
-    PromptBuilder["10. Unified Prompt Builder<br/>(Spec 54 Precedence: Live App Truth > Knowledge)"]
-    ProviderAgent["11. Provider Agent Response<br/>(OpenAI GPT-4o / Local Rules Autopilot)"]
+    PostgreSQL["4. PostgreSQL + pgvector HNSW<br/>(CuratedMemory active / superseded)"]
+    RedisCache["5. Redis Retrieval Cache<br/>(Key: ...:knowledge:{epoch}:{query_hash})"]
+    KnowledgeGateway["6. Knowledge Gateway<br/>(Bounded Multi-Channel: <=5 Facts, <=3 Rules, <=2 Examples)"]
+    PromptBuilder["7. Unified Prompt Builder<br/>(Spec 54 Precedence: Live App Truth > Knowledge)"]
+    ProviderAgent["8. Provider Agent Response<br/>(OpenAI GPT-4o / Local Rules Autopilot)"]
 
     ProviderAction --> LearningEvent
     LearningEvent --> UnifiedCurator
     UnifiedCurator --> PostgreSQL
-    PostgreSQL --> ProjectionLedger
-    ProjectionLedger --> GraphitiWorker
-    GraphitiWorker --> GraphitiNeo4j
-    GraphitiNeo4j -.-> RedisCache
-    PostgreSQL -.->|Safe Fallback| KnowledgeGateway
+    PostgreSQL -.-> RedisCache
+    PostgreSQL --> KnowledgeGateway
     RedisCache --> KnowledgeGateway
     KnowledgeGateway --> PromptBuilder
     PromptBuilder --> ProviderAgent
@@ -311,12 +305,12 @@ flowchart TD
 
 ### 10.1 Key End-to-End Architectural Guarantees (Spec 109)
 1. **Explicit Teaching**: When a provider answers an info request or teaches an agent in Bootcamp, the knowledge is curated directly into `CuratedMemory` without requiring redundant manual review.
-2. **PostgreSQL Authority (Spec 83)**: PostgreSQL `CuratedMemory` remains the immutable authority of ground truth; the Neo4j graph is an epistemic projection ledger.
-3. **Partitioned Isolation**: Strict multi-tenant and provider boundary isolation enforced across all graph groups (`tenant:{id}:provider:{id}` vs `tenant:{id}:shared`), Redis keys, and PostgreSQL queries.
+2. **PostgreSQL `pgvector` Primary Authority (Spec 83)**: PostgreSQL `CuratedMemory` with HNSW vector indexing (`ix_curated_memories_embedding_hnsw`) is the single authoritative store for both durable persistence and semantic retrieval.
+3. **Partitioned Isolation**: Strict multi-tenant and provider boundary isolation enforced across all partitions (`tenant:{id}:provider:{id}` vs `tenant:{id}:shared`), Redis keys, and PostgreSQL queries.
 4. **Dynamic Data Rejection (Spec 19)**: Ephemeral booking data, real-time availability slots, quotes, and payment links are rejected from long-term memory (`REJECT_DYNAMIC`).
 5. **Operational Truth Wins (Spec 53, 54)**: UnifiedPromptBuilder places live application/tool state (services, business hours, calendar availability) ahead of long-term curated knowledge in instruction precedence.
 6. **Bounded Scale (Spec 48)**: Multi-channel retrieval guarantees bounded prompt size regardless of catalog volume: $\le 5$ durable facts, $\le 3$ behavioural rules, $\le 2$ style examples.
-7. **Loss Tolerance (Spec 51)**: Offline Redis or Neo4j outages degrade gracefully to direct PostgreSQL queries with zero customer disruption.
+7. **Loss Tolerance (Spec 51)**: Offline Redis outages degrade gracefully to direct PostgreSQL `pgvector` queries with zero customer disruption.
 
 ---
 

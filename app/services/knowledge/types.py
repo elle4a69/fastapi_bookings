@@ -107,3 +107,27 @@ class RetrievalResult(BaseModel):
     examples: List[str] = Field(default_factory=list, description="Few-shot style examples")
     items: List[KnowledgeItem] = Field(default_factory=list, description="Complete retrieved KnowledgeItem objects")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Cache hit status, latency, and audit metadata")
+
+
+def format_group_id(tenant_id: int, provider_id: Optional[int] = None) -> str:
+    """Format the canonical knowledge partition group ID for tenant and optional provider.
+
+    Spec 34:
+      - Tenant-shared: tenant:{tenant_id}:shared
+      - Provider-specific: tenant:{tenant_id}:provider:{provider_id}
+    """
+    if provider_id is None:
+        return f"tenant:{tenant_id}:shared"
+    return f"tenant:{tenant_id}:provider:{provider_id}"
+
+
+def resolve_query_group_ids(tenant_id: int, provider_id: Optional[int] = None) -> List[str]:
+    """Derive list of partition group IDs to query for a tenant/provider context.
+
+    If provider_id is provided, both provider-specific and tenant-shared partitions
+    are queried. If provider_id is None, only the tenant-shared partition is queried.
+    """
+    shared_group = format_group_id(tenant_id, None)
+    if provider_id is not None:
+        return [format_group_id(tenant_id, provider_id), shared_group]
+    return [shared_group]

@@ -231,10 +231,10 @@ export const EpistemicGraphCanvas: React.FC<EpistemicGraphCanvasProps> = ({
             {graphData?.stats?.shared_nodes || 0} Tenant-Shared
           </Badge>
 
-          {graphData?.stats?.neo4j_online ? (
+          {graphData?.stats?.vector_store_online ? (
             <Badge variant="outline" className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 text-[10px] gap-1">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              Neo4j Live
+              pgvector Live
             </Badge>
           ) : (
             <Badge variant="outline" className="bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40 text-[10px] gap-1">

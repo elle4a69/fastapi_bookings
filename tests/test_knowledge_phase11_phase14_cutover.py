@@ -51,7 +51,6 @@ from app.services.knowledge.types import (
 )
 from app.services.knowledge.gateway import knowledge_gateway
 from app.services.knowledge.curator import unified_curator
-from app.services.knowledge.rebuild import knowledge_rebuild_service
 from app.services.knowledge.cache import clear_in_memory_cache
 from app.services.sms.prompt_builder import UnifiedPromptBuilder
 
@@ -173,15 +172,13 @@ def test_criterion_1_explicit_teaching_in_messages(client, cutover_fixture, db_s
     assert mem.provider_id == p_a1.id
     assert "nitrous oxide" in mem.ideal_response.lower()
 
-    # Verify KnowledgeGraphProjection ledger outbox entry created
+    # Verify no Neo4j projection ledger outbox entry is created
     proj = (
         db_session.query(KnowledgeGraphProjection)
         .filter(KnowledgeGraphProjection.curated_memory_id == mem.id)
         .first()
     )
-    assert proj is not None
-    assert proj.status == "pending"
-    assert proj.projection_type == "upsert_fact"
+    assert proj is None
 
     # Verify immediately retrievable via Knowledge Gateway
     query = RetrievalQuery(
@@ -427,18 +424,6 @@ def test_criterion_5_temporal_supersession(cutover_fixture, db_session):
     assert mem_2.status == "active"
     assert mem_2.supersedes_id == mem_1.id
 
-    # Verify supersession projection enqueued
-    supersede_proj = (
-        db_session.query(KnowledgeGraphProjection)
-        .filter(
-            KnowledgeGraphProjection.curated_memory_id == mem_2.id,
-            KnowledgeGraphProjection.projection_type == "supersede_fact",
-        )
-        .first()
-    )
-    assert supersede_proj is not None
-    assert supersede_proj.status == "pending"
-
     # Verify live retrieval returns the updated 48h policy, NOT the 24h policy
     query = RetrievalQuery(tenant_id=t_a.id, provider_id=p_a1.id, query="What is your cancellation policy?")
     res = knowledge_gateway.retrieve(query, db=db_session)
@@ -582,24 +567,16 @@ def test_criterion_7_bounded_scale(cutover_fixture, db_session):
 
 
 # =============================================================================
-# Criterion 8 (Graph Rebuild): Reconstruct Projections from PostgreSQL
+# Criterion 8 (PostgreSQL Primary): Direct Retrieval Without External Graph Sync
 # =============================================================================
-def test_criterion_8_graph_rebuild_from_postgresql(cutover_fixture, db_session):
-    """Graph can be reconstructed from PostgreSQL using knowledge_rebuild_service
-
-    (Spec 56, 58, 60 / Spec 108 Criterion 8).
+def test_criterion_8_postgres_primary_without_graph_rebuild(cutover_fixture, db_session):
+    """CuratedMemory rows in PostgreSQL are immediately retrievable via pgvector primary
+    without requiring any external graph projection or rebuild pipeline.
     """
     t_a = cutover_fixture["tenant_a"]
     p_a1 = cutover_fixture["prov_a1"]
     now = datetime.now(timezone.utc)
 
-    # Clear existing projections
-    db_session.query(KnowledgeGraphProjection).filter(
-        KnowledgeGraphProjection.tenant_id == t_a.id
-    ).delete()
-    db_session.commit()
-
-    # Create 3 CuratedMemories
     for i in range(3):
         db_session.add(
             CuratedMemory(
@@ -616,25 +593,14 @@ def test_criterion_8_graph_rebuild_from_postgresql(cutover_fixture, db_session):
             )
         )
     db_session.commit()
+    knowledge_gateway.invalidate(t_a.id, p_a1.id)
 
-    # Run rebuild backfill
-    stats = knowledge_rebuild_service.backfill_curated_memories(
+    res = knowledge_gateway.retrieve(
+        RetrievalQuery(tenant_id=t_a.id, provider_id=p_a1.id, query="Rebuild fact ground truth"),
         db=db_session,
-        tenant_id=t_a.id,
-        provider_id=p_a1.id,
-        dry_run=False,
     )
-    assert stats["scanned"] >= 3
-    assert stats["projected"] >= 3
-
-    # Verify projections reconstructed in ledger
-    projs = (
-        db_session.query(KnowledgeGraphProjection)
-        .filter(KnowledgeGraphProjection.tenant_id == t_a.id)
-        .all()
-    )
-    assert len(projs) >= 3
-    assert all(p.status == "pending" for p in projs)
+    assert res.metadata["rollout_mode"] == "pgvector_primary"
+    assert len(res.facts) >= 3
 
 
 # =============================================================================
@@ -707,16 +673,7 @@ def test_criterion_10_postgresql_authority(cutover_fixture, db_session):
     assert mem.status == "active"
     assert "Child Dental Benefits Schedule" in mem.ideal_response
 
-    # 2. State recorded in PostgreSQL KnowledgeGraphProjection ledger
-    proj = (
-        db_session.query(KnowledgeGraphProjection)
-        .filter(KnowledgeGraphProjection.curated_memory_id == mem.id)
-        .one()
-    )
-    assert proj.status == "pending"
-    assert proj.projection_type == "upsert_fact"
-
-    # 3. PostgreSQL query returns authoritative item directly
+    # 2. PostgreSQL query returns authoritative item directly
     query = RetrievalQuery(
         tenant_id=t_a.id,
         provider_id=p_a1.id,

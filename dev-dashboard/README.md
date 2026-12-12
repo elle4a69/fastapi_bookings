@@ -92,7 +92,7 @@ When a tunnel module is started, `server.js` parses stdout/stderr for the assign
 1. **Container Query & Enrichment**:
    - The server queries `docker ps -a --format {{json .}}`.
    - Each container is dynamically categorized into its ecosystem group:
-     - **FastAPI Bookings**: `fastapi-bookings-postgres`, `fastapi-bookings-redis`, `fastapi-bookings-neo4j`, `fastapi_bookings`
+     - **FastAPI Bookings**: `fastapi-bookings-postgres`, `fastapi-bookings-redis`, `fastapi_bookings`
      - **ShortURLs**: `shorturls-db-1`
      - **Agent Memory**: `agent-memory-graphiti`, `agent-memory-neo4j`
      - **Chatwoot**: `chatwoot-rails-1`, `chatwoot-sidekiq-1`, `chatwoot-redis-1`, `chatwoot-postgres-1`, `chatwoot-base-1`

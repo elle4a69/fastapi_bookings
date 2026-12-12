@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 OPENAI_KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9-_]{20,}")
 ENV_SECRET_PATTERN = re.compile(
-    r"(?i)\b(?:OPENAI_API_KEY|SECRET_KEY|DATABASE_URL|STRIPE_SECRET_KEY|NEO4J_PASSWORD|CLICKSEND_API_KEY)\s*=\s*['\"]?[^\s'\"]+['\"]?"
+    r"(?i)\b(?:OPENAI_API_KEY|SECRET_KEY|DATABASE_URL|STRIPE_SECRET_KEY|CLICKSEND_API_KEY)\s*=\s*['\"]?[^\s'\"]+['\"]?"
 )
 
 
@@ -34,7 +34,6 @@ def scrub_sensitive_secrets(text: str) -> str:
         settings.SECRET_KEY,
         settings.STRIPE_SECRET_KEY,
         settings.CLICKSEND_API_KEY,
-        settings.NEO4J_PASSWORD,
     ):
         secret_clean = secret.strip() if isinstance(secret, str) else ""
         if secret_clean and len(secret_clean) >= 6:

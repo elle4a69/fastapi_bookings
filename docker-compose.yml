@@ -52,31 +52,9 @@ services:
       timeout: 3s
       retries: 5
 
-  fastapi-bookings-neo4j:
-    image: neo4j:5-community
-    container_name: fastapi-bookings-neo4j
-    ports:
-      - "7474:7474"
-      - "7687:7687"
-    environment:
-      - NEO4J_AUTH=${NEO4J_AUTH:-neo4j/bookings_dev_neo4j_password}
-      - NEO4J_PLUGINS=["apoc"]
-    volumes:
-      - fastapi_bookings_neo4j_data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || cypher-shell -u neo4j -p bookings_dev_neo4j_password 'RETURN 1;' || exit 1"]
-      interval: 10s
-      timeout: 10s
-      retries: 10
-      start_period: 20s
-    networks:
-      - default
-      - fastapi-bookings-network
-
 volumes:
   postgres_data:
   redis_data:
-  fastapi_bookings_neo4j_data:
 
 networks:
   default:

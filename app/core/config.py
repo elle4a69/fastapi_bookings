@@ -308,17 +308,6 @@ class Settings(BaseSettings):
         description="Codex Control Centre API secret token",
     )
 
-    # Neo4j & Graph Knowledge Settings
-    NEO4J_URI: str = Field("bolt://127.0.0.1:7687", description="Neo4j connection URI")
-    NEO4J_USER: str = Field("neo4j", description="Neo4j username")
-    NEO4J_PASSWORD: str = Field("bookings_dev_neo4j_password", description="Neo4j password")
-    NEO4J_DATABASE: str = Field("neo4j", description="Neo4j database name")
-    GRAPH_KNOWLEDGE_ENABLED: bool = Field(True, description="Enable live Graphiti / KnowledgeGateway retrieval")
-    GRAPH_SHADOW_WRITE: bool = Field(True, description="Enable shadow writing of accepted knowledge to Graphiti")
-    GRAPH_SHADOW_READ: bool = Field(False, description="Enable shadow retrieval comparison alongside legacy retrieval")
-    GRAPH_CANARY_PROVIDER_IDS: List[int] = Field(default_factory=list, description="Provider IDs eligible for live Graphiti canary retrieval")
-    GRAPH_CANARY_TENANT_IDS: List[int] = Field(default_factory=list, description="Tenant IDs eligible for live Graphiti canary retrieval")
-
     # Knowledge Bounded Retrieval & Cache Settings (Specs 48, 49)
     KNOWLEDGE_FACTS_LIMIT: int = Field(5, description="Maximum factual knowledge items in bounded context (Spec 48)")
     KNOWLEDGE_BEHAVIOUR_LIMIT: int = Field(3, description="Maximum behavioural guidance items in bounded context (Spec 48)")
@@ -328,10 +317,6 @@ class Settings(BaseSettings):
     # Curator Worker Settings
     CURATOR_WORKER_ENABLED: bool = Field(True, description="Enable background curator worker")
     CURATOR_WORKER_INTERVAL_SECONDS: float = Field(5.0, description="Curator worker polling interval in seconds")
-
-    # Projection Worker Settings
-    PROJECTION_WORKER_ENABLED: bool = Field(True, description="Enable background graph projection worker")
-    PROJECTION_WORKER_INTERVAL_SECONDS: float = Field(5.0, description="Graph projection worker polling interval in seconds")
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
@@ -351,8 +336,6 @@ class Settings(BaseSettings):
                 raise ValueError("PUBLIC_API_KEY must not be 'local-public-key-change-me' in production environment")
             if self.DATABASE_URL.startswith("sqlite"):
                 raise ValueError("SQLite database is not allowed in production environment")
-            if self.GRAPH_KNOWLEDGE_ENABLED and self.NEO4J_PASSWORD == "bookings_dev_neo4j_password":
-                raise ValueError("NEO4J_PASSWORD must not be 'bookings_dev_neo4j_password' in production environment when GRAPH_KNOWLEDGE_ENABLED is True")
             if self.FLEXPRICE_WEBHOOK_SECRET in ("", "test-flexprice-webhook-secret"):
                 raise ValueError("FLEXPRICE_WEBHOOK_SECRET must not be empty or 'test-flexprice-webhook-secret' in production environment")
             if self.FLEXPRICE_API_KEY in ("", "test-flexprice-api-key"):

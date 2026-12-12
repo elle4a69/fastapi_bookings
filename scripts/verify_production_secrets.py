@@ -2,7 +2,7 @@
 """Production secrets and configuration validation script.
 
 Validates that when APP_ENV=production:
-- Critical secrets (SECRET_KEY, PUBLIC_API_KEY, NEO4J_PASSWORD, DATABASE_URL)
+- Critical secrets (SECRET_KEY, PUBLIC_API_KEY, DATABASE_URL)
   do not use default development values or weak placeholders.
 - Development OTP bypasses are blocked and disabled.
 - Status is reported as SECURE / INSECURE / MISSING without leaking or
@@ -45,15 +45,6 @@ INSECURE_PUBLIC_API_KEYS = {
     "public-key",
 }
 
-INSECURE_NEO4J_PASSWORDS = {
-    "bookings_dev_neo4j_password",
-    "neo4j",
-    "password",
-    "changeme",
-    "admin",
-    "secret",
-}
-
 OTP_BYPASS_ENV_VARS = [
     "DEV_OTP_BYPASS",
     "ALLOW_DEV_OTP",
@@ -83,17 +74,6 @@ def check_public_api_key(val: str | None) -> Tuple[str, str]:
     if len(val.strip()) < 16:
         return "INSECURE", "Length is under 16 characters"
     return "SECURE", "Non-default public API key configured"
-
-
-def check_neo4j_password(val: str | None) -> Tuple[str, str]:
-    if not val:
-        return "MISSING", "Neo4j password is not set or empty"
-    val_lower = val.strip().lower()
-    if val_lower in INSECURE_NEO4J_PASSWORDS:
-        return "INSECURE", "Matches default development Neo4j password"
-    if len(val.strip()) < 8:
-        return "INSECURE", "Password length is under 8 characters"
-    return "SECURE", "Non-default Neo4j password configured"
 
 
 def check_database_url(val: str | None) -> Tuple[str, str]:
@@ -141,15 +121,11 @@ def evaluate_secrets(app_env: str) -> List[Dict[str, str]]:
     status, detail = check_public_api_key(os.getenv("PUBLIC_API_KEY"))
     results.append({"Item": "PUBLIC_API_KEY", "Status": status, "Detail": detail})
 
-    # 3. NEO4J_PASSWORD
-    status, detail = check_neo4j_password(os.getenv("NEO4J_PASSWORD"))
-    results.append({"Item": "NEO4J_PASSWORD", "Status": status, "Detail": detail})
-
-    # 4. DATABASE_URL
+    # 3. DATABASE_URL
     status, detail = check_database_url(os.getenv("DATABASE_URL"))
     results.append({"Item": "DATABASE_URL", "Status": status, "Detail": detail})
 
-    # 5. OTP Bypasses
+    # 4. OTP Bypasses
     status, detail = check_otp_bypasses()
     results.append({"Item": "DEV_OTP_BYPASS_GUARD", "Status": status, "Detail": detail})
 

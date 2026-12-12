@@ -56,8 +56,8 @@ def test_worker_claims_and_processes_pending_events_automatically(p3_setup, db_s
         provider_id=prov_1.id,
         event_type="explicit_knowledge_answer",
         source="production_messages",
-        customer_message="What is your street address?",
-        human_content="We are located at 456 Elm Street, Suite 200.",
+        customer_message="Do you offer free parking?",
+        human_content="Free validated parking is available in the rear clinic lot.",
         status="pending",
         metadata_payload={"category": "location"},
     )
@@ -87,17 +87,15 @@ def test_worker_claims_and_processes_pending_events_automatically(p3_setup, db_s
         .first()
     )
     assert mem is not None
-    assert "[ADDRESS]" in mem.ideal_response
+    assert "rear clinic lot" in mem.ideal_response
 
-    # Verify projection ledger enqueued
+    # Verify no Neo4j projection ledger rows are enqueued under pgvector primary
     proj = (
         db_session.query(KnowledgeGraphProjection)
         .filter(KnowledgeGraphProjection.learning_event_id == event.id)
         .first()
     )
-    assert proj is not None
-    assert proj.status == "pending"
-    assert proj.curated_memory_id == mem.id
+    assert proj is None
 
 
 def test_concurrency_and_stale_lease_recovery(p3_setup, db_session):

@@ -3,7 +3,7 @@
     {
       "name": "fastapi-bookings-backend",
       "label": "FastAPI Bookings Backend",
-      "description": "Core REST API service — reservations, forms, scheduling, SMS outbox, AI jobs, and knowledge graph. Requires PostgreSQL, Redis, and Neo4j to be running first.",
+      "description": "Core REST API service — reservations, forms, scheduling, SMS outbox, AI jobs, and pgvector knowledge store. Requires PostgreSQL and Redis to be running first.",
       "working_dir": "F:\\\\Projects\\\\fastapi_bookings",
       "command": "cmd.exe /c start.bat",
       "port": 7080,
@@ -20,8 +20,8 @@
     },
     {
       "name": "docker-stack",
-      "label": "Docker Stack (PostgreSQL + Redis + Neo4j)",
-      "description": "Core infrastructure containers from docker-compose.yml. Starts PostgreSQL 16+pgvector (port 5433), Redis 7 (port 6380), and Neo4j 5 (ports 7474/7687). Must be running before the FastAPI backend.",
+      "label": "Docker Stack (PostgreSQL + Redis)",
+      "description": "Core infrastructure containers from docker-compose.yml. Starts PostgreSQL 16+pgvector (port 5433) and Redis 7 (port 6380). Must be running before the FastAPI backend.",
       "working_dir": "F:\\\\Projects\\\\fastapi_bookings",
       "command": "docker compose up -d",
       "port": 5433,

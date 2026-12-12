@@ -37,7 +37,7 @@ export const LearningPipelineFlow: React.FC<LearningPipelineFlowProps> = ({
     pending_curation: 0,
     active_memories: 0,
     pending_projections: 0,
-    neo4j_node_count: 0,
+    vector_indexed_count: 0,
     redis_cache_hit_ratio: 0,
     dead_letters: 0,
   };
@@ -88,22 +88,22 @@ export const LearningPipelineFlow: React.FC<LearningPipelineFlowProps> = ({
               <Cpu className="h-3.5 w-3.5 text-blue-500" />
             </div>
             <div className="text-xl font-bold font-mono mt-1 text-foreground">
-              {qc.pending_projections}
+              {qc.pending_projections ?? 0}
             </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">Outbox Worker Queue</div>
+            <div className="text-[10px] text-muted-foreground mt-0.5">PostgreSQL Sync Queue</div>
           </CardContent>
         </Card>
 
         <Card className="border-border/60 bg-card/60 shadow-xs">
           <CardContent className="p-3">
             <div className="flex items-center justify-between text-muted-foreground text-xs">
-              <span>Graph Nodes</span>
+              <span>Vector Indexed</span>
               <Network className="h-3.5 w-3.5 text-indigo-500" />
             </div>
             <div className="text-xl font-bold font-mono mt-1 text-foreground">
-              {qc.neo4j_node_count}
+              {qc.vector_indexed_count}
             </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">Neo4j Epistemic Graph</div>
+            <div className="text-[10px] text-muted-foreground mt-0.5">PostgreSQL pgvector Index</div>
           </CardContent>
         </Card>
 
@@ -233,8 +233,8 @@ export const LearningPipelineFlow: React.FC<LearningPipelineFlowProps> = ({
                     {stage.stage_id === 1 && 'Conversations, Tool Output & Admin Input'}
                     {stage.stage_id === 2 && 'Dynamic leak scrubbing & PII stripping'}
                     {stage.stage_id === 3 && 'PostgreSQL CuratedMemory durable authority'}
-                    {stage.stage_id === 4 && 'Asynchronous outbox with lease timeouts'}
-                    {stage.stage_id === 5 && 'Neo4j / Graphiti typed epistemic nodes'}
+                    {stage.stage_id === 4 && 'PostgreSQL vector embedding sync'}
+                    {stage.stage_id === 5 && 'PostgreSQL pgvector HNSW semantic index'}
                     {stage.stage_id === 6 && 'Dual-epoch Redis invalidation & injection'}
                   </div>
 

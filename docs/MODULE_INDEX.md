@@ -31,7 +31,7 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/services/curation/` | Semantic Memory Curation | `knowledge_policy.py`, `memory_curator.py`, `retrieval.py` | `.\.venv\Scripts\python.exe -m py_compile app/...` | **Compliant (Rule 10)** | [README.md](app/services/curation/README.md) |
 | `app/services/gateway/` | Application Business Services | `policy_router.py`, `responses_client.py`, `rule_compiler.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/gateway/README.md) |
 | `app/services/identity/` | Application Business Services | `__init__.py`, `jwt_validator.py`, `logto_client.py` | `python -m pytest tests/test_wp1_logto_identit...` | **Compliant (Rule 10)** | [README.md](app/services/identity/README.md) |
-| `app/services/knowledge/` | Knowledge Subsystems & Graphiti | `__init__.py`, `types.py`, `policy.py` | `python -m pytest tests/test_knowledge_phase1_...` | **Compliant (Rule 10)** | [README.md](app/services/knowledge/README.md) |
+| `app/services/knowledge/` | Knowledge Subsystems & pgvector | `__init__.py`, `types.py`, `policy.py` | `python -m pytest tests/test_knowledge_phase1_...` | **Compliant (Rule 10)** | [README.md](app/services/knowledge/README.md) |
 | `app/services/localization/` | Dynamic Localization & Terminology | `presets.py`, `tenant_translation.py`, `translation.py` | `python -m pytest tests/test_tenant_translatio...` | **Compliant (Rule 10)** | [README.md](app/services/localization/README.md) |
 | `app/services/messaging/` | Chatwoot & Omnichannel Messaging | `chatwoot_handoff.py`, `__init__.py` | `python -m pytest tests/test_chatwoot_agentbot...` | **Compliant (Rule 10)** | [README.md](app/services/messaging/README.md) |
 | `app/services/platform_billing/` | Application Business Services | `__init__.py`, `entitlement_guard.py`, `flexprice_client.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/platform_billing/README.md) |
@@ -349,13 +349,13 @@ The API router module owns: - HTTP ingress, routing, path parameter validation, 
 - **Verification**: `pytest tests/test_security_isolation_remediation.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
-### 3.26 Knowledge Subsystems & Graphiti
+### 3.26 Knowledge Subsystems & pgvector
 
-#### [Knowledge Architecture & Graphiti Subsystem](app/services/knowledge/README.md) (`app/services/knowledge`)
-The **Knowledge Subsystem** provides a multi-tenant, provider-isolated graph and cache layer built atop [Graphiti](https://github.com/getzep/graphiti) and Neo4j. It serves as the long-term epistemic memory for business rules, durable facts, style gui...
-- **Key Files**: `__init__.py`, `types.py`, `policy.py`, `classifier.py`, `cache.py`, `retrieval.py`, `graphiti_client.py`, `gateway.py`, `curator.py`, `curator_worker.py`, `projection_service.py`, `projection_worker.py`
+#### [Knowledge Architecture & pgvector Subsystem](app/services/knowledge/README.md) (`app/services/knowledge`)
+The **Knowledge Subsystem** provides a multi-tenant, provider-isolated semantic memory and cache layer built directly on PostgreSQL `pgvector` (HNSW cosine index) and Redis. It serves as the long-term epistemic memory for business rules, durable fact...
+- **Key Files**: `__init__.py`, `types.py`, `policy.py`, `classifier.py`, `asset_importer.py`, `example_service.py`, `cache.py`, `retrieval.py`, `gateway.py`, `curator.py`, `curator_worker.py`
 - **Verification**: `python -m pytest tests/test_knowledge_phase1_gateway.py -v`
-- **Known Debt/Issues**: 10 item(s) logged
+- **Known Debt/Issues**: 6 item(s) logged
 
 ### 3.27 Mapbox GL Geospatial Discovery Prototype
 
@@ -471,4 +471,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 01:20:06Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 04:18:40Z by `scripts/index_living_docs.py`.*
