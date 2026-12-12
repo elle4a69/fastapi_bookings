@@ -59,7 +59,8 @@ flowchart TD
 
 ### Key Files (13 Python modules + `transports/`)
 - [ai_orchestrator.py](file:///F:/Projects/fastapi_bookings/app/services/sms/ai_orchestrator.py): Burst turn aggregation, account-safe prompt composition, review/autopilot gating, and fail-closed `needs-review` / `SmsAiJob.status="FAILED"` handling on LLM errors.
-- [arrival_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_service.py): Self-service lobby arrival token creation, arrival check-in, repeating staff chime alerts (`process_repeated_arrival_alerts`), and continuous 60-second background runner (`start_arrival_alert_worker_loop`) wired into lifespan.
+- [arrival_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_service.py): Self-service lobby arrival token creation, arrival check-in, Arrival v2 chat messaging (`arrival_messages`), staff auto-pause takeover, repeating staff chime alerts (`process_repeated_arrival_alerts`), and continuous 60-second background runner (`start_arrival_alert_worker_loop`) wired into lifespan.
+- [arrival_concierge_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_concierge_service.py): Fail-closed OpenAI Waiting Concierge for Arrival v2 customer chat (raises `ConciergeUnavailableError` -> HTTP `503` when `OPENAI_API_KEY` is missing or upstream fails; never substitutes synthetic fallback prose).
 - [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
 - [bootcamp.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp.py): Isolated storage, calibrated traits, personas, and orchestration primitives (`BootcampRunner`) for SMS Bootcamp.
 - [bootcamp_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/bootcamp_service.py): AI Bootcamp simulation service for Tori reply generation and information request resolution.
@@ -103,7 +104,8 @@ Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_booking
 - `sms_inbound_receipts`: Event key deduplication receipts.
 - `sms_outbound_jobs`: Transactional outbox table for reliable dispatch.
 - `sms_ai_jobs`: Debounced queue of conversation turns requiring AI completion.
-- `sms_arrival_sessions`: Tokenized lobby arrival check-in sessions.
+- `sms_arrival_sessions`: Tokenized lobby arrival check-in sessions (with `concierge_enabled` and `last_customer_activity_at`).
+- `arrival_messages`: Arrival v2 live customer/concierge/staff chat messages scoped by `arrival_session_id` and `tenant_id`.
 - `sms_booking_proposals`: Short-lived server-owned proposals awaiting explicit cross-turn customer confirmation (`awaiting_confirmation`, `confirmed`, `rejected`, `expired`, `superseded`, `conflict`).
 
 ---
@@ -294,6 +296,9 @@ python -m pytest tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/tes
 
 # 8. Test Phase 3A Native Two-Stage Conversational SMS Booking
 .\.venv\Scripts\python.exe -m pytest tests/test_sms_conversational_booking.py -v
+
+# 9. Test Phase 3B-1 Native Arrival v2 (Public Arrival Page, Chat, Fail-Closed Concierge & Admin)
+.\.venv\Scripts\python.exe -m pytest tests/test_sms_arrivals.py tests/test_public_arrival_v2.py -v
 ```
 
 ---

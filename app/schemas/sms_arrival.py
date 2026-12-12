@@ -40,3 +40,90 @@ class ArrivalListItem(BaseModel):
     booking_time: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ArrivalMessageItem(BaseModel):
+    """Arrival v2 chat message item safe for customer and staff views."""
+
+    id: int
+    sender_type: Literal["customer", "staff", "concierge", "system"]
+    body: str
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PublicArrivalSessionResponse(BaseModel):
+    """PII-minimized customer arrival session view.
+
+    Deliberately excludes raw bearer tokens, customer phone/email,
+    tenant_id, booking_id, and conversation_id.
+    """
+
+    business_name: str
+    service_name: str
+    provider_name: str
+    location_name: Optional[str] = None
+    booking_start_time: datetime
+    state: Literal["invited", "arrived", "acknowledged", "expired"]
+    arrived_at: Optional[datetime] = None
+    acknowledged_at: Optional[datetime] = None
+    concierge_enabled: bool
+    messages: list[ArrivalMessageItem] = Field(default_factory=list)
+
+
+class PublicArrivalMessageCreate(BaseModel):
+    body: str = Field(..., min_length=1, max_length=2000)
+
+
+class PublicArrivalMessageResponse(BaseModel):
+    customer_message: ArrivalMessageItem
+    concierge_reply: Optional[ArrivalMessageItem] = None
+    concierge_status: Literal["replied", "disabled", "acknowledged"]
+
+
+class AdminArrivalCreateRequest(BaseModel):
+    booking_id: int = Field(..., gt=0)
+    conversation_id: Optional[int] = Field(default=None, gt=0)
+
+
+class AdminArrivalCreateResponse(BaseModel):
+    arrival_id: int
+    booking_id: int
+    conversation_id: int
+    invitation_path: str
+    expires_at: datetime
+
+
+class AdminArrivalDetailResponse(BaseModel):
+    """Authenticated tenant-scoped staff arrival detail with live chat thread."""
+
+    id: int
+    booking_id: int
+    conversation_id: int
+    provider_id: int
+    sms_account_id: int
+    service_id: int
+    location_id: Optional[int]
+    state: Literal["invited", "arrived", "acknowledged", "expired"]
+    arrived_at: Optional[datetime]
+    acknowledged_at: Optional[datetime]
+    created_at: datetime
+    expires_at: datetime
+    booking_time: datetime
+    concierge_enabled: bool
+    last_customer_activity_at: Optional[datetime] = None
+    service_name: Optional[str] = None
+    provider_name: Optional[str] = None
+    location_name: Optional[str] = None
+    client_name: Optional[str] = None
+    messages: list[ArrivalMessageItem] = Field(default_factory=list)
+
+
+class AdminArrivalReplyRequest(BaseModel):
+    body: str = Field(..., min_length=1, max_length=2000)
+
+
+class AdminArrivalReplyResponse(BaseModel):
+    message: ArrivalMessageItem
+    concierge_enabled: bool

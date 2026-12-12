@@ -38,7 +38,7 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/services/resident_agent/` | Autonomous Resident Sentinel | `__init__.py`, `alert_dispatcher.py`, `code_auditor.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/resident_agent/README.md) |
 | `app/services/routing/` | Routing & Geospatial Engine | `travel_service.py`, `geocoding.py`, `distance_calculator.py` | `python -m pytest tests/test_distance_calculat...` | **Compliant (Rule 10)** | [README.md](app/services/routing/README.md) |
 | `app/services/scheduling/` | Scheduling & Slot Allocation | `calcom_adapter.py`, `slot_allocation_service.py`, `scheduling_service.py` | `pytest tests/test_concurrency.py -v` | **Compliant (Rule 10)** | [README.md](app/services/scheduling/README.md) |
-| `app/services/sms/` | Autonomous SMS Dialogue Engine | `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/sms/README.md) |
+| `app/services/sms/` | Autonomous SMS Dialogue Engine | `ai_orchestrator.py`, `arrival_service.py`, `arrival_concierge_service.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/sms/README.md) |
 | `docs/architecture/` | Documentation & Architecture Catalog | `ADR_CODEX_SUPERVISOR_V2_FACADE.md`, `CCC_SUPERVISOR_UI_FOUNDATION_SPEC.md`, `CCC_SUPERVISOR_UI_FOUNDATION_REVIEW.md` | `.\.venv\Scripts\python.exe -m pytest codex-co...` | **Compliant (Rule 10)** | [README.md](docs/architecture/README.md) |
 | `docs/audits/` | Documentation & Architecture Catalog | `SYSTEM_AUDIT_REPORT.md` | `python scripts/verify_living_docs.py` | **Compliant (Rule 10)** | [README.md](docs/audits/README.md) |
 | `docs/` | Documentation & Architecture Catalog | `ARCHITECTURE.md`, `ADR_CODEX_SUPERVISOR_V2_FACADE.md`, `MODULE_INDEX.md` | `python scripts/verify_living_docs.py` | **Compliant (Rule 10)** | [README.md](docs/README.md) |
@@ -138,7 +138,7 @@ The `app/services/resident_agent/` module provides persistent, autonomous codeba
 
 #### [SMS Assistant & Autonomous Dialogue Engine](app/services/sms/README.md) (`app/services/sms`)
 The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication. - Tenant-scoped direct SMS/MMS transp...
-- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`, `outbox_worker.py`, `pii_scrubber.py`, `prompt_builder.py`
+- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_concierge_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`, `outbox_worker.py`, `pii_scrubber.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -266,7 +266,7 @@ The `frontend/src/pages/admin/finance/` directory implements financial administr
 
 #### [SMS Assistant Control Center](frontend/src/pages/admin/sms/README.md) (`frontend/src/pages/admin/sms`)
 The `frontend/src/pages/admin/sms/` directory provides the command and operations center for the conversational SMS AI agent in **FastAPI Bookings**. It gives operational staff real-time visibility and intervention authority over inbound and outbound...
-- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `triage-tab.tsx`, `assistant-bootcamp-page.tsx`, `bootcamp-tab.tsx`, `bootcamp-settings-tab.tsx`, `settings.tsx`, `simulator.tsx`
+- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `arrival-page.tsx`, `triage-tab.tsx`, `assistant-bootcamp-page.tsx`, `bootcamp-tab.tsx`, `bootcamp-settings-tab.tsx`, `settings.tsx`
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 7 item(s) logged
 
@@ -462,4 +462,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 07:50:03Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 08:04:27Z by `scripts/index_living_docs.py`.*

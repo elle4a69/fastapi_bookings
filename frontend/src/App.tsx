@@ -62,6 +62,7 @@ const CodingCockpitPage = lazy(() => import("@/pages/admin/coding-cockpit"))
 const CodexSupervisorPage = lazy(() => import("@/pages/admin/codex-supervisor"))
 const PublicBookingPage = lazy(() => import("@/pages/public/booking-page"))
 const PublicUploadPage = lazy(() => import("@/pages/public/upload-page"))
+const ArrivalPage = lazy(() => import("@/pages/public/arrival-page"))
 const WebsiteBuilderPage = lazy(() => import("@/pages/admin/website"))
 const PublicWebsitePage = lazy(() => import("@/pages/public/website-page"))
 const UmbrellaDirectoryPage = lazy(() => import("@/pages/directory/umbrella-directory-page"))
@@ -309,6 +310,8 @@ function App() {
             <Route path="/booking" element={<PublicBookingPage />} />
             <Route path="/public/upload" element={<PublicUploadPage />} />
             <Route path="/book/upload" element={<PublicUploadPage />} />
+            <Route path="/arrive" element={<ArrivalPage />} />
+            <Route path="/arrive/:token" element={<ArrivalPage />} />
             <Route path="/403" element={<ErrorPage code="403" title="Permission denied" />} />
             <Route path="/404" element={<ErrorPage code="404" title="Page not found" />} />
             <Route path="/" element={<Navigate to="/admin" replace />} />

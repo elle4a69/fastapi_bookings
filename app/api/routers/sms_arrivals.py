@@ -9,10 +9,16 @@ from ..deps import DatabaseId, get_current_admin, get_current_tenant, get_db
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...schemas.sms_arrival import (
+    AdminArrivalCreateRequest,
+    AdminArrivalCreateResponse,
+    AdminArrivalDetailResponse,
+    AdminArrivalReplyRequest,
+    AdminArrivalReplyResponse,
     ArrivalAcknowledgeResponse,
     ArrivalCheckInRequest,
     ArrivalCheckInResponse,
     ArrivalListItem,
+    ArrivalMessageItem,
 )
 from ...services.sms.arrival_service import (
     ArrivalExpiredError,
@@ -20,6 +26,9 @@ from ...services.sms.arrival_service import (
     ArrivalStateError,
     acknowledge_arrival as acknowledge_arrival_service,
     arrival_expires_at,
+    build_admin_arrival_detail,
+    create_arrival_session_for_booking,
+    create_staff_arrival_message,
     list_tenant_arrivals,
     mark_customer_arrived,
 )
@@ -138,3 +147,111 @@ async def list_arrivals(
             )
         )
     return results
+
+
+@router.post(
+    "",
+    response_model=AdminArrivalCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_arrival(
+    payload: AdminArrivalCreateRequest,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> AdminArrivalCreateResponse:
+    """Create a digest-backed arrival capability for a tenant booking.
+
+    Returns the fragment invitation path ``/arrive#<token>`` once to the caller.
+    """
+
+    try:
+        invitation = create_arrival_session_for_booking(
+            db,
+            tenant_id=tenant.id,
+            booking_id=payload.booking_id,
+            conversation_id=payload.conversation_id,
+        )
+    except (ArrivalNotFoundError, ArrivalExpiredError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Booking or conversation not eligible for arrival.",
+        ) from None
+    except ArrivalStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from None
+
+    db.commit()
+    return AdminArrivalCreateResponse(
+        arrival_id=invitation.session.id,
+        booking_id=invitation.session.booking_id,
+        conversation_id=invitation.session.conversation_id,
+        invitation_path=f"/arrive#{invitation.token}",
+        expires_at=invitation.expires_at,
+    )
+
+
+@router.get(
+    "/{arrival_id}",
+    response_model=AdminArrivalDetailResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_arrival_detail(
+    arrival_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> AdminArrivalDetailResponse:
+    """Fetch authenticated tenant-scoped arrival detail and live chat messages."""
+
+    try:
+        detail = build_admin_arrival_detail(db, tenant_id=tenant.id, arrival_id=arrival_id)
+    except ArrivalNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session not found.",
+        ) from None
+    return AdminArrivalDetailResponse(**detail)
+
+
+@router.post(
+    "/{arrival_id}/messages",
+    response_model=AdminArrivalReplyResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def reply_to_arrival(
+    arrival_id: DatabaseId,
+    payload: AdminArrivalReplyRequest,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> AdminArrivalReplyResponse:
+    """Post a staff reply into arrival_messages and auto-pause the AI concierge."""
+
+    try:
+        scoped, message = create_staff_arrival_message(
+            db,
+            tenant_id=tenant.id,
+            arrival_id=arrival_id,
+            actor_user_id=admin.id,
+            body=payload.body,
+        )
+    except ArrivalNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session not found.",
+        ) from None
+    except ArrivalStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from None
+
+    db.commit()
+    db.refresh(message)
+    return AdminArrivalReplyResponse(
+        message=ArrivalMessageItem.model_validate(message),
+        concierge_enabled=bool(scoped.session.concierge_enabled),
+    )

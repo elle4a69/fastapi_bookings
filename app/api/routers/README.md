@@ -112,6 +112,7 @@ graph TD
 
 #### Public Booking Widget, Discovery & Client Portal
 - [public_bootstrap.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bootstrap.py): Public tenant bootstrap token and configuration endpoint.
+- [public_arrival.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_arrival.py): Public Arrival v2 capability-authenticated customer check-in and live chat router (`/api/public/arrival/{session,arrive,messages}`, `X-Arrival-Token` header or `SecretStr` body only, fail-closed `503` Waiting Concierge).
 - [public_bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bookings.py): Public appointment intake endpoints consumed by the booking widget.
 - [public_clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_clients.py): Public client lookup, registration, and portal auth endpoints (`POST /password-reset/request` and `GET /terms` fail closed with HTTP `501 Not Implemented` until backed by real delivery/storage).
 - [public_entities.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_entities.py): Public read-only listing routes for services, providers, locations, categories, add-ons, and packages.

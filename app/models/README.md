@@ -69,7 +69,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── service.py                # Service (treatments, durations, pricing, buffers, in-call/out-call flags)
 ├── service_provider.py       # ServiceProvider (service-to-provider assignments)
 ├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode)
-├── sms_arrival.py            # SmsArrivalSession (booking-linked hashed-token arrival check-ins)
+├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage (booking-linked hashed-token arrival check-ins & Arrival v2 live chat)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
 ├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls)
 ├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)

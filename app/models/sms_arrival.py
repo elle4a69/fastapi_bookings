@@ -1,8 +1,9 @@
 from datetime import datetime, timezone
 import secrets
-from sqlalchemy import Column, DateTime, Integer, ForeignKey, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String, Text, text
 from sqlalchemy.orm import relationship
 from ..db.database import Base
+
 
 class SmsArrivalSession(Base):
     __tablename__ = "sms_arrival_sessions"
@@ -13,11 +14,55 @@ class SmsArrivalSession(Base):
     token = Column(String, unique=True, index=True, default=lambda: secrets.token_urlsafe(32), nullable=False)
     arrived_at = Column(DateTime(timezone=True), nullable=True)
     acknowledged_at = Column(DateTime(timezone=True), nullable=True)
+    concierge_enabled = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    last_customer_activity_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
     # Relationships
     booking = relationship("Booking")
     conversation = relationship("SmsConversation")
+    messages = relationship(
+        "SmsArrivalMessage",
+        back_populates="arrival_session",
+        cascade="all, delete-orphan",
+        order_by="SmsArrivalMessage.id.asc()",
+    )
 
     def __repr__(self) -> str:
         return f"<SmsArrivalSession id={self.id} booking_id={self.booking_id} arrived_at={self.arrived_at}>"
+
+
+class SmsArrivalMessage(Base):
+    __tablename__ = "arrival_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    arrival_session_id = Column(
+        Integer,
+        ForeignKey("sms_arrival_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    sender_type = Column(String(32), nullable=False)
+    sender_user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    body = Column(Text, nullable=False)
+    ai_metadata = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    # Relationships
+    arrival_session = relationship("SmsArrivalSession", back_populates="messages")
+
+    def __repr__(self) -> str:
+        return (
+            f"<SmsArrivalMessage id={self.id} arrival_session_id={self.arrival_session_id} "
+            f"sender_type={self.sender_type}>"
+        )

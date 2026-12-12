@@ -17,19 +17,22 @@ from sqlalchemy.orm import Session
 
 from ...models.booking import Booking
 from ...models.client import Client
+from ...models.location import Location
 from ...models.outbox import OutboxEvent
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.sms_account import SmsAccount
-from ...models.sms_arrival import SmsArrivalSession
+from ...models.sms_arrival import SmsArrivalMessage, SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_outbox import SmsConversationEvent
+from ...models.tenant import Tenant
 
 logger = logging.getLogger(__name__)
 
 ARRIVAL_TOKEN_MAX_AGE = timedelta(days=7)
 ARRIVAL_POST_BOOKING_GRACE = timedelta(hours=4)
 ARRIVAL_ALERT_INTERVAL_SECONDS = 60
+ARRIVAL_MESSAGE_MAX_LENGTH = 2000
 
 
 class ArrivalNotFoundError(LookupError):
@@ -541,4 +544,332 @@ async def start_arrival_alert_worker_loop(
             pass
 
     logger.info("Arrival alert chime worker stopped gracefully")
+
+
+def compute_arrival_state(
+    session: SmsArrivalSession,
+    booking: Booking,
+    *,
+    now: Optional[datetime] = None,
+) -> str:
+    """Compute the lifecycle state string for an arrival session."""
+
+    current_time = _as_utc(now or datetime.now(timezone.utc))
+    expires_at = arrival_expires_at(session, booking)
+    if session.acknowledged_at is not None:
+        return "acknowledged"
+    if expires_at <= current_time:
+        return "expired"
+    if session.arrived_at is not None:
+        return "arrived"
+    return "invited"
+
+
+def create_arrival_session_for_booking(
+    db: Session,
+    *,
+    tenant_id: int,
+    booking_id: int,
+    conversation_id: Optional[int] = None,
+    now: Optional[datetime] = None,
+) -> ArrivalInvitation:
+    """Create a digest-backed arrival capability for a booking.
+
+    When ``conversation_id`` is omitted, resolves the latest tenant-scoped
+    conversation matching the booking's provider and client.
+    """
+
+    resolved_conversation_id = conversation_id
+    if resolved_conversation_id is None:
+        booking = (
+            db.query(Booking)
+            .filter(Booking.id == booking_id, Booking.tenant_id == tenant_id)
+            .first()
+        )
+        if booking is None:
+            raise ArrivalNotFoundError("arrival session is unavailable")
+        conversation = (
+            db.query(SmsConversation)
+            .filter(
+                SmsConversation.tenant_id == tenant_id,
+                SmsConversation.provider_id == booking.provider_id,
+                SmsConversation.client_id == booking.client_id,
+                SmsConversation.sms_account_id.isnot(None),
+            )
+            .order_by(SmsConversation.id.desc())
+            .first()
+        )
+        if conversation is None:
+            raise ArrivalNotFoundError("arrival session is unavailable")
+        resolved_conversation_id = conversation.id
+
+    return create_arrival_session(
+        db,
+        tenant_id=tenant_id,
+        conversation_id=resolved_conversation_id,
+        booking_id=booking_id,
+        now=now,
+    )
+
+
+def get_tenant_arrival_detail(
+    db: Session,
+    *,
+    tenant_id: int,
+    arrival_id: int,
+) -> ScopedArrival:
+    """Fetch a single arrival session strictly within tenant scope."""
+
+    row = (
+        _scoped_query(db)
+        .filter(
+            SmsArrivalSession.id == arrival_id,
+            Booking.tenant_id == tenant_id,
+            SmsConversation.tenant_id == tenant_id,
+            SmsAccount.tenant_id == tenant_id,
+        )
+        .first()
+    )
+    if row is None:
+        raise ArrivalNotFoundError("arrival session is unavailable")
+    return _to_scoped(row)
+
+
+def list_arrival_messages(
+    db: Session,
+    *,
+    tenant_id: int,
+    arrival_session_id: int,
+    after_id: Optional[int] = None,
+    limit: int = 100,
+) -> list[SmsArrivalMessage]:
+    """Return ordered arrival chat messages scoped by tenant and session."""
+
+    query = db.query(SmsArrivalMessage).filter(
+        SmsArrivalMessage.arrival_session_id == arrival_session_id,
+        SmsArrivalMessage.tenant_id == tenant_id,
+    )
+    if after_id is not None and after_id > 0:
+        query = query.filter(SmsArrivalMessage.id > after_id)
+    return (
+        query.order_by(SmsArrivalMessage.id.asc())
+        .limit(max(1, min(limit, 200)))
+        .all()
+    )
+
+
+def _clean_message_body(body: str) -> str:
+    cleaned = (body or "").strip()
+    if not cleaned:
+        raise ArrivalStateError("message body must not be empty")
+    if len(cleaned) > ARRIVAL_MESSAGE_MAX_LENGTH:
+        raise ArrivalStateError(
+            f"message body exceeds maximum length of {ARRIVAL_MESSAGE_MAX_LENGTH} characters"
+        )
+    return cleaned
+
+
+def create_customer_arrival_message(
+    db: Session,
+    *,
+    scoped: ScopedArrival,
+    body: str,
+    now: Optional[datetime] = None,
+) -> SmsArrivalMessage:
+    """Persist a customer message on a validated arrival session."""
+
+    cleaned = _clean_message_body(body)
+    current_time = _as_utc(now or datetime.now(timezone.utc))
+    message = SmsArrivalMessage(
+        arrival_session_id=scoped.session.id,
+        tenant_id=scoped.booking.tenant_id,
+        sender_type="customer",
+        sender_user_id=None,
+        body=cleaned,
+        created_at=current_time,
+    )
+    scoped.session.last_customer_activity_at = current_time
+    db.add(message)
+    db.flush()
+    return message
+
+
+def create_concierge_arrival_message(
+    db: Session,
+    *,
+    scoped: ScopedArrival,
+    body: str,
+    ai_metadata: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> SmsArrivalMessage:
+    """Persist a Waiting Concierge reply on a validated arrival session."""
+
+    cleaned = _clean_message_body(body)
+    current_time = _as_utc(now or datetime.now(timezone.utc))
+    message = SmsArrivalMessage(
+        arrival_session_id=scoped.session.id,
+        tenant_id=scoped.booking.tenant_id,
+        sender_type="concierge",
+        sender_user_id=None,
+        body=cleaned,
+        ai_metadata=ai_metadata,
+        created_at=current_time,
+    )
+    db.add(message)
+    db.flush()
+    return message
+
+
+def create_staff_arrival_message(
+    db: Session,
+    *,
+    tenant_id: int,
+    arrival_id: int,
+    actor_user_id: int,
+    body: str,
+    now: Optional[datetime] = None,
+) -> tuple[ScopedArrival, SmsArrivalMessage]:
+    """Persist a tenant-scoped staff reply and auto-pause the AI concierge."""
+
+    scoped = get_tenant_arrival_detail(db, tenant_id=tenant_id, arrival_id=arrival_id)
+    cleaned = _clean_message_body(body)
+    current_time = _as_utc(now or datetime.now(timezone.utc))
+    message = SmsArrivalMessage(
+        arrival_session_id=scoped.session.id,
+        tenant_id=tenant_id,
+        sender_type="staff",
+        sender_user_id=actor_user_id,
+        body=cleaned,
+        created_at=current_time,
+    )
+    scoped.session.concierge_enabled = False
+    db.add(message)
+    db.flush()
+    db.add(
+        SmsConversationEvent(
+            conversation_id=scoped.conversation.id,
+            type="arrival_staff_replied",
+            meta={
+                "arrival_session_id": scoped.session.id,
+                "booking_id": scoped.booking.id,
+                "actor_user_id": actor_user_id,
+                "message_id": message.id,
+            },
+        )
+    )
+    db.flush()
+    logger.info("arrival_staff_replied")
+    return scoped, message
+
+
+def _load_arrival_display_names(
+    db: Session,
+    scoped: ScopedArrival,
+    *,
+    include_client_name: bool = False,
+) -> dict[str, Optional[str]]:
+    tenant_id = scoped.booking.tenant_id
+    tenant = db.query(Tenant.name).filter(Tenant.id == tenant_id).first()
+    service = (
+        db.query(Service.name)
+        .filter(Service.id == scoped.booking.service_id, Service.tenant_id == tenant_id)
+        .first()
+    )
+    provider = (
+        db.query(Provider.name)
+        .filter(Provider.id == scoped.booking.provider_id, Provider.tenant_id == tenant_id)
+        .first()
+    )
+    location_name: Optional[str] = None
+    if scoped.booking.location_id is not None:
+        loc = (
+            db.query(Location.name)
+            .filter(Location.id == scoped.booking.location_id, Location.tenant_id == tenant_id)
+            .first()
+        )
+        location_name = loc[0] if loc else None
+
+    result: dict[str, Optional[str]] = {
+        "business_name": tenant[0] if tenant else "Appointment Venue",
+        "service_name": service[0] if service else "Appointment",
+        "provider_name": provider[0] if provider else "Your Specialist",
+        "location_name": location_name,
+    }
+    if include_client_name:
+        client = (
+            db.query(Client.name)
+            .filter(Client.id == scoped.booking.client_id, Client.tenant_id == tenant_id)
+            .first()
+        )
+        result["client_name"] = client[0] if client else None
+    return result
+
+
+def build_public_arrival_view(
+    db: Session,
+    scoped: ScopedArrival,
+    *,
+    now: Optional[datetime] = None,
+) -> dict:
+    """Assemble PII-minimized venue/appointment/message payload for the public arrival page."""
+
+    names = _load_arrival_display_names(db, scoped, include_client_name=False)
+    messages = list_arrival_messages(
+        db,
+        tenant_id=scoped.booking.tenant_id,
+        arrival_session_id=scoped.session.id,
+    )
+    return {
+        "business_name": names["business_name"] or "Appointment Venue",
+        "service_name": names["service_name"] or "Appointment",
+        "provider_name": names["provider_name"] or "Your Specialist",
+        "location_name": names["location_name"],
+        "booking_start_time": scoped.booking.start_time,
+        "state": compute_arrival_state(scoped.session, scoped.booking, now=now),
+        "arrived_at": scoped.session.arrived_at,
+        "acknowledged_at": scoped.session.acknowledged_at,
+        "concierge_enabled": bool(scoped.session.concierge_enabled),
+        "messages": messages,
+    }
+
+
+def build_admin_arrival_detail(
+    db: Session,
+    *,
+    tenant_id: int,
+    arrival_id: int,
+    now: Optional[datetime] = None,
+) -> dict:
+    """Assemble authenticated tenant-scoped staff arrival detail with live chat thread."""
+
+    scoped = get_tenant_arrival_detail(db, tenant_id=tenant_id, arrival_id=arrival_id)
+    names = _load_arrival_display_names(db, scoped, include_client_name=True)
+    messages = list_arrival_messages(
+        db,
+        tenant_id=tenant_id,
+        arrival_session_id=scoped.session.id,
+    )
+    expires_at = arrival_expires_at(scoped.session, scoped.booking)
+    return {
+        "id": scoped.session.id,
+        "booking_id": scoped.booking.id,
+        "conversation_id": scoped.conversation.id,
+        "provider_id": scoped.booking.provider_id,
+        "sms_account_id": scoped.account.id,
+        "service_id": scoped.booking.service_id,
+        "location_id": scoped.booking.location_id,
+        "state": compute_arrival_state(scoped.session, scoped.booking, now=now),
+        "arrived_at": scoped.session.arrived_at,
+        "acknowledged_at": scoped.session.acknowledged_at,
+        "created_at": scoped.session.created_at,
+        "expires_at": expires_at,
+        "booking_time": scoped.booking.start_time,
+        "concierge_enabled": bool(scoped.session.concierge_enabled),
+        "last_customer_activity_at": scoped.session.last_customer_activity_at,
+        "service_name": names["service_name"],
+        "provider_name": names["provider_name"],
+        "location_name": names["location_name"],
+        "client_name": names.get("client_name"),
+        "messages": messages,
+    }
 
