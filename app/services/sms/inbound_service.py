@@ -213,6 +213,17 @@ async def process_inbound_webhook(
     conversation.last_activity_at = datetime.now(timezone.utc)
     db.flush()
 
+    # 6b. Update any active appointment workflow case on ETA/late/reschedule phrases (non-blocking)
+    try:
+        from ..booking.appointment_workflow_service import handle_inbound_sms_for_workflow
+        handle_inbound_sms_for_workflow(db, conversation, inbound_message)
+    except Exception:
+        logger.warning(
+            "Appointment workflow inbound SMS hook failed for conversation_id=%s",
+            conversation.id,
+            exc_info=True,
+        )
+
     # 7. Check for First-Contact Fixed Autoresponder
     autoresponder_sent = False
     if (

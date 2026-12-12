@@ -9,6 +9,7 @@ The `app.services.booking` module is the authoritative domain engine for:
 - **Atomic Operational Slot Allocation**: Locking discrete 15-minute slot slices across SQLite and PostgreSQL to guarantee first-submit-wins concurrency for the full operational window while maintaining client-visible appointment times.
 - **Canonical Travel Ownership**: Enforcing that the destination appointment owns its inbound transit leg (`Booking B` owns `A -> B`), eliminating double-counting.
 - **Phase 4 Dynamic Itinerary Recalculation & Conflict Sentinel**: Automatically recomputing provider operational windows and synchronizing slot allocations whenever bookings change (cancellations, reschedules, address changes, insertions), detecting infeasible itinerary collisions, and flagging them for administrative intervention while strictly maintaining the client Billing Snapshot Invariant.
+- **Native Autonomous Appointment Monitoring & Atomic Operational Reschedule (`appointment_workflow_service.py`)**: Deterministic pre-appointment check-in, late-client nudge, ETA tracking, Arrival v2 cross-suppression, fail-closed SMS escalation, and savepoint-guarded atomic rescheduling (`reschedule_booking_atomically`) that preserves `BookingStatus.CONFIRMED`.
 
 ### What it Deliberately Avoids:
 - Commercial travel pricing & fee calculation (owned by `app.services.routing.travel_service:calculate_chargeable_travel`).
@@ -26,6 +27,7 @@ app/services/booking/
 ├── availability_service.py      # Backward-chaining availability search & out-call candidate evaluation
 ├── slot_allocation_service.py   # Discrete 15-minute slot generator, atomic DB locker, audit/repair
 ├── itinerary_service.py         # Dynamic itinerary recalculation engine & administrative conflict sentinel
+├── appointment_workflow_service.py # Autonomous appointment monitoring, ETA parsing, fail-closed SMS escalation & atomic reschedule
 └── README.md                    # Living architectural documentation
 ```
 
@@ -38,6 +40,8 @@ app/services/booking/
 - [`evaluate_outcall_day_slots`](file:///f:/Projects/fastapi_bookings/app/services/booking/availability_service.py): High-performance slot evaluation engine with backward chaining and forward candidate shifting.
 - [`create_allocations_for_booking`](file:///f:/Projects/fastapi_bookings/app/services/booking/slot_allocation_service.py): Atomically commits `BookingSlotAllocation` rows spanning the operational window.
 - [`is_slot_allocation_conflict`](file:///f:/Projects/fastapi_bookings/app/services/booking/slot_allocation_service.py): Identifies PostgreSQL (`23505`) and SQLite unique constraint violations on `uq_provider_slot_allocation`.
+- [`reschedule_booking_atomically`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Locks `Provider` (`with_for_update()`), validates `BlockedTime`, executes slot/resource/itinerary updates inside `db.begin_nested()` savepoint, preserves `BookingStatus.CONFIRMED`, and emits `OutboxEvent("booking.rescheduled")`.
+- [`process_appointment_workflow_checks`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Deterministic monitoring sweep over confirmed bookings in `[now - 60m, now + 30m]` with Arrival v2 cross-suppression and fail-closed SMS escalation.
 
 ---
 

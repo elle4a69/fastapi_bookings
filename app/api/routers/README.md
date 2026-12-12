@@ -70,6 +70,7 @@ graph TD
 
 #### Core Booking, Scheduling, Availability & Calendar Operations
 - [bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/bookings.py): Primary admin booking management, scheduling, and status transitions (`CONFIRMED`, `CANCELLED`, `COMPLETED`).
+- [appointment_workflows.py](file:///F:/Projects/fastapi_bookings/app/api/routers/appointment_workflows.py): Tenant- and provider-scoped Autonomous Appointment Monitoring & Late-Client Workflow routes (`/api/admin/appointment-workflows/*`: list, detail, `run-check`, `eta`, `nudge`, atomic `reschedule` preserving `CONFIRMED`, `resolve`, `pause`).
 - [availability.py](file:///F:/Projects/fastapi_bookings/app/api/routers/availability.py): Real-time availability calculation supporting in-call and out-call 5-segment operational windows.
 - [admin_schedule.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_schedule.py): Admin provider workdays, special days, blocked times, and schedule management routes.
 - [admin_dashboard.py](file:///F:/Projects/fastapi_bookings/app/api/routers/admin_dashboard.py): Admin dashboard aggregate bootstrap endpoint.

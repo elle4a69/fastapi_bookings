@@ -20,7 +20,7 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/db/` | Database Engine & Sessions | `__init__.py`, `database.py`, `async_session.py` | `.\.venv\Scripts\python.exe -c "import sys; sy...` | **Compliant (Rule 10)** | [README.md](app/db/README.md) |
 | `app/engine/` | Application Module | `__init__.py`, `state.py`, `prompt_assembler.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/engine/README.md) |
 | `app/models/` | SQLAlchemy ORM Data Models | `__init__.py`, `additional_field.py`, `addon.py` | `.\.venv\Scripts\python.exe -m py_compile app/...` | **Compliant (Rule 10)** | [README.md](app/models/README.md) |
-| `app/schemas/` | Pydantic Schema Contracts | `__init__.py`, `booking.py`, `booking_series.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/schemas/README.md) |
+| `app/schemas/` | Pydantic Schema Contracts | `__init__.py`, `booking.py`, `appointment_workflow.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/schemas/README.md) |
 | `app/services/assistant/` | Assistant Runtime Services | `__init__.py`, `runtime_context.py`, `runtime_service.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/assistant/README.md) |
 | `app/services/auth/` | Application Business Services | `__init__.py`, `google_oidc.py`, `platform_owner_authority.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/auth/README.md) |
 | `app/services/booking/` | Core Booking Engine | `__init__.py`, `operational_window.py`, `availability_service.py` | `py -3.11 -m pytest tests/test_dynamic_itinera...` | **Compliant (Rule 10)** | [README.md](app/services/booking/README.md) |
@@ -181,7 +181,7 @@ The **Channel-Neutral Messaging Module** introduces an omnichannel domain model 
 
 #### [Booking Domain Service & Dynamic Itinerary Engine](app/services/booking/README.md) (`app/services/booking`)
 The `app.services.booking` module is the authoritative domain engine for: - **5-Segment Operational Window Engine**: Calculating exact operational boundaries for in-call and out-call appointments:   `[Inbound Operational Travel] -> [Pre-Buffer] -> [C...
-- **Key Files**: `__init__.py`, `operational_window.py`, `availability_service.py`, `slot_allocation_service.py`, `itinerary_service.py`, `conversational_booking_service.py`
+- **Key Files**: `__init__.py`, `operational_window.py`, `availability_service.py`, `slot_allocation_service.py`, `itinerary_service.py`, `appointment_workflow_service.py`, `conversational_booking_service.py`
 - **Verification**: `py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py -v`
 - **Known Debt/Issues**: 3 item(s) logged
 
@@ -273,7 +273,7 @@ The `frontend/src/pages/admin/finance/` directory implements financial administr
 
 #### [SMS Assistant Control Center](frontend/src/pages/admin/sms/README.md) (`frontend/src/pages/admin/sms`)
 The `frontend/src/pages/admin/sms/` directory provides the command and operations center for the conversational SMS AI agent in **FastAPI Bookings**. It gives operational staff real-time visibility and intervention authority over inbound and outbound...
-- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `web-push.ts`, `push-sw.js`, `arrival-webrtc.ts`, `arrival-page.tsx`, `triage-tab.tsx`, `assistant-bootcamp-page.tsx`
+- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `web-push.ts`, `push-sw.js`, `arrival-webrtc.ts`, `appointment-workflows-tab.tsx`, `arrival-page.tsx`, `triage-tab.tsx`
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 7 item(s) logged
 
@@ -381,7 +381,7 @@ The operational scripts suite owns: - **Deterministic Test & Demo Seeding** (`se
 
 #### [Pydantic API Schemas](app/schemas/README.md) (`app/schemas`)
 The `app/schemas/` package defines the Pydantic v2 request, response, and domain-contract data models for the FastAPI Bookings backend. Every HTTP boundary—admin management APIs, public booking and portal endpoints, Business Assistant workflows, SMS ...
-- **Key Files**: `__init__.py`, `booking.py`, `booking_series.py`, `booking_form.py`, `availability.py`, `schedule.py`, `waitlist.py`, `itinerary.py`, `travel.py`, `calendar_note.py`, `service.py`, `provider.py`
+- **Key Files**: `__init__.py`, `booking.py`, `appointment_workflow.py`, `booking_series.py`, `booking_form.py`, `availability.py`, `schedule.py`, `waitlist.py`, `itinerary.py`, `travel.py`, `calendar_note.py`, `service.py`
 - **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_onboarding_schemas.py tests/test_provider_list_schema.py tests/test_webhook_safety.py tests/test_tenant_modules.py tests/test_tenant_translations.py`
 - **Known Debt/Issues**: 4 item(s) logged
 
@@ -428,7 +428,7 @@ The **Routing & Geospatial Services** subsystem provides decoupled dual-route ca
 
 #### [Data Models & Persistence Architecture](app/models/README.md) (`app/models`)
 The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schema for **FastAPI Bookings**....
-- **Key Files**: `__init__.py`, `additional_field.py`, `addon.py`, `audit.py`, `booking.py`, `booking_form.py`, `booking_series.py`, `booking_slot_allocation.py`, `business_assistant.py`, `calendar_note.py`, `category.py`, `checkout.py`
+- **Key Files**: `__init__.py`, `additional_field.py`, `addon.py`, `appointment_workflow.py`, `audit.py`, `booking.py`, `booking_form.py`, `booking_series.py`, `booking_slot_allocation.py`, `business_assistant.py`, `calendar_note.py`, `category.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m py_compile app/models/*.py`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -469,4 +469,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 09:09:23Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 09:32:06Z by `scripts/index_living_docs.py`.*

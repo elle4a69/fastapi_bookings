@@ -16,7 +16,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Platform Billing & Subscription Projections**: `BillingAccount` (tenant to Flexprice customer ID mapping, no payment credentials), `SubscriptionProjection` (out-of-order resilient projection of external subscription state), `EntitlementSnapshot` (active tenant feature limits and quotas), `ProviderEventInbox` (verified SHA-256 digested incoming provider events), `UsageEventOutbox` (idempotent metered consumption queue).
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
-- **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
+- **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
 - **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
@@ -32,6 +32,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── __init__.py               # Re-exports all models and populates Base.metadata
 ├── additional_field.py       # AdditionalField, AdditionalFieldResponse (intake custom fields)
 ├── addon.py                  # AddOn, ServiceAddOn (service add-ons and mappings)
+├── appointment_workflow.py   # AppointmentWorkflowCase, AppointmentWorkflowEvent (autonomous monitoring, ETA, late nudges, atomic reschedule audit)
 ├── audit.py                  # AuditLog (immutable tenant/platform audit trail)
 ├── booking.py                # Booking, ServiceMode (appointment lifecycle, in-call/out-call, idempotency)
 ├── booking_form.py           # BookingForm (persisted tenant-scoped configurable booking forms)

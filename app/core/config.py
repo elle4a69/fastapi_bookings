@@ -309,6 +309,17 @@ class Settings(BaseSettings):
     CURATOR_WORKER_ENABLED: bool = Field(True, description="Enable background curator worker")
     CURATOR_WORKER_INTERVAL_SECONDS: float = Field(5.0, description="Curator worker polling interval in seconds")
 
+    # Autonomous Appointment Monitoring Workflow Worker Settings
+    APPOINTMENT_WORKFLOW_WORKER_ENABLED: bool = Field(
+        False,
+        description="Opt-in flag to enable the background autonomous appointment monitoring workflow worker",
+    )
+    APPOINTMENT_WORKFLOW_INTERVAL_SECONDS: float = Field(
+        60.0,
+        ge=5.0,
+        description="Appointment workflow monitor polling interval in seconds",
+    )
+
     # Web Push (VAPID) & Anonymized Arrival WebRTC Settings
     VAPID_PUBLIC_KEY: str = Field("", description="Base64url-encoded VAPID public key for Web Push notifications")
     VAPID_PRIVATE_KEY: str = Field("", description="VAPID private key (PEM or raw base64url) for Web Push signing")

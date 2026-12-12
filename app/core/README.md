@@ -41,6 +41,7 @@ Key environment variables in `.env`:
 - `MAPBOX_ACCESS_TOKEN`: Mapbox geocoding token — used server-side ONLY, never exposed in API responses or frontend config.
 - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`: VAPID credentials for authenticated Web Push arrival alerts (fail-closed HTTP `503` when unset).
 - `ARRIVAL_WEBRTC_ICE_SERVERS_JSON`: Optional JSON array of `RTCIceServer` entries for anonymized Arrival v2 audio calls.
+- `APPOINTMENT_WORKFLOW_WORKER_ENABLED`, `APPOINTMENT_WORKFLOW_INTERVAL_SECONDS`: Opt-in (`false` default) background worker toggle and polling interval (default `60.0`s) for autonomous appointment monitoring workflows.
 
 ---
 
