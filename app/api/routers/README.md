@@ -112,7 +112,7 @@ graph TD
 
 #### Public Booking Widget, Discovery & Client Portal
 - [public_bootstrap.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bootstrap.py): Public tenant bootstrap token and configuration endpoint.
-- [public_arrival.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_arrival.py): Public Arrival v2 capability-authenticated customer check-in and live chat router (`/api/public/arrival/{session,arrive,messages}`, `X-Arrival-Token` header or `SecretStr` body only, fail-closed `503` Waiting Concierge).
+- [public_arrival.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_arrival.py): Public Arrival v2 capability-authenticated customer check-in, live chat, header-auth SSE (`/events`), and anonymized WebRTC audio signaling (`/call/signal`, 100 KB cap) router (`/api/public/arrival/*`, `X-Arrival-Token` header or `SecretStr` body only, fail-closed `503` Waiting Concierge).
 - [public_bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bookings.py): Public appointment intake endpoints consumed by the booking widget.
 - [public_clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_clients.py): Public client lookup, registration, and portal auth endpoints (`POST /password-reset/request` and `GET /terms` fail closed with HTTP `501 Not Implemented` until backed by real delivery/storage).
 - [public_entities.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_entities.py): Public read-only listing routes for services, providers, locations, categories, add-ons, and packages.
@@ -124,7 +124,8 @@ graph TD
 #### SMS, Omnichannel Messaging & AI Assistants
 - [conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/conversations.py): Channel-neutral omnichannel conversations API router.
 - [sms_accounts.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_accounts.py): Tenant SMS account/line CRUD, transport validation (`simulator`, `mobilemessage`, `android_gateway`), Fernet-encrypted credential persistence, `webhook_secret` redaction, and partial-update secret preservation.
-- [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations.
+- [sms_arrivals.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_arrivals.py): Public body-token arrival capability check-in and tenant-scoped staff arrival operations (structural list, detail/chat, header-authenticated SSE `/events`, and anonymized WebRTC signaling `/{arrival_id}/call/signal`).
+- [web_push.py](file:///F:/Projects/fastapi_bookings/app/api/routers/web_push.py): Authenticated, tenant- and user-scoped VAPID Web Push subscription router mounted at `/api/admin/push` (`GET /vapid-public-key`, `POST /subscribe`, `DELETE /subscribe`, `POST /test`), failing closed with HTTP `503` when VAPID keys are unset.
 - [sms_bootcamp.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_bootcamp.py): SMS Assistant UI Bootcamp simulation runs and isolated settings router.
 - [sms_conversations.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_conversations.py): SMS conversation threads, draft moderation queue, lifecycle controls, takeover toggles, and quick tools management (fail-closed on AI/provider errors; no synthetic replies).
 - [sms_curator.py](file:///F:/Projects/fastapi_bookings/app/api/routers/sms_curator.py): Autonomous Knowledge Curator operations, proposal review, and memory management router.

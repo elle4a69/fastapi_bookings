@@ -134,6 +134,7 @@ from .api.routers import (
     sms_settings,
     sms_arrivals,
     public_arrival,
+    web_push,
     website,
     calcom,
     tenant_modules,
@@ -592,6 +593,7 @@ app.include_router(sms_conversations.router, prefix="/api/admin")
 app.include_router(sms_settings.router, prefix="/api/admin")
 app.include_router(sms_arrivals.router, prefix="/api/admin")
 app.include_router(public_arrival.router)
+app.include_router(web_push.router, prefix="/api/admin/push")
 app.include_router(sms_webhooks.router, prefix="/api")
 app.include_router(website.router)
 app.include_router(calcom.router)

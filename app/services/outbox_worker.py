@@ -301,6 +301,38 @@ async def _dispatch_claimed_event(db: Session, event: OutboxClaim, payload: dict
             raise PermanentOutboxError("WEBHOOK_SNAPSHOT_MISSING")
         await dispatch_outbound_webhooks(db, event=event, payload=payload)
         return None
+    if event.type == "arrival.alert":
+        if event.tenant_id is None:
+            raise PermanentOutboxError("ARRIVAL_ALERT_TENANT_CONTEXT_MISSING")
+        arrival_session_id = payload.get("arrival_session_id")
+        booking_id = payload.get("booking_id")
+        alert_sequence = payload.get("alert_sequence", 1)
+        if not isinstance(arrival_session_id, int) or not isinstance(booking_id, int):
+            raise PermanentOutboxError(ERROR_PAYLOAD_INVALID)
+        from .push.web_push_service import is_web_push_configured, send_tenant_arrival_push
+        from .sms.arrival_event_broker import arrival_event_broker
+
+        arrival_event_broker.publish_tenant_event(
+            event.tenant_id,
+            "arrival_alert",
+            {
+                "arrival_session_id": arrival_session_id,
+                "booking_id": booking_id,
+                "alert_sequence": int(alert_sequence) if isinstance(alert_sequence, int) else 1,
+            },
+        )
+        if is_web_push_configured():
+            result = await send_tenant_arrival_push(
+                db,
+                tenant_id=event.tenant_id,
+                arrival_session_id=arrival_session_id,
+                booking_id=booking_id,
+                alert_sequence=int(alert_sequence) if isinstance(alert_sequence, int) else 1,
+            )
+            db.commit()
+            if result.failed > 0 and result.sent == 0:
+                raise RuntimeError("WEB_PUSH_DELIVERY_FAILED")
+        return None
     raise LookupError(ERROR_EVENT_TYPE_UNSUPPORTED)
 
 

@@ -2,7 +2,8 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from ..deps import DatabaseId, get_current_admin, get_current_tenant, get_db
@@ -15,11 +16,14 @@ from ...schemas.sms_arrival import (
     AdminArrivalReplyRequest,
     AdminArrivalReplyResponse,
     ArrivalAcknowledgeResponse,
+    ArrivalCallSignalRequest,
+    ArrivalCallSignalResponse,
     ArrivalCheckInRequest,
     ArrivalCheckInResponse,
     ArrivalListItem,
     ArrivalMessageItem,
 )
+from ...services.sms.arrival_event_broker import arrival_event_broker
 from ...services.sms.arrival_service import (
     ArrivalExpiredError,
     ArrivalNotFoundError,
@@ -28,7 +32,9 @@ from ...services.sms.arrival_service import (
     arrival_expires_at,
     build_admin_arrival_detail,
     create_arrival_session_for_booking,
+    create_call_signal,
     create_staff_arrival_message,
+    get_tenant_arrival_detail,
     list_tenant_arrivals,
     mark_customer_arrived,
 )
@@ -193,6 +199,34 @@ async def create_arrival(
     )
 
 
+@router.get("/events")
+async def stream_tenant_arrival_events(
+    request: Request,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+) -> StreamingResponse:
+    """Header-authenticated SSE stream of PII-free tenant arrival and call events."""
+
+    tenant_id = tenant.id
+
+    async def event_generator():
+        async with arrival_event_broker.subscribe_tenant(tenant_id) as queue:
+            async for frame in arrival_event_broker.stream_queue(queue):
+                if await request.is_disconnected():
+                    break
+                yield frame
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get(
     "/{arrival_id}",
     response_model=AdminArrivalDetailResponse,
@@ -255,3 +289,46 @@ async def reply_to_arrival(
         message=ArrivalMessageItem.model_validate(message),
         concierge_enabled=bool(scoped.session.concierge_enabled),
     )
+
+
+@router.post(
+    "/{arrival_id}/call/signal",
+    response_model=ArrivalCallSignalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_staff_call_signal(
+    arrival_id: DatabaseId,
+    payload: ArrivalCallSignalRequest,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> ArrivalCallSignalResponse:
+    """Persist and relay a tenant-scoped anonymized WebRTC audio signal from staff."""
+
+    try:
+        scoped = get_tenant_arrival_detail(db, tenant_id=tenant.id, arrival_id=arrival_id)
+        signal = create_call_signal(
+            db,
+            scoped=scoped,
+            call_id=payload.call_id,
+            sender_role="staff",
+            signal_type=payload.signal_type,
+            payload=payload.payload,
+        )
+    except ArrivalNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session not found.",
+        ) from None
+    except ArrivalStateError as exc:
+        detail_msg = str(exc)
+        status_code = (
+            status.HTTP_413_CONTENT_TOO_LARGE
+            if "exceeds maximum size" in detail_msg
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=status_code, detail=detail_msg) from None
+
+    db.commit()
+    db.refresh(signal)
+    return ArrivalCallSignalResponse.model_validate(signal)

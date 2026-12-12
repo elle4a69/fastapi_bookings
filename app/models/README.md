@@ -69,7 +69,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── service.py                # Service (treatments, durations, pricing, buffers, in-call/out-call flags)
 ├── service_provider.py       # ServiceProvider (service-to-provider assignments)
 ├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode)
-├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage (booking-linked hashed-token arrival check-ins & Arrival v2 live chat)
+├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal (hashed-token arrival check-ins, live chat & WebRTC call signals)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
 ├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls)
 ├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)
@@ -83,6 +83,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── tenant_website.py         # TenantWebsite (single-page website builder config and template versions)
 ├── user.py                   # User (auth, hashed passwords, roles, is_platform_owner, is_superuser)
 ├── waitlist.py               # WaitlistStatus, WaitlistEntry (appointment waitlist queue)
+├── web_push.py               # WebPushSubscription (authenticated tenant/user-scoped VAPID Web Push endpoints)
 └── webhook.py                # WebhookRegistration, WebhookDelivery (tenant outbound webhook subscriptions)
 ```
 

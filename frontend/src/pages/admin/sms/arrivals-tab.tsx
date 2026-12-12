@@ -1,11 +1,18 @@
 import { useState, useEffect, useRef, useCallback, type FormEvent } from "react";
 import {
   AlertCircle,
+  Bell,
+  BellOff,
   BellRing,
   Bot,
   CheckCircle2,
   Clock,
   MessageSquare,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneIncoming,
+  PhoneOff,
   RefreshCw,
   Send,
   Sparkles,
@@ -15,7 +22,20 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { apiClient, getAuthenticatedAdminHeaders } from "@/lib/api";
+import {
+  ArrivalWebRtcManager,
+  connectHeaderSse,
+  type ArrivalCallSignalEvent,
+  type ArrivalCallState,
+} from "@/lib/arrival-webrtc";
+import {
+  getExistingPushSubscription,
+  isWebPushSupported,
+  sendTestWebPush,
+  subscribeToWebPush,
+  unsubscribeFromWebPush,
+} from "@/lib/web-push";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -69,7 +89,66 @@ export function SmsArrivalsTab() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
+  const [pushSupported] = useState<boolean>(() => isWebPushSupported());
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [callState, setCallState] = useState<ArrivalCallState>("idle");
+  const [callArrivalId, setCallArrivalId] = useState<number | null>(null);
+  const [callMuted, setCallMuted] = useState(false);
   const previousUnacknowledgedCount = useRef<number>(0);
+  const selectedArrivalIdRef = useRef<number | null>(null);
+  const callArrivalIdRef = useRef<number | null>(null);
+  const rtcManagerRef = useRef<ArrivalWebRtcManager | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    selectedArrivalIdRef.current = selectedArrivalId;
+  }, [selectedArrivalId]);
+
+  useEffect(() => {
+    callArrivalIdRef.current = callArrivalId;
+  }, [callArrivalId]);
+
+  useEffect(() => {
+    if (!pushSupported) return;
+    void getExistingPushSubscription()
+      .then((sub) => setPushSubscribed(Boolean(sub)))
+      .catch(() => setPushSubscribed(false));
+  }, [pushSupported]);
+
+  useEffect(() => {
+    const manager = new ArrivalWebRtcManager({
+      sendSignal: async (payload) => {
+        const targetId = callArrivalIdRef.current ?? selectedArrivalIdRef.current;
+        if (!targetId) {
+          throw new Error("No arrival session selected for audio call.");
+        }
+        await apiClient.post(`/api/admin/sms/arrivals/${targetId}/call/signal`, payload);
+      },
+      onStateChange: (nextState, detail) => {
+        setCallState(nextState);
+        if (nextState === "idle" || nextState === "ended") {
+          setCallMuted(false);
+          if (nextState === "idle") {
+            setCallArrivalId(null);
+          }
+        }
+        if (nextState === "error" && detail) {
+          toast.error(detail);
+        }
+      },
+      onRemoteStream: (stream) => {
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = stream;
+        }
+      },
+    });
+    rtcManagerRef.current = manager;
+    return () => {
+      manager.cleanup("idle");
+      rtcManagerRef.current = null;
+    };
+  }, []);
 
   // Synthesize crystal-clear chime using Web Audio API
   const playArrivalChime = useCallback(() => {
@@ -155,9 +234,63 @@ export function SmsArrivalsTab() {
     void loadArrivals();
     const timer = setInterval(() => {
       void loadArrivals();
-    }, 8000);
+    }, 30000);
     return () => clearInterval(timer);
   }, [loadArrivals]);
+
+  // Header-authenticated SSE stream (never uses query-string tokens).
+  useEffect(() => {
+    const controller = new AbortController();
+    const headers = getAuthenticatedAdminHeaders("");
+    headers.set("Accept", "text/event-stream");
+
+    void connectHeaderSse({
+      url: "/api/admin/sms/arrivals/events",
+      headers,
+      signal: controller.signal,
+      onEvent: (eventType, data) => {
+        if (eventType === "arrival_checked_in" || eventType === "arrival_alert") {
+          playArrivalChime();
+          toast.info("Customer Arrival Alert", {
+            description: "A guest has checked in and is waiting at your venue.",
+          });
+          void loadArrivals();
+          if (selectedArrivalIdRef.current !== null) {
+            void loadArrivalDetail(selectedArrivalIdRef.current, true);
+          }
+          return;
+        }
+        if (eventType === "arrival_acknowledged" || eventType === "arrival_message") {
+          void loadArrivals();
+          const payload = data as { arrival_session_id?: number } | null;
+          if (
+            selectedArrivalIdRef.current !== null &&
+            (!payload?.arrival_session_id || payload.arrival_session_id === selectedArrivalIdRef.current)
+          ) {
+            void loadArrivalDetail(selectedArrivalIdRef.current, true);
+          }
+          return;
+        }
+        if (eventType === "call_signal") {
+          const signal = data as ArrivalCallSignalEvent | null;
+          if (!signal || signal.sender_role !== "customer") return;
+          if (signal.signal_type === "offer") {
+            setCallArrivalId(signal.arrival_session_id);
+            setSelectedArrivalId(signal.arrival_session_id);
+            playArrivalChime();
+            toast.info("Incoming Anonymous Audio Call", {
+              description: `Guest on Arrival #${signal.arrival_session_id} is calling.`,
+            });
+          }
+          void rtcManagerRef.current?.handleSignal(signal);
+        }
+      },
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [loadArrivals, loadArrivalDetail, playArrivalChime]);
 
   useEffect(() => {
     if (selectedArrivalId === null) {
@@ -168,9 +301,79 @@ export function SmsArrivalsTab() {
     void loadArrivalDetail(selectedArrivalId, false);
     const timer = setInterval(() => {
       void loadArrivalDetail(selectedArrivalId, true);
-    }, 5000);
+    }, 15000);
     return () => clearInterval(timer);
   }, [selectedArrivalId, loadArrivalDetail]);
+
+  const handleTogglePush = async () => {
+    if (!pushSupported || pushBusy) return;
+    setPushBusy(true);
+    try {
+      if (pushSubscribed) {
+        await unsubscribeFromWebPush();
+        setPushSubscribed(false);
+        toast.success("Browser push notifications disabled.");
+      } else {
+        await subscribeToWebPush();
+        setPushSubscribed(true);
+        toast.success("Browser push notifications enabled for arrival alerts.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update push notifications");
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    if (!pushSubscribed || pushBusy) return;
+    setPushBusy(true);
+    try {
+      const result = await sendTestWebPush();
+      if (result.sent > 0) {
+        toast.success("Test push notification dispatched.");
+      } else {
+        toast.info("No active push devices received the test notification.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to send test push");
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleStartAudioCall = async (arrivalId: number) => {
+    if (!rtcManagerRef.current) return;
+    setCallArrivalId(arrivalId);
+    callArrivalIdRef.current = arrivalId;
+    try {
+      await rtcManagerRef.current.startCall();
+      toast.info("Calling guest via anonymized audio...");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Unable to start audio call");
+    }
+  };
+
+  const handleAnswerAudioCall = async () => {
+    if (!rtcManagerRef.current) return;
+    try {
+      await rtcManagerRef.current.answerCall();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Unable to answer audio call");
+    }
+  };
+
+  const handleHangupAudioCall = async () => {
+    if (!rtcManagerRef.current) return;
+    await rtcManagerRef.current.hangup(true);
+    setCallArrivalId(null);
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !callMuted;
+    setCallMuted(nextMuted);
+    rtcManagerRef.current?.setMuted(nextMuted);
+  };
 
   const handleAcknowledge = async (arrivalId: number) => {
     try {
@@ -241,6 +444,7 @@ export function SmsArrivalsTab() {
 
   return (
     <div className="space-y-4 text-xs">
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
       {/* Header controls & stats bar */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-3 sm:p-4 rounded-xl border bg-card shadow-xs">
         <div className="flex items-center gap-3">
@@ -274,6 +478,33 @@ export function SmsArrivalsTab() {
             {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
             <span>Chime {soundEnabled ? "On" : "Muted"}</span>
           </Button>
+
+          {pushSupported && (
+            <Button
+              type="button"
+              size="xs"
+              variant={pushSubscribed ? "default" : "outline"}
+              disabled={pushBusy}
+              onClick={() => void handleTogglePush()}
+              className="h-8 text-xs gap-1.5"
+            >
+              {pushSubscribed ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
+              <span>{pushSubscribed ? "Push On" : "Enable Push"}</span>
+            </Button>
+          )}
+
+          {pushSupported && pushSubscribed && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={pushBusy}
+              onClick={() => void handleTestPush()}
+              className="h-8 text-xs gap-1"
+            >
+              Test Push
+            </Button>
+          )}
 
           <Button
             type="button"
@@ -597,6 +828,82 @@ export function SmsArrivalsTab() {
                         <CheckCircle2 className="w-3 h-3" /> Acknowledge
                       </Button>
                     )}
+                  </div>
+
+                  {/* Anonymized Audio Call Controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-[11px]">
+                    <div className="flex items-center gap-2">
+                      <Phone className="w-3.5 h-3.5 text-primary" />
+                      <span className="font-medium">
+                        {callArrivalId === selectedDetail.id && callState === "ringing"
+                          ? "Incoming guest audio call..."
+                          : callArrivalId === selectedDetail.id && callState === "calling"
+                            ? "Calling guest..."
+                            : callArrivalId === selectedDetail.id && callState === "connecting"
+                              ? "Connecting audio..."
+                              : callArrivalId === selectedDetail.id && callState === "connected"
+                                ? "Anonymous audio call connected"
+                                : "Anonymized Audio Call"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {callArrivalId === selectedDetail.id && callState === "ringing" ? (
+                        <>
+                          <Button
+                            type="button"
+                            size="xs"
+                            onClick={() => void handleAnswerAudioCall()}
+                            className="h-7 bg-emerald-600 hover:bg-emerald-700 text-white gap-1"
+                          >
+                            <PhoneIncoming className="w-3 h-3" /> Answer
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="destructive"
+                            onClick={() => void handleHangupAudioCall()}
+                            className="h-7 gap-1"
+                          >
+                            <PhoneOff className="w-3 h-3" /> Decline
+                          </Button>
+                        </>
+                      ) : callArrivalId === selectedDetail.id &&
+                        (callState === "calling" ||
+                          callState === "connecting" ||
+                          callState === "connected") ? (
+                        <>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={handleToggleMute}
+                            className="h-7 gap-1"
+                          >
+                            {callMuted ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                            {callMuted ? "Unmute" : "Mute"}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="destructive"
+                            onClick={() => void handleHangupAudioCall()}
+                            className="h-7 gap-1"
+                          >
+                            <PhoneOff className="w-3 h-3" /> Hang Up
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => void handleStartAudioCall(selectedDetail.id)}
+                          className="h-7 gap-1"
+                        >
+                          <Phone className="w-3 h-3" /> Call Guest
+                        </Button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Live Arrival Chat Messages */}

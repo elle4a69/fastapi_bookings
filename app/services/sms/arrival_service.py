@@ -22,10 +22,11 @@ from ...models.outbox import OutboxEvent
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.sms_account import SmsAccount
-from ...models.sms_arrival import SmsArrivalMessage, SmsArrivalSession
+from ...models.sms_arrival import SmsArrivalCallSignal, SmsArrivalMessage, SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_outbox import SmsConversationEvent
 from ...models.tenant import Tenant
+from .arrival_event_broker import arrival_event_broker
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,9 @@ ARRIVAL_TOKEN_MAX_AGE = timedelta(days=7)
 ARRIVAL_POST_BOOKING_GRACE = timedelta(hours=4)
 ARRIVAL_ALERT_INTERVAL_SECONDS = 60
 ARRIVAL_MESSAGE_MAX_LENGTH = 2000
+ARRIVAL_SIGNAL_MAX_BYTES = 100_000
+ALLOWED_CALL_SIGNAL_TYPES = frozenset({"offer", "answer", "ice_candidate", "hangup", "reject"})
+ALLOWED_CALL_SENDER_ROLES = frozenset({"staff", "customer"})
 
 
 class ArrivalNotFoundError(LookupError):
@@ -327,6 +331,23 @@ def mark_customer_arrived(
         )
         db.flush()
         logger.info("customer_arrival_recorded")
+        arrival_event_broker.publish_tenant_event(
+            scoped.booking.tenant_id,
+            "arrival_checked_in",
+            {
+                "arrival_session_id": scoped.session.id,
+                "booking_id": scoped.booking.id,
+                "arrived_at": scoped.session.arrived_at.isoformat(),
+            },
+        )
+        arrival_event_broker.publish_session_event(
+            scoped.session.id,
+            "arrival_checked_in",
+            {
+                "state": "arrived",
+                "arrived_at": scoped.session.arrived_at.isoformat(),
+            },
+        )
     return ArrivalMutation(scoped=scoped, changed=changed)
 
 
@@ -372,6 +393,23 @@ def acknowledge_arrival(
         )
         db.flush()
         logger.info("arrival_acknowledged")
+        arrival_event_broker.publish_tenant_event(
+            scoped.booking.tenant_id,
+            "arrival_acknowledged",
+            {
+                "arrival_session_id": scoped.session.id,
+                "booking_id": scoped.booking.id,
+                "acknowledged_at": scoped.session.acknowledged_at.isoformat(),
+            },
+        )
+        arrival_event_broker.publish_session_event(
+            scoped.session.id,
+            "arrival_acknowledged",
+            {
+                "state": "acknowledged",
+                "acknowledged_at": scoped.session.acknowledged_at.isoformat(),
+            },
+        )
     return ArrivalMutation(scoped=scoped, changed=changed)
 
 
@@ -691,6 +729,28 @@ def create_customer_arrival_message(
     scoped.session.last_customer_activity_at = current_time
     db.add(message)
     db.flush()
+    arrival_event_broker.publish_tenant_event(
+        scoped.booking.tenant_id,
+        "arrival_message",
+        {
+            "arrival_session_id": scoped.session.id,
+            "booking_id": scoped.booking.id,
+            "message_id": message.id,
+            "sender_type": message.sender_type,
+            "created_at": message.created_at.isoformat(),
+        },
+    )
+    arrival_event_broker.publish_session_event(
+        scoped.session.id,
+        "arrival_message",
+        {
+            "id": message.id,
+            "sender_type": message.sender_type,
+            "body": message.body,
+            "created_at": message.created_at.isoformat(),
+            "concierge_enabled": bool(scoped.session.concierge_enabled),
+        },
+    )
     return message
 
 
@@ -717,6 +777,28 @@ def create_concierge_arrival_message(
     )
     db.add(message)
     db.flush()
+    arrival_event_broker.publish_tenant_event(
+        scoped.booking.tenant_id,
+        "arrival_message",
+        {
+            "arrival_session_id": scoped.session.id,
+            "booking_id": scoped.booking.id,
+            "message_id": message.id,
+            "sender_type": message.sender_type,
+            "created_at": message.created_at.isoformat(),
+        },
+    )
+    arrival_event_broker.publish_session_event(
+        scoped.session.id,
+        "arrival_message",
+        {
+            "id": message.id,
+            "sender_type": message.sender_type,
+            "body": message.body,
+            "created_at": message.created_at.isoformat(),
+            "concierge_enabled": bool(scoped.session.concierge_enabled),
+        },
+    )
     return message
 
 
@@ -759,7 +841,92 @@ def create_staff_arrival_message(
     )
     db.flush()
     logger.info("arrival_staff_replied")
+    arrival_event_broker.publish_tenant_event(
+        tenant_id,
+        "arrival_message",
+        {
+            "arrival_session_id": scoped.session.id,
+            "booking_id": scoped.booking.id,
+            "message_id": message.id,
+            "sender_type": message.sender_type,
+            "created_at": message.created_at.isoformat(),
+        },
+    )
+    arrival_event_broker.publish_session_event(
+        scoped.session.id,
+        "arrival_message",
+        {
+            "id": message.id,
+            "sender_type": message.sender_type,
+            "body": message.body,
+            "created_at": message.created_at.isoformat(),
+            "concierge_enabled": bool(scoped.session.concierge_enabled),
+        },
+    )
     return scoped, message
+
+
+def create_call_signal(
+    db: Session,
+    *,
+    scoped: ScopedArrival,
+    call_id: str,
+    sender_role: str,
+    signal_type: str,
+    payload: str,
+    now: Optional[datetime] = None,
+) -> SmsArrivalCallSignal:
+    """Persist and broadcast an anonymized WebRTC call signal within tenant/session scope."""
+
+    cleaned_call_id = (call_id or "").strip()
+    if not cleaned_call_id or len(cleaned_call_id) > 64:
+        raise ArrivalStateError("call_id must be between 1 and 64 characters")
+    if sender_role not in ALLOWED_CALL_SENDER_ROLES:
+        raise ArrivalStateError("invalid call signal sender role")
+    if signal_type not in ALLOWED_CALL_SIGNAL_TYPES:
+        raise ArrivalStateError("unsupported WebRTC call signal type")
+
+    raw_payload = payload or ""
+    if not raw_payload.strip():
+        raise ArrivalStateError("call signal payload must not be empty")
+    if len(raw_payload.encode("utf-8")) > ARRIVAL_SIGNAL_MAX_BYTES:
+        raise ArrivalStateError(
+            f"call signal payload exceeds maximum size of {ARRIVAL_SIGNAL_MAX_BYTES} bytes"
+        )
+
+    current_time = _as_utc(now or datetime.now(timezone.utc))
+    signal = SmsArrivalCallSignal(
+        arrival_session_id=scoped.session.id,
+        tenant_id=scoped.booking.tenant_id,
+        call_id=cleaned_call_id,
+        sender_role=sender_role,
+        signal_type=signal_type,
+        payload=raw_payload,
+        created_at=current_time,
+    )
+    db.add(signal)
+    db.flush()
+
+    event_payload = {
+        "id": signal.id,
+        "arrival_session_id": scoped.session.id,
+        "call_id": signal.call_id,
+        "sender_role": signal.sender_role,
+        "signal_type": signal.signal_type,
+        "payload": signal.payload,
+        "created_at": signal.created_at.isoformat(),
+    }
+    arrival_event_broker.publish_tenant_event(
+        scoped.booking.tenant_id,
+        "call_signal",
+        event_payload,
+    )
+    arrival_event_broker.publish_session_event(
+        scoped.session.id,
+        "call_signal",
+        event_payload,
+    )
+    return signal
 
 
 def _load_arrival_display_names(

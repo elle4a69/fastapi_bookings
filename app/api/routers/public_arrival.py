@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from ..deps import get_db
 from ...schemas.sms_arrival import (
+    ArrivalCallSignalRequest,
+    ArrivalCallSignalResponse,
     ArrivalCheckInRequest,
     ArrivalCheckInResponse,
     ArrivalMessageItem,
@@ -20,11 +23,13 @@ from ...services.sms.arrival_concierge_service import (
     ConciergeUnavailableError,
     generate_concierge_reply,
 )
+from ...services.sms.arrival_event_broker import arrival_event_broker
 from ...services.sms.arrival_service import (
     ArrivalExpiredError,
     ArrivalNotFoundError,
     ArrivalStateError,
     build_public_arrival_view,
+    create_call_signal,
     create_concierge_arrival_message,
     create_customer_arrival_message,
     list_arrival_messages,
@@ -236,3 +241,87 @@ async def post_public_arrival_message(
         concierge_reply=ArrivalMessageItem.model_validate(concierge_msg),
         concierge_status="replied",
     )
+
+
+@router.get("/events")
+async def stream_public_arrival_events(
+    request: Request,
+    x_arrival_token: Optional[str] = Header(default=None, alias="X-Arrival-Token"),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Header-authenticated (X-Arrival-Token) SSE stream for one customer arrival session."""
+
+    token = _extract_arrival_token(x_arrival_token=x_arrival_token)
+    try:
+        scoped = resolve_arrival_token(db, token)
+    except (ArrivalNotFoundError, ArrivalExpiredError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_INVALID_CAPABILITY_DETAIL,
+        ) from None
+    except ArrivalStateError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Arrival is not available for this booking.",
+        ) from None
+
+    session_id = scoped.session.id
+
+    async def event_generator():
+        async with arrival_event_broker.subscribe_session(session_id) as queue:
+            async for frame in arrival_event_broker.stream_queue(queue):
+                if await request.is_disconnected():
+                    break
+                yield frame
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post(
+    "/call/signal",
+    response_model=ArrivalCallSignalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_public_call_signal(
+    payload: ArrivalCallSignalRequest,
+    x_arrival_token: Optional[str] = Header(default=None, alias="X-Arrival-Token"),
+    db: Session = Depends(get_db),
+) -> ArrivalCallSignalResponse:
+    """Persist and relay an anonymized WebRTC audio signal from the customer."""
+
+    token = _extract_arrival_token(x_arrival_token=x_arrival_token)
+    try:
+        scoped = resolve_arrival_token(db, token)
+        signal = create_call_signal(
+            db,
+            scoped=scoped,
+            call_id=payload.call_id,
+            sender_role="customer",
+            signal_type=payload.signal_type,
+            payload=payload.payload,
+        )
+    except (ArrivalNotFoundError, ArrivalExpiredError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_INVALID_CAPABILITY_DETAIL,
+        ) from None
+    except ArrivalStateError as exc:
+        detail_msg = str(exc)
+        status_code = (
+            status.HTTP_413_CONTENT_TOO_LARGE
+            if "exceeds maximum size" in detail_msg
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=status_code, detail=detail_msg) from None
+
+    db.commit()
+    db.refresh(signal)
+    return ArrivalCallSignalResponse.model_validate(signal)

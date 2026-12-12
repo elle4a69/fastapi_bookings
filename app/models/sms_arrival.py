@@ -27,6 +27,12 @@ class SmsArrivalSession(Base):
         cascade="all, delete-orphan",
         order_by="SmsArrivalMessage.id.asc()",
     )
+    call_signals = relationship(
+        "SmsArrivalCallSignal",
+        back_populates="arrival_session",
+        cascade="all, delete-orphan",
+        order_by="SmsArrivalCallSignal.id.asc()",
+    )
 
     def __repr__(self) -> str:
         return f"<SmsArrivalSession id={self.id} booking_id={self.booking_id} arrived_at={self.arrived_at}>"
@@ -65,4 +71,40 @@ class SmsArrivalMessage(Base):
         return (
             f"<SmsArrivalMessage id={self.id} arrival_session_id={self.arrival_session_id} "
             f"sender_type={self.sender_type}>"
+        )
+
+
+class SmsArrivalCallSignal(Base):
+    __tablename__ = "arrival_call_signals"
+
+    id = Column(Integer, primary_key=True, index=True)
+    arrival_session_id = Column(
+        Integer,
+        ForeignKey("sms_arrival_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    call_id = Column(String(64), nullable=False, index=True)
+    sender_role = Column(String(16), nullable=False)
+    signal_type = Column(String(32), nullable=False)
+    payload = Column(Text, nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    arrival_session = relationship("SmsArrivalSession", back_populates="call_signals")
+
+    def __repr__(self) -> str:
+        return (
+            f"<SmsArrivalCallSignal id={self.id} arrival_session_id={self.arrival_session_id} "
+            f"call_id={self.call_id} signal_type={self.signal_type}>"
         )

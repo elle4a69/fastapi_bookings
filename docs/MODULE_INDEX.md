@@ -34,11 +34,12 @@ The Module Index acts as an authoritative directory for engineers and autonomous
 | `app/services/knowledge/` | Knowledge Subsystems & pgvector | `__init__.py`, `types.py`, `policy.py` | `python -m pytest tests/test_knowledge_phase1_...` | **Compliant (Rule 10)** | [README.md](app/services/knowledge/README.md) |
 | `app/services/localization/` | Dynamic Localization & Terminology | `presets.py`, `tenant_translation.py`, `translation.py` | `python -m pytest tests/test_tenant_translatio...` | **Compliant (Rule 10)** | [README.md](app/services/localization/README.md) |
 | `app/services/platform_billing/` | Application Business Services | `__init__.py`, `entitlement_guard.py`, `flexprice_client.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/platform_billing/README.md) |
+| `app/services/push/` | Application Business Services | `__init__.py`, `web_push_service.py` | `.\.venv\Scripts\python.exe -m alembic heads` | **Compliant (Rule 10)** | [README.md](app/services/push/README.md) |
 | `app/services/` | Application Business Services | `availability_service.py`, `booking_form_resolver.py`, `booking_relationship_resolver.py` | `python -m pytest tests/test_media_backend.py ...` | **Compliant (Rule 10)** | [README.md](app/services/README.md) |
 | `app/services/resident_agent/` | Autonomous Resident Sentinel | `__init__.py`, `alert_dispatcher.py`, `code_auditor.py` | `.venv\Scripts\python.exe -m pytest tests/test...` | **Compliant (Rule 10)** | [README.md](app/services/resident_agent/README.md) |
 | `app/services/routing/` | Routing & Geospatial Engine | `travel_service.py`, `geocoding.py`, `distance_calculator.py` | `python -m pytest tests/test_distance_calculat...` | **Compliant (Rule 10)** | [README.md](app/services/routing/README.md) |
 | `app/services/scheduling/` | Scheduling & Slot Allocation | `calcom_adapter.py`, `slot_allocation_service.py`, `scheduling_service.py` | `pytest tests/test_concurrency.py -v` | **Compliant (Rule 10)** | [README.md](app/services/scheduling/README.md) |
-| `app/services/sms/` | Autonomous SMS Dialogue Engine | `ai_orchestrator.py`, `arrival_service.py`, `arrival_concierge_service.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/sms/README.md) |
+| `app/services/sms/` | Autonomous SMS Dialogue Engine | `ai_orchestrator.py`, `arrival_service.py`, `arrival_event_broker.py` | `.\.venv\Scripts\python.exe -m pytest tests/te...` | **Compliant (Rule 10)** | [README.md](app/services/sms/README.md) |
 | `docs/architecture/` | Documentation & Architecture Catalog | `ADR_CODEX_SUPERVISOR_V2_FACADE.md`, `CCC_SUPERVISOR_UI_FOUNDATION_SPEC.md`, `CCC_SUPERVISOR_UI_FOUNDATION_REVIEW.md` | `.\.venv\Scripts\python.exe -m pytest codex-co...` | **Compliant (Rule 10)** | [README.md](docs/architecture/README.md) |
 | `docs/audits/` | Documentation & Architecture Catalog | `SYSTEM_AUDIT_REPORT.md` | `python scripts/verify_living_docs.py` | **Compliant (Rule 10)** | [README.md](docs/audits/README.md) |
 | `docs/` | Documentation & Architecture Catalog | `ARCHITECTURE.md`, `ADR_CODEX_SUPERVISOR_V2_FACADE.md`, `MODULE_INDEX.md` | `python scripts/verify_living_docs.py` | **Compliant (Rule 10)** | [README.md](docs/README.md) |
@@ -96,6 +97,12 @@ The `app/services/platform_billing/` module implements the native SaaS billing a
 - **Verification**: `.venv\Scripts\python.exe -m pytest tests/test_wp0_security_contract.py tests/test_wp1_logto_identity_contract.py tests/test_wp2_flexprice_billing_contract.py tests/test_wp3_entitlements_contract.py tests/test_wp4_ux_api_contract.py tests/test_wp5_operational_hardening.py tests/test_wp5_fail_closed.py -v`
 - **Known Debt/Issues**: 5 item(s) logged
 
+#### [Web Push Notification Service](app/services/push/README.md) (`app/services/push`)
+This module owns authenticated, tenant-scoped VAPID Web Push subscription management and structural push dispatch for **FastAPI Bookings** staff alerts (including Arrival v2 check-in and repeated chime alarms)....
+- **Key Files**: `__init__.py`, `web_push_service.py`
+- **Verification**: `.\.venv\Scripts\python.exe -m alembic heads`
+- **Known Debt/Issues**: 2 item(s) logged
+
 #### [Services Module](app/services/README.md) (`app/services`)
 This module contains the core business logic and external service integrations for the FastAPI Bookings engine. It serves as the middleware connecting our application's API endpoints to external SaaS providers, managing operations like tenant synchro...
 - **Key Files**: `availability_service.py`, `booking_form_resolver.py`, `booking_relationship_resolver.py`, `clicksend.py`, `embed_configuration.py`, `fcm.py`, `geocoding.py`, `media_service.py`, `outbox_service.py`, `outbox_worker.py`, `resource_service.py`, `retention_service.py`
@@ -138,7 +145,7 @@ The `app/services/resident_agent/` module provides persistent, autonomous codeba
 
 #### [SMS Assistant & Autonomous Dialogue Engine](app/services/sms/README.md) (`app/services/sms`)
 The SMS Assistant module owns: - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication. - Tenant-scoped direct SMS/MMS transp...
-- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_concierge_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`, `outbox_worker.py`, `pii_scrubber.py`
+- **Key Files**: `ai_orchestrator.py`, `arrival_service.py`, `arrival_event_broker.py`, `arrival_concierge_service.py`, `booking_facade.py`, `bootcamp.py`, `bootcamp_service.py`, `curator_service.py`, `inbound_service.py`, `operations_service.py`, `outbound_service.py`, `outbox_worker.py`
 - **Verification**: `.\.venv\Scripts\python.exe -m pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v`
 - **Known Debt/Issues**: 10 item(s) logged
 
@@ -266,7 +273,7 @@ The `frontend/src/pages/admin/finance/` directory implements financial administr
 
 #### [SMS Assistant Control Center](frontend/src/pages/admin/sms/README.md) (`frontend/src/pages/admin/sms`)
 The `frontend/src/pages/admin/sms/` directory provides the command and operations center for the conversational SMS AI agent in **FastAPI Bookings**. It gives operational staff real-time visibility and intervention authority over inbound and outbound...
-- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `arrival-page.tsx`, `triage-tab.tsx`, `assistant-bootcamp-page.tsx`, `bootcamp-tab.tsx`, `bootcamp-settings-tab.tsx`, `settings.tsx`
+- **Key Files**: `sms-assistant.tsx`, `assistant-thread-panel.tsx`, `assistant-messages-page.tsx`, `inbox.tsx`, `quick-tools-sheet.tsx`, `arrivals-tab.tsx`, `web-push.ts`, `push-sw.js`, `arrival-webrtc.ts`, `arrival-page.tsx`, `triage-tab.tsx`, `assistant-bootcamp-page.tsx`
 - **Verification**: `npm run build`
 - **Known Debt/Issues**: 7 item(s) logged
 
@@ -462,4 +469,4 @@ Whenever code is modified, agents and developers MUST update the corresponding m
   python scripts/verify_living_docs.py
   ```
 
-*Catalog generated automatically on 2026-12-12 08:04:27Z by `scripts/index_living_docs.py`.*
+*Catalog generated automatically on 2026-12-12 09:09:23Z by `scripts/index_living_docs.py`.*

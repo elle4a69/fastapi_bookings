@@ -28,3 +28,4 @@ langchain-core>=0.3.0
 langgraph>=0.2.0
 redis>=5.0.0
 greenlet>=3.0.0
+pywebpush>=2.0.0

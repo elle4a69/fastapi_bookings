@@ -127,3 +127,22 @@ class AdminArrivalReplyRequest(BaseModel):
 class AdminArrivalReplyResponse(BaseModel):
     message: ArrivalMessageItem
     concierge_enabled: bool
+
+
+class ArrivalCallSignalRequest(BaseModel):
+    """Anonymized WebRTC audio signaling payload (100 KB UTF-8 cap enforced by service)."""
+
+    call_id: str = Field(..., min_length=1, max_length=64)
+    signal_type: Literal["offer", "answer", "ice_candidate", "hangup", "reject"]
+    payload: str = Field(..., min_length=1)
+
+
+class ArrivalCallSignalResponse(BaseModel):
+    id: int
+    arrival_session_id: int
+    call_id: str
+    sender_role: Literal["staff", "customer"]
+    signal_type: Literal["offer", "answer", "ice_candidate", "hangup", "reject"]
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

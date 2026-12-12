@@ -39,6 +39,8 @@ Key environment variables in `.env`:
 - `LOCAL_AUTH_BYPASS`: Boolean flag strictly for local development on localhost/127.0.0.1 (forbidden in production).
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: SigNoz or OpenTelemetry collector endpoint (e.g. `http://localhost:4318`).
 - `MAPBOX_ACCESS_TOKEN`: Mapbox geocoding token — used server-side ONLY, never exposed in API responses or frontend config.
+- `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`: VAPID credentials for authenticated Web Push arrival alerts (fail-closed HTTP `503` when unset).
+- `ARRIVAL_WEBRTC_ICE_SERVERS_JSON`: Optional JSON array of `RTCIceServer` entries for anonymized Arrival v2 audio calls.
 
 ---
 

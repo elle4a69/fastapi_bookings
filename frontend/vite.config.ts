@@ -61,6 +61,8 @@ export default defineConfig({
         enabled: true,
       },
       workbox: {
+        // Import custom Web Push notification handler alongside Workbox runtime.
+        importScripts: ['/push-sw.js'],
         // API requests are never application navigations. Excluding them from the
         // generated navigation route keeps every /api/* request on the network
         // path (and, in development, the Vite proxy).

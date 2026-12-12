@@ -309,6 +309,15 @@ class Settings(BaseSettings):
     CURATOR_WORKER_ENABLED: bool = Field(True, description="Enable background curator worker")
     CURATOR_WORKER_INTERVAL_SECONDS: float = Field(5.0, description="Curator worker polling interval in seconds")
 
+    # Web Push (VAPID) & Anonymized Arrival WebRTC Settings
+    VAPID_PUBLIC_KEY: str = Field("", description="Base64url-encoded VAPID public key for Web Push notifications")
+    VAPID_PRIVATE_KEY: str = Field("", description="VAPID private key (PEM or raw base64url) for Web Push signing")
+    VAPID_SUBJECT: str = Field("", description="VAPID subject URI (e.g. mailto:ops@example.com)")
+    ARRIVAL_WEBRTC_ICE_SERVERS_JSON: str = Field(
+        "",
+        description="Optional JSON array of RTCIceServer configurations for anonymized arrival audio calls",
+    )
+
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
         if self.BUSINESS_ASSISTANT_ROLLOUT_STAGE not in ("disabled", "internal_synthetic", "owner_staging", "enabled"):

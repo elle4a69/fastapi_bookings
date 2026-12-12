@@ -7,6 +7,11 @@ import {
   CheckCircle2,
   MapPin,
   MessageSquare,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneIncoming,
+  PhoneOff,
   Send,
   Sparkles,
   UserCheck,
@@ -15,6 +20,12 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  ArrivalWebRtcManager,
+  connectHeaderSse,
+  type ArrivalCallSignalEvent,
+  type ArrivalCallState,
+} from "@/lib/arrival-webrtc";
 
 interface ArrivalMessage {
   id: number;
@@ -70,8 +81,53 @@ export default function ArrivalPage() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [conciergeNotice, setConciergeNotice] = useState<string | null>(null);
+  const [callState, setCallState] = useState<ArrivalCallState>("idle");
+  const [callMuted, setCallMuted] = useState(false);
+  const [callNotice, setCallNotice] = useState<string | null>(null);
   const lastMessageIdRef = useRef<number>(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const rtcManagerRef = useRef<ArrivalWebRtcManager | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!arrivalToken) return;
+    const manager = new ArrivalWebRtcManager({
+      sendSignal: async (payload) => {
+        const resp = await fetch("/api/public/arrival/call/signal", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Arrival-Token": arrivalToken,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          throw new Error("Unable to send call signal.");
+        }
+      },
+      onStateChange: (nextState, detail) => {
+        setCallState(nextState);
+        if (nextState === "idle" || nextState === "ended") {
+          setCallMuted(false);
+        }
+        if (nextState === "error" && detail) {
+          setCallNotice(detail);
+        } else if (nextState === "connected") {
+          setCallNotice(null);
+        }
+      },
+      onRemoteStream: (stream) => {
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = stream;
+        }
+      },
+    });
+    rtcManagerRef.current = manager;
+    return () => {
+      manager.cleanup("idle");
+      rtcManagerRef.current = null;
+    };
+  }, [arrivalToken]);
 
   // Immediately strip any capability token from the visible URL path or fragment.
   useEffect(() => {
@@ -139,7 +195,76 @@ export default function ArrivalPage() {
     void loadSession();
   }, [arrivalToken, loadSession]);
 
-  // Poll for staff/concierge replies while the session is active.
+  // Header-authenticated SSE stream (X-Arrival-Token header only, never query params).
+  useEffect(() => {
+    if (!arrivalToken || !session || session.state === "expired") return;
+    const controller = new AbortController();
+    void connectHeaderSse({
+      url: "/api/public/arrival/events",
+      headers: {
+        "X-Arrival-Token": arrivalToken,
+        Accept: "text/event-stream",
+      },
+      signal: controller.signal,
+      onEvent: (eventType, data) => {
+        if (eventType === "arrival_checked_in") {
+          const payload = data as { arrived_at?: string } | null;
+          setSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  state: prev.acknowledged_at ? "acknowledged" : "arrived",
+                  arrived_at: payload?.arrived_at ?? prev.arrived_at,
+                }
+              : prev,
+          );
+          return;
+        }
+        if (eventType === "arrival_acknowledged") {
+          const payload = data as { acknowledged_at?: string } | null;
+          setSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  state: "acknowledged",
+                  acknowledged_at: payload?.acknowledged_at ?? prev.acknowledged_at,
+                }
+              : prev,
+          );
+          return;
+        }
+        if (eventType === "arrival_message") {
+          const payload = data as (ArrivalMessage & { concierge_enabled?: boolean }) | null;
+          if (payload && typeof payload.id === "number") {
+            mergeMessages([
+              {
+                id: payload.id,
+                sender_type: payload.sender_type,
+                body: payload.body,
+                created_at: payload.created_at,
+              },
+            ]);
+            if (typeof payload.concierge_enabled === "boolean") {
+              setSession((prev) =>
+                prev ? { ...prev, concierge_enabled: payload.concierge_enabled! } : prev,
+              );
+            }
+          }
+          return;
+        }
+        if (eventType === "call_signal") {
+          const signal = data as ArrivalCallSignalEvent | null;
+          if (!signal || signal.sender_role !== "staff") return;
+          void rtcManagerRef.current?.handleSignal(signal);
+        }
+      },
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [arrivalToken, session?.state, mergeMessages]);
+
+  // Fallback low-frequency sync for messages while session is active.
   useEffect(() => {
     if (!arrivalToken || !session || session.state === "expired") return;
     const poll = async () => {
@@ -164,9 +289,40 @@ export default function ArrivalPage() {
     };
     const timer = window.setInterval(() => {
       void poll();
-    }, 5000);
+    }, 15000);
     return () => window.clearInterval(timer);
   }, [arrivalToken, session, mergeMessages]);
+
+  const handleStartCall = async () => {
+    if (!rtcManagerRef.current) return;
+    setCallNotice(null);
+    try {
+      await rtcManagerRef.current.startCall();
+    } catch (err) {
+      setCallNotice(err instanceof Error ? err.message : "Could not start audio call.");
+    }
+  };
+
+  const handleAnswerCall = async () => {
+    if (!rtcManagerRef.current) return;
+    setCallNotice(null);
+    try {
+      await rtcManagerRef.current.answerCall();
+    } catch (err) {
+      setCallNotice(err instanceof Error ? err.message : "Could not answer audio call.");
+    }
+  };
+
+  const handleHangupCall = async () => {
+    if (!rtcManagerRef.current) return;
+    await rtcManagerRef.current.hangup(true);
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !callMuted;
+    setCallMuted(nextMuted);
+    rtcManagerRef.current?.setMuted(nextMuted);
+  };
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -316,6 +472,7 @@ export default function ArrivalPage() {
 
   return (
     <main className="min-h-svh bg-muted/30 py-6 px-4 flex justify-center">
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
       <div className="w-full max-w-lg flex flex-col gap-4">
         {/* Appointment Summary & Check-in Card */}
         <Card className="shadow-sm overflow-hidden">
@@ -395,6 +552,90 @@ export default function ArrivalPage() {
                 <span>Your specialist has acknowledged your arrival.</span>
               </div>
             )}
+
+            {/* Anonymized Audio Call Bar */}
+            <div className="rounded-lg border bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Phone className="w-4 h-4 text-primary shrink-0" />
+                <div>
+                  <p className="font-semibold text-foreground">
+                    {callState === "ringing"
+                      ? "Incoming call from reception"
+                      : callState === "calling"
+                        ? "Calling reception..."
+                        : callState === "connecting"
+                          ? "Connecting audio..."
+                          : callState === "connected"
+                            ? "Connected to reception (audio only)"
+                            : "Private Audio Call"}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Browser audio call — your phone number stays private.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {callState === "ringing" ? (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => void handleAnswerCall()}
+                      className="h-8 bg-emerald-600 hover:bg-emerald-700 text-white gap-1 text-xs"
+                    >
+                      <PhoneIncoming className="w-3.5 h-3.5" /> Answer
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => void handleHangupCall()}
+                      className="h-8 gap-1 text-xs"
+                    >
+                      <PhoneOff className="w-3.5 h-3.5" /> Decline
+                    </Button>
+                  </>
+                ) : callState === "calling" ||
+                  callState === "connecting" ||
+                  callState === "connected" ? (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleToggleMute}
+                      className="h-8 gap-1 text-xs"
+                    >
+                      {callMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                      {callMuted ? "Unmute" : "Mute"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      onClick={() => void handleHangupCall()}
+                      className="h-8 gap-1 text-xs"
+                    >
+                      <PhoneOff className="w-3.5 h-3.5" /> Hang Up
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleStartCall()}
+                    className="h-8 gap-1 text-xs"
+                  >
+                    <Phone className="w-3.5 h-3.5" /> Call Staff
+                  </Button>
+                )}
+              </div>
+              {callNotice && (
+                <p className="w-full text-[11px] text-destructive mt-1">{callNotice}</p>
+              )}
+            </div>
           </CardContent>
         </Card>
 
