@@ -37,15 +37,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const fetchCurrentUser = useCallback(async () => {
     const token = getAdminAccessToken()
-    if (!token) {
-      setUser(null)
-      setIsLoading(false)
-      return
-    }
+    const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {}
 
     try {
-      const res = await apiClient.get<{ ok: boolean; data: AuthUser }>('/api/admin/auth/me')
-      if (res?.ok && res?.data) {
+      const res = await apiClient.get<{ ok: boolean; authenticated: boolean; data: AuthUser | null }>(
+        '/api/admin/auth/session',
+        { credentials: 'same-origin', headers }
+      )
+      if (res?.ok && res?.authenticated && res?.data) {
         setUser(res.data)
       } else {
         setUser(null)
@@ -60,6 +59,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     fetchCurrentUser()
   }, [fetchCurrentUser])
+
+  useEffect(() => {
+    const handleSessionEnded = () => {
+      setUser(null)
+    }
+    window.addEventListener('fb:admin-session-ended', handleSessionEnded)
+    return () => {
+      window.removeEventListener('fb:admin-session-ended', handleSessionEnded)
+    }
+  }, [])
 
   const role: UserRole | null = user?.role ?? null
   const isOwner = role === 'owner' || role === 'admin'

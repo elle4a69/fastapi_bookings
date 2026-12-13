@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { BellRing, Check, ExternalLink, VolumeX } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { useAuth } from "@/context/auth-context";
 import {
   authenticatedAdminFetch,
   getAdminAccessToken,
@@ -95,6 +96,8 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
  */
 export function GlobalOperationalAlarm() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isAuthenticated = Boolean(user || getAdminAccessToken());
   const [alerts, setAlerts] = useState<ActiveOperationalAlert[]>([]);
   const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
 
@@ -140,8 +143,7 @@ export function GlobalOperationalAlarm() {
   }, [alerts]);
 
   useEffect(() => {
-    const token = getAdminAccessToken();
-    if (!token) {
+    if (!isAuthenticated) {
       return;
     }
 
@@ -239,7 +241,7 @@ export function GlobalOperationalAlarm() {
       controller.abort();
       stopIncomingAlarm();
     };
-  }, [triggerAudioForAlert]);
+  }, [triggerAudioForAlert, isAuthenticated]);
 
   const handleSilence = useCallback((alertId: string) => {
     stopIncomingAlarm();

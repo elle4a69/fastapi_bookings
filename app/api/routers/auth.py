@@ -10,7 +10,7 @@ import secrets
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -267,6 +267,55 @@ def get_public_auth_config():
     }
 
 
+def _serialize_auth_user(current_user: User, tenant: Tenant) -> Dict[str, Any]:
+    return {
+        "id": current_user.id,
+        "login": current_user.login,
+        "email": current_user.email,
+        "role": current_user.role,
+        "provider_id": current_user.provider_id,
+        "tenant_id": current_user.tenant_id,
+        "company": tenant.subdomain,
+        "first_name": current_user.first_name,
+        "last_name": current_user.last_name,
+        "avatar_url": current_user.avatar_url,
+    }
+
+
+@router.get("/admin/auth/session", tags=["auth"])
+async def get_auth_session(
+    request: Request,
+    x_token: Optional[str] = Header(None, alias="X-Token"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """Non-401 session probe supporting Authorization, X-Token, or HttpOnly session cookie."""
+    try:
+        tenant = await get_current_tenant(request=request, db=db)
+        current_user = await get_current_user(
+            request=request,
+            x_token=x_token,
+            authorization=authorization,
+            tenant=tenant,
+            db=db,
+        )
+    except HTTPException as exc:
+        if exc.status_code in {
+            status.HTTP_400_BAD_REQUEST,
+            status.HTTP_401_UNAUTHORIZED,
+            status.HTTP_403_FORBIDDEN,
+            status.HTTP_404_NOT_FOUND,
+        }:
+            return {"ok": True, "authenticated": False, "data": None}
+        raise
+
+    return {
+        "ok": True,
+        "authenticated": True,
+        "data": _serialize_auth_user(current_user, tenant),
+    }
+
+
 @router.get("/admin/auth/me", tags=["auth"])
 @router.get("/admin/me", tags=["auth"])
 def get_auth_me(
@@ -276,18 +325,7 @@ def get_auth_me(
     """Retrieve details of current authenticated user session."""
     return {
         "ok": True,
-        "data": {
-            "id": current_user.id,
-            "login": current_user.login,
-            "email": current_user.email,
-            "role": current_user.role,
-            "provider_id": current_user.provider_id,
-            "tenant_id": current_user.tenant_id,
-            "company": tenant.subdomain,
-            "first_name": current_user.first_name,
-            "last_name": current_user.last_name,
-            "avatar_url": current_user.avatar_url,
-        },
+        "data": _serialize_auth_user(current_user, tenant),
     }
 
 

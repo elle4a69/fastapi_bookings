@@ -142,8 +142,13 @@ function PageLoader() {
 
 function RequireAdminSession() {
   const location = useLocation()
+  const { user, isLoading } = useAuth()
 
-  if (!getAdminAccessToken()) {
+  if (isLoading) {
+    return <PageLoader />
+  }
+
+  if (!user && !getAdminAccessToken()) {
     return <Navigate to="/login" replace state={{ from: { pathname: location.pathname } }} />
   }
 

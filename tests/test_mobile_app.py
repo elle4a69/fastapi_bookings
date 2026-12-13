@@ -383,3 +383,98 @@ def test_mobile_acknowledge_arrival_end_warning_and_declarative_envelope(client,
     )
     assert cfg_env["eventType"] == "config_updated"
     assert cfg_env["configVersion"] == 7
+
+
+def test_webview_cookie_session_bridge_and_cross_tenant_fail_closed(client, db_session):
+    tenant_a, user_a = _seed_tenant_and_user(db_session, "bridgeA")
+    tenant_b, _user_b = _seed_tenant_and_user(db_session, "bridgeB")
+
+    # 1. Unauthenticated /api/admin/auth/session returns HTTP 200 (never 401)
+    client.cookies.clear()
+    unauth_session = client.get(
+        "/api/admin/auth/session",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert unauth_session.status_code == 200, unauth_session.text
+    assert unauth_session.json() == {"ok": True, "authenticated": False, "data": None}
+
+    # Unauthenticated /api/admin/auth/me still fails closed with 401
+    unauth_me = client.get(
+        "/api/admin/auth/me",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert unauth_me.status_code == 401
+
+    # 2. Android WebView login via /api/auth/login sets HttpOnly assistant_ui_admin_session cookie
+    login_resp = client.post(
+        "/api/auth/login",
+        json={"username": user_a.login, "password": "MobilePass123!"},
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert login_resp.status_code == 200, login_resp.text
+    assert SESSION_COOKIE_NAME in client.cookies
+
+    # 3. Cookie-only access (zero Authorization / X-Token headers) works on /session, /me, and admin routes
+    session_resp = client.get(
+        "/api/admin/auth/session",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert session_resp.status_code == 200, session_resp.text
+    session_payload = session_resp.json()
+    assert session_payload["ok"] is True
+    assert session_payload["authenticated"] is True
+    assert session_payload["data"]["id"] == user_a.id
+    assert session_payload["data"]["login"] == user_a.login
+    assert session_payload["data"]["tenant_id"] == tenant_a.id
+    assert session_payload["data"]["company"] == tenant_a.subdomain
+
+    me_resp = client.get(
+        "/api/admin/auth/me",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert me_resp.status_code == 200, me_resp.text
+    assert me_resp.json()["data"] == session_payload["data"]
+
+    admin_resp = client.get(
+        "/api/admin/operational-settings",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert admin_resp.status_code == 200, admin_resp.text
+
+    # 4. Cross-tenant cookie fails closed
+    cross_session = client.get(
+        "/api/admin/auth/session",
+        headers={"X-Tenant": tenant_b.subdomain},
+    )
+    assert cross_session.status_code == 200, cross_session.text
+    assert cross_session.json() == {"ok": True, "authenticated": False, "data": None}
+
+    cross_me = client.get(
+        "/api/admin/auth/me",
+        headers={"X-Tenant": tenant_b.subdomain},
+    )
+    assert cross_me.status_code in (401, 403)
+
+    cross_admin = client.get(
+        "/api/admin/operational-settings",
+        headers={"X-Tenant": tenant_b.subdomain},
+    )
+    assert cross_admin.status_code in (401, 403)
+
+    # 5. Logout clears the HttpOnly cookie and invalidates cookie-only access
+    logout_resp = client.post(
+        "/api/auth/logout",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert logout_resp.status_code == 200
+    after_logout_session = client.get(
+        "/api/admin/auth/session",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert after_logout_session.status_code == 200
+    assert after_logout_session.json() == {"ok": True, "authenticated": False, "data": None}
+    after_logout_me = client.get(
+        "/api/admin/auth/me",
+        headers={"X-Tenant": tenant_a.subdomain},
+    )
+    assert after_logout_me.status_code == 401

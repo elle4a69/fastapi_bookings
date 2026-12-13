@@ -13,6 +13,9 @@ DatabaseId = Annotated[
     Path(ge=1, le=MAX_DATABASE_ID, description="Unique positive database identifier"),
 ]
 
+# Shared HttpOnly session cookie issued by /api/auth/login and /api/mobile/auth/login
+SESSION_COOKIE_NAME: str = "assistant_ui_admin_session"
+
 from opentelemetry import trace
 
 from ..core.security import decode_access_token
@@ -107,12 +110,14 @@ async def get_current_tenant(
 
 
 async def get_current_user(
+    request: Request,
     x_token: Optional[str] = Header(None, alias="X-Token"),
     authorization: Optional[str] = Header(None, alias="Authorization"),
     tenant: Tenant = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ) -> User:
-    """Retrieve the current authenticated user from Authorization or X-Token header.
+    """Retrieve the current authenticated user from Authorization, X-Token header,
+    or the HttpOnly ``assistant_ui_admin_session`` cookie.
 
     Supports both internal HS256 tokens and Logto RS256 organization-scoped tokens.
     Scopes the lookup to the active tenant to ensure proper multi-tenant boundary isolation.
@@ -124,6 +129,10 @@ async def get_current_user(
             raw_token = parts[1]
         elif authorization:
             raw_token = authorization
+    if not raw_token:
+        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+        if isinstance(cookie_token, str) and cookie_token.strip():
+            raw_token = cookie_token.strip()
 
     if settings.LOCAL_AUTH_BYPASS and raw_token == "local-development-bypass":
         user = (

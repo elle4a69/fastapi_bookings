@@ -52,7 +52,7 @@ graph TD
 
 #### Authentication, Identity, Platform Billing & Governance
 - [__init__.py](file:///F:/Projects/fastapi_bookings/app/api/routers/__init__.py): Aggregate router exports and registration helper.
-- [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login (`POST /api/admin/auth` rejects deactivated accounts with `403 Forbidden`), credential verification, JWT token issuance, and invitation acceptance.
+- [auth.py](file:///F:/Projects/fastapi_bookings/app/api/routers/auth.py): User login (`POST /api/admin/auth` rejects deactivated accounts with `403 Forbidden`), non-401 session probe (`GET /api/admin/auth/session` returning HTTP `200` with `authenticated: true/false` from header or `assistant_ui_admin_session` HttpOnly cookie), authenticated profile (`GET /api/admin/auth/me`), credential verification, JWT token issuance, and invitation acceptance.
 - [identity.py](file:///F:/Projects/fastapi_bookings/app/api/routers/identity.py): Logto identity exchange (`POST /api/identity/exchange`), Logto link alias (`POST /api/identity/logto/link`), caller identity mapping (`GET /api/identity/me`), organization directory (`GET /api/identity/organizations`), and webhook intake (`POST /api/identity/webhook`).
 - [tenants.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenants.py): Multi-tenant lifecycle and control-plane router gated by `require_platform_owner` (`POST /api/tenants`, suspend/reactivate, owner invitations, and IDOR-safe inspection).
 - [tenant_modules.py](file:///F:/Projects/fastapi_bookings/app/api/routers/tenant_modules.py): Tenant modules and authoritative entitlements router (`GET /api/admin/tenant/modules`, module toggling, platform-owner tier updates).
@@ -143,7 +143,7 @@ graph TD
 - [business_assistant.py](file:///F:/Projects/fastapi_bookings/app/api/routers/business_assistant.py): Authenticated internal Business Assistant text chat, realtime voice SDP/xAI discovery (`GET /realtime/xai-token` never returns raw `XAI_API_KEY`), knowledge rules, website proposals, diagnostics, and fail-closed CCC ticket bridge (maps `CCCBridgeError` to HTTP `502 Bad Gateway` without mutating ticket status on upstream failure).
 - [voice.py](file:///F:/Projects/fastapi_bookings/app/api/routers/voice.py): Authenticated, tenant-scoped HTTP and WebSocket boundary for direct realtime voice engines (`GET /transport` and `GET /realtime/xai-token` require `get_current_tenant` + `get_current_staff` and never expose `XAI_API_KEY`; `POST /conversations/{id}/session` mints 2-minute HS256 `purpose="xai_ws_relay"` JWTs; `WS /realtime/xai-ws` verifies the relay JWT, active tenant, and active user before dialing xAI, closing with `1008` on failure).
 - [ui_agent.py](file:///F:/Projects/fastapi_bookings/app/api/routers/ui_agent.py): UI Agent DOM automation and stream planning router (fail-closed on LLM/planner errors; no deterministic template fallbacks).
-- [deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py): Shared FastAPI dependency injection module (`get_current_tenant`, `get_current_user`, `require_role`, `require_platform_owner`, `get_current_tenant_user`, `get_current_client`).
+- [deps.py](file:///F:/Projects/fastapi_bookings/app/api/deps.py): Shared FastAPI dependency injection module (`get_current_tenant`, `get_current_user` supporting `Authorization`, `X-Token`, and `assistant_ui_admin_session` HttpOnly cookie fallback with identical JWT/tenant/active-user validation, `require_role`, `require_platform_owner`, `get_current_tenant_user`, `get_current_client`).
 
 ---
 
@@ -191,10 +191,10 @@ Standard error codes:
 - `500`: `INTERNAL_SERVER_ERROR`
 
 ### 4.2 Authentication & Role Contracts
-Clients pass their JWT access token via the `X-Token` header:
+Clients pass their JWT access token via the `Authorization: Bearer` header, `X-Token` header, or the `HttpOnly; SameSite=Lax; Secure` `assistant_ui_admin_session` cookie (issued by `POST /api/auth/login` and `POST /api/mobile/auth/login` for the Android WebView session bridge):
 - **Public Widget**: Calls `/api/public/bootstrap` using `PUBLIC_API_KEY` to obtain a public tenant-scoped token.
 - **Client Portal**: Clients log in via phone/email OTP and receive a client token containing `tenant_id` and client `sub`.
-- **Staff / Admin**: Staff log in at `/api/auth/token` with username/password, receiving a user token containing their user `id` and `role`.
+- **Staff / Admin**: Staff log in at `/api/admin/auth` or `/api/auth/login` with username/password, receiving a tenant-scoped JWT (`sub`, `role`, `provider_id`, `tenant_id`). Frontend hydration probes `GET /api/admin/auth/session` (always HTTP `200`, returning `authenticated: false, data: null` when unauthenticated or cross-tenant) to support both `localStorage` tokens and `HttpOnly` cookie sessions without triggering 401 console errors on public routes.
 
 ---
 

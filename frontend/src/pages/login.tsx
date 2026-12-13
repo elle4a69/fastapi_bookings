@@ -9,6 +9,7 @@ import {
   safePostLoginReturnPath,
   setAdminAccessToken,
 } from "@/lib/api"
+import { useAuth } from "@/context/auth-context"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -74,6 +75,7 @@ function GoogleIcon({ className = "h-4 w-4" }: { className?: string }) {
 export default function LoginPage() {
   const location = useLocation()
   const navigate = useNavigate()
+  const { user, refreshUser } = useAuth()
   const detectedTenant = getActiveTenantFromHost()
   const tenant = detectedTenant || (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.hostname.includes('trycloudflare.com')) ? 'simplydemo' : null)
   const [login, setLogin] = useState("")
@@ -86,13 +88,14 @@ export default function LoginPage() {
   const [isGoogleSubmitting, setIsGoogleSubmitting] = useState(false)
   const returnPath = safePostLoginReturnPath(requestedAdminPath(location.state))
 
-  const handleAuthSuccess = useCallback((data?: AdminAuthResponse["data"]) => {
+  const handleAuthSuccess = useCallback(async (data?: AdminAuthResponse["data"]) => {
     if (!data?.access_token) {
       throw new Error("Missing access token in authentication response")
     }
     setAdminAccessToken(data.access_token)
+    await refreshUser()
     navigate(returnPath, { replace: true })
-  }, [navigate, returnPath])
+  }, [navigate, refreshUser, returnPath])
 
   const handleGoogleLogin = useCallback(async (idToken: string) => {
     if (!tenant) return
@@ -106,7 +109,7 @@ export default function LoginPage() {
       if (!response.ok || !response.data?.access_token) {
         throw new Error("Google authentication rejected by server")
       }
-      handleAuthSuccess(response.data)
+      await handleAuthSuccess(response.data)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Google authentication failed. Please check credentials."
       setError(msg)
@@ -171,7 +174,7 @@ export default function LoginPage() {
     }
   }, [handleGoogleLogin])
 
-  if (getAdminAccessToken()) {
+  if (user || getAdminAccessToken()) {
     return <Navigate to={returnPath} replace />
   }
 
@@ -195,7 +198,7 @@ export default function LoginPage() {
         throw new Error("Invalid authentication response")
       }
 
-      handleAuthSuccess(response.data)
+      await handleAuthSuccess(response.data)
     } catch {
       setError("Unable to sign in. Check your credentials and try again.")
     } finally {

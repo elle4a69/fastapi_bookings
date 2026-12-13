@@ -49,6 +49,7 @@ export async function connectHeaderSse(options: HeaderSseOptions): Promise<void>
       const response = await fetch(url, {
         method: "GET",
         headers,
+        credentials: "same-origin",
         signal,
         cache: "no-store",
       });

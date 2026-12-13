@@ -117,6 +117,20 @@ type LoginNavigator = (path: string, options: { replace: true }) => void;
 
 export function endAdminSession(navigate: LoginNavigator): void {
   clearAdminAccessToken();
+  if (typeof window !== 'undefined') {
+    if (typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new Event('fb:admin-session-ended'));
+    }
+    if (typeof fetch === 'function') {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+      }).catch(() => {
+        // Ignore network errors cleanly during sign-out cleanup
+      });
+    }
+  }
   navigate('/login', { replace: true });
 }
 
@@ -223,6 +237,7 @@ export async function authenticatedAdminFetch(endpoint: string, options: Request
   });
 
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    credentials: 'same-origin',
     ...options,
     headers,
   });
@@ -245,6 +260,7 @@ async function request<T>(endpoint: string, method: HttpMethod, options: ApiClie
 
   const config: RequestInit = {
     method,
+    credentials: 'same-origin',
     headers,
     ...customOptions,
   };
