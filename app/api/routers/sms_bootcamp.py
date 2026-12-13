@@ -51,6 +51,7 @@ from ...services.sms.bootcamp import (
     get_scenario_packs_list,
     normalize_style_profile,
 )
+from ...services.sms import bootcamp_service
 from ...services.sms.bootcamp_service import (
     generate_bootcamp_information_resolution,
 )
@@ -441,6 +442,12 @@ def start_bootcamp_run(
         if invalid:
             raise HTTPException(status_code=400, detail=f"Unknown scenario IDs: {', '.join(invalid)}")
 
+    if not bootcamp_service._is_openai_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OpenAI is not configured for Boot Camp simulations.",
+        )
+
     prov_id = _validate_provider_id(db, tenant.id, payload.provider_id)
     settings_obj = _get_or_create_settings(db, tenant.id, prov_id)
     profile = payload.style_profile or settings_obj.active_style_profile or DEFAULT_STYLE_PROFILE
@@ -714,20 +721,32 @@ def respond_to_bootcamp_information_request(
     from app.services.knowledge.curator import unified_curator
     unified_curator.process_learning_event(db, learning_event)
 
-    # 5. Resolve handoff state and update conversation/run status
-    conv.status = "completed"
+    # 5. Resolve handoff state and continue or complete conversation
     conv.needs_handoff = False
     conv.handoff_reason = None
     conv.updated_at = datetime.now(timezone.utc)
 
-    if conv.run:
-        all_convs = db.query(SmsBootcampConversation).filter(SmsBootcampConversation.run_id == conv.run_id).all()
-        if all(c.status in {"completed", "stopped"} for c in all_convs):
-            conv.run.status = "completed"
-            conv.run.updated_at = datetime.now(timezone.utc)
+    should_resume = False
+    max_turns = run.max_turns if run else 1
+    if (conv.current_turn or 0) >= max_turns:
+        conv.status = "completed"
+        if run:
+            all_convs = db.query(SmsBootcampConversation).filter(SmsBootcampConversation.run_id == conv.run_id).all()
+            if all(c.status in {"completed", "stopped"} for c in all_convs):
+                run.status = "completed"
+                run.updated_at = datetime.now(timezone.utc)
+    else:
+        conv.status = "running"
+        if run and run.status != "stopped":
+            run.status = "running"
+            run.updated_at = datetime.now(timezone.utc)
+            should_resume = True
 
     db.commit()
     db.refresh(conv)
+
+    if should_resume and run:
+        BOOTCAMP_RUNNER.resume_conversation(tenant.id, run.id, conv.id, sync=False)
 
     return {
         "status": "success",

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
+from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -19,6 +21,12 @@ from ..assistant import (
     PromptPolicyAssembler,
     RuntimeContext,
 )
+from ..assistant.runtime_service import (
+    AssistantRuntimeUnavailableError,
+    AssistantRuntimeUpstreamError,
+    is_openai_available,
+)
+from .ai_orchestrator import _tenant_timezone
 from .bootcamp import (
     BOOTCAMP_HANDOFF_RE,
     BOOTCAMP_REFUSAL_RE,
@@ -31,16 +39,64 @@ logger = logging.getLogger(__name__)
 
 
 def _is_openai_available() -> bool:
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        return False
-    openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")
-    if not openai_key:
-        return False
-    try:
-        import openai  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return is_openai_available()
+
+
+def _format_bootcamp_latest_message(
+    db: Optional[Session],
+    tenant_id: Optional[int],
+    latest: str,
+) -> str:
+    """Attach tenant-local [Processing now: ...] framing matching live SMS orchestration."""
+    if db is not None and tenant_id is not None:
+        tenant_tz, _ = _tenant_timezone(db, tenant_id)
+    else:
+        tenant_tz = ZoneInfo("Australia/Sydney")
+    now_local = datetime.now(timezone.utc).astimezone(tenant_tz)
+    stamp = f"[Processing now: {now_local.strftime('%A %d %B %Y, %I:%M %p %Z')}]"
+    clean_latest = (latest or "").strip()
+    return f"{clean_latest}\n{stamp}" if clean_latest else stamp
+
+
+def _get_tenant_active_service_names(
+    db: Optional[Session],
+    tenant_id: Optional[int],
+    provider_id: Optional[int] = None,
+) -> List[str]:
+    """Return active service names strictly scoped to the tenant (and optionally provider)."""
+    if db is None or tenant_id is None:
+        return []
+    from ...models.service import Service
+    from ...models.service_provider import ServiceProvider
+
+    names: List[str] = []
+    if provider_id is not None:
+        rows = (
+            db.query(Service.name)
+            .join(ServiceProvider, ServiceProvider.service_id == Service.id)
+            .filter(
+                Service.tenant_id == tenant_id,
+                Service.active.is_(True),
+                ServiceProvider.provider_id == provider_id,
+                ServiceProvider.tenant_id == tenant_id,
+            )
+            .order_by(Service.id.asc())
+            .limit(12)
+            .all()
+        )
+        names = [str(r[0]).strip() for r in rows if r and r[0] and str(r[0]).strip()]
+
+    if not names:
+        rows = (
+            db.query(Service.name)
+            .filter(Service.tenant_id == tenant_id, Service.active.is_(True))
+            .order_by(Service.id.asc())
+            .limit(12)
+            .all()
+        )
+        names = [str(r[0]).strip() for r in rows if r and r[0] and str(r[0]).strip()]
+
+    return names
 
 
 def _parse_json_object(raw_text: str) -> Dict[str, Any]:
@@ -267,6 +323,7 @@ def _build_bootcamp_runtime_and_prompt(
     provider_id: Optional[int] = None,
     db: Optional[Session] = None,
     active_retrieval_result: Optional[Any] = None,
+    assemble_prompt: bool = True,
     **kwargs: Any,
 ) -> Tuple[RuntimeContext, Any, str, str, Optional[Session], Optional[int], Optional[int]]:
     resolved_tenant_id = tenant_id or (settings_data or {}).get("tenant_id")
@@ -481,6 +538,17 @@ def _build_bootcamp_runtime_and_prompt(
             tool_call_id=item.get("tool_call_id"),
         )
 
+    if not assemble_prompt:
+        return (
+            runtime_context,
+            None,
+            configured_model,
+            agent_name,
+            resolved_db,
+            resolved_tenant_id,
+            resolved_provider_id,
+        )
+
     curated_memories: List[Any] = []
     if active_retrieval_result and getattr(active_retrieval_result, "facts", None):
         curated_memories.extend(active_retrieval_result.facts)
@@ -540,7 +608,16 @@ def generate_bootcamp_tori_reply(
     executed_tools_meta: Optional[List[Dict[str, Any]]] = None,
     **kwargs: Any,
 ) -> Tuple[str, Optional[str]]:
-    """Generate simulated Tori reply given dialogue history, style profile, and active scenario."""
+    """Generate simulated Tori reply using the exact unified AssistantRuntimeService.
+
+    Fails closed with AssistantRuntimeUnavailableError / AssistantRuntimeUpstreamError
+    whenever OpenAI is unconfigured or fails (zero canned fallbacks).
+    """
+    if not _is_openai_available():
+        raise AssistantRuntimeUnavailableError(
+            "OpenAI is not configured for Boot Camp simulations."
+        )
+
     latest = next(
         (str(item.get("text", "")) for item in reversed(history) if item.get("role") == "persona"),
         "",
@@ -550,106 +627,69 @@ def generate_bootcamp_tori_reply(
     resolved_provider_id = provider_id or (settings_data or {}).get("provider_id")
     resolved_db = db or (settings_data or {}).get("db")
 
-    from app.services.knowledge.gateway import knowledge_gateway
-    from app.services.knowledge.types import RetrievalQuery
+    # Exclude the latest persona turn from prior history so AssistantRuntimeService.execute_turn
+    # appends the tenant-local timestamped user_message cleanly without duplicating the turn.
+    prior_history = list(history)
+    if prior_history and prior_history[-1].get("role") == "persona":
+        prior_history = prior_history[:-1]
 
-    active_retrieval_result = None
-    if resolved_tenant_id:
-        try:
-            active_retrieval_result = knowledge_gateway.retrieve(
-                RetrievalQuery(
-                    tenant_id=resolved_tenant_id,
-                    provider_id=resolved_provider_id,
-                    query=latest,
-                ),
-                db=resolved_db,
-            )
-        except Exception as exc:
-            logger.warning("Knowledge gateway retrieval in bootcamp failed: %s", exc)
+    (
+        runtime_context,
+        _assembled,
+        configured_model,
+        _agent_name,
+        resolved_db,
+        resolved_tenant_id,
+        resolved_provider_id,
+    ) = _build_bootcamp_runtime_and_prompt(
+        history=prior_history,
+        style_profile=style_profile,
+        settings_data=settings_data,
+        scenario=scenario,
+        tenant_id=resolved_tenant_id,
+        provider_id=resolved_provider_id,
+        db=resolved_db,
+        assemble_prompt=False,
+        **kwargs,
+    )
 
-    if not _is_openai_available():
-        if not latest:
-            return "Hello! How can I help you today?", None
-        latest_lower = latest.lower()
-        if active_retrieval_result and active_retrieval_result.facts:
-            for f in active_retrieval_result.facts:
-                f_text = f.text if hasattr(f, "text") else str(f)
-                keywords = [word.lower() for word in f_text.split() if len(word) > 2]
-                if any(word in latest_lower for word in keywords) or f_text.lower() in latest_lower or latest_lower in f_text.lower():
-                    return f_text, None
-        if scenario and scenario.get("pack") == "knowledge_gaps":
-            return "", f"Knowledge gap for scenario: {scenario.get('title')}"
-        if scenario and scenario.get("id") in {"unknown_personal_preference", "unknown_custom_policy", "ambiguous_inquiry"}:
-            return "", f"Knowledge gap: {scenario.get('title')}"
-        if "couples" in latest_lower:
-            return "", "The couples policy is not recorded"
-        if "cancellation" in latest_lower:
-            return "", "Cancellation policy is not recorded"
-        if any(w in latest_lower for w in ["favorite", "favourite", "snack", "coffee", "pet", "dog", "custom policy"]):
-            return "", "Personal or policy preference is not recorded"
-        if "price" in latest_lower or "how much" in latest_lower or "rate" in latest_lower:
-            return "Our standard appointments start from $100 per hour. Which service were you interested in?", None
-        if "available" in latest_lower or "tomorrow" in latest_lower or "friday" in latest_lower:
-            return "We have openings available later this week. What day and roughly what time were you thinking?", None
-        return "Thank you for reaching out! Which service were you interested in?", None
+    formatted_latest = _format_bootcamp_latest_message(
+        resolved_db, resolved_tenant_id, latest
+    )
 
-    try:
-        # Bootcamp deliberately delegates the actual model/tool execution to the
-        # same runtime used by Assistant Studio.  This prevents simulator and
-        # live Bootcamp behaviour from drifting into separate tool loops.
-        (
-            runtime_context,
-            _assembled,
-            configured_model,
-            _agent_name,
-            resolved_db,
-            resolved_tenant_id,
-            resolved_provider_id,
-        ) = _build_bootcamp_runtime_and_prompt(
-            history=history,
-            style_profile=style_profile,
-            settings_data=settings_data,
-            scenario=scenario,
-            tenant_id=resolved_tenant_id,
-            provider_id=resolved_provider_id,
-            db=resolved_db,
-            active_retrieval_result=active_retrieval_result,
-            **kwargs,
-        )
-        merged_settings = dict(settings_data or {})
-        merged_settings.update({
-            "tenant_id": resolved_tenant_id,
-            "provider_id": resolved_provider_id,
-            "style_profile": style_profile,
-            "model": configured_model,
-        })
-        runtime_result = AssistantRuntimeService.execute_turn(
-            db=resolved_db,
-            runtime_context=runtime_context,
-            user_message=latest,
-            settings_data=merged_settings,
-            model=configured_model,
-            temperature=0.7,
-            is_simulation=False,
-        )
-        reply = runtime_result.reply_text.strip()
-        collected_tools = list(runtime_result.executed_tools)
+    merged_settings = dict(settings_data or {})
+    merged_settings.update({
+        "tenant_id": resolved_tenant_id,
+        "provider_id": resolved_provider_id,
+        "style_profile": style_profile,
+        "model": configured_model,
+    })
 
-        if executed_tools_meta is not None and isinstance(executed_tools_meta, list):
-            executed_tools_meta.extend(collected_tools)
-        if "executed_tools_meta" in kwargs and isinstance(kwargs["executed_tools_meta"], list):
-            if kwargs["executed_tools_meta"] is not executed_tools_meta:
-                kwargs["executed_tools_meta"].extend(collected_tools)
-        if "metadata" in kwargs and isinstance(kwargs["metadata"], dict):
-            kwargs["metadata"]["executed_tools"] = collected_tools
-        if "telemetry" in kwargs and isinstance(kwargs["telemetry"], dict):
-            kwargs["telemetry"]["executed_tools"] = collected_tools
-        if "execution_meta" in kwargs and isinstance(kwargs["execution_meta"], dict):
-            kwargs["execution_meta"]["executed_tools"] = collected_tools
-            kwargs["execution_meta"]["runtime_context"] = runtime_context
-    except Exception as exc:
-        logger.warning("OpenAI Tori generation error in Bootcamp: %s", exc)
-        return "", f"AI service error: {exc}"
+    runtime_result = AssistantRuntimeService.execute_turn(
+        db=resolved_db,
+        runtime_context=runtime_context,
+        user_message=formatted_latest,
+        settings_data=merged_settings,
+        model=configured_model,
+        temperature=0.7,
+        is_simulation=True,
+        allow_booking_mutations=False,
+    )
+    reply = runtime_result.reply_text.strip()
+    collected_tools = list(runtime_result.executed_tools)
+
+    if executed_tools_meta is not None and isinstance(executed_tools_meta, list):
+        executed_tools_meta.extend(collected_tools)
+    if "executed_tools_meta" in kwargs and isinstance(kwargs["executed_tools_meta"], list):
+        if kwargs["executed_tools_meta"] is not executed_tools_meta:
+            kwargs["executed_tools_meta"].extend(collected_tools)
+    if "metadata" in kwargs and isinstance(kwargs["metadata"], dict):
+        kwargs["metadata"]["executed_tools"] = collected_tools
+    if "telemetry" in kwargs and isinstance(kwargs["telemetry"], dict):
+        kwargs["telemetry"]["executed_tools"] = collected_tools
+    if "execution_meta" in kwargs and isinstance(kwargs["execution_meta"], dict):
+        kwargs["execution_meta"]["executed_tools"] = collected_tools
+        kwargs["execution_meta"]["runtime_context"] = runtime_context
 
     handoff_match = BOOTCAMP_HANDOFF_RE.search(reply)
     if handoff_match:
@@ -680,10 +720,10 @@ def generate_bootcamp_information_resolution(
         raise HTTPException(status_code=409, detail="This Boot Camp thread has no customer message to answer.")
 
     if not _is_openai_available():
-        clean_info = supplied_information.strip()
-        summary = clean_info.rstrip(".") + "."
-        reply = f"{clean_info} What day and time were you thinking?"
-        return {"customer_reply": reply, "knowledge_summary": summary}
+        raise HTTPException(
+            status_code=503,
+            detail="OpenAI is not configured for Boot Camp information-request resolution.",
+        )
 
     try:
         from openai import OpenAI
@@ -760,6 +800,8 @@ def generate_bootcamp_information_resolution(
             response_format={"type": "json_object"},
         )
         result = _parse_json_object(response.choices[0].message.content or "{}")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=502,
@@ -779,48 +821,68 @@ def generate_bootcamp_persona_reply(
     history: List[Dict[str, Any]],
     seed: Optional[str] = None,
     scenario: Optional[Dict[str, Any]] = None,
+    *,
+    db: Optional[Session] = None,
+    tenant_id: Optional[int] = None,
+    provider_id: Optional[int] = None,
 ) -> str:
-    """Generate simulated prospective client reply according to the persona profile and active scenario."""
-    if seed is not None:
-        return seed
-
+    """Generate simulated prospective client reply grounded in tenant services (fail-closed)."""
     if not _is_openai_available():
-        if scenario:
-            return (
-                f"[{persona.get('name')}] Regarding {scenario.get('title')}: "
-                f"{scenario.get('objective')} Can you help me with that?"
-            )
-        return "Can you tell me more about that?"
-
-    try:
-        from openai import OpenAI
-        openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")
-        client = OpenAI(api_key=openai_key)
-
-        scenario_instructions = ""
-        if scenario:
-            scenario_instructions = (
-                f"\n\nActive Scenario Objective:\n"
-                f"- Scenario: {scenario.get('title')} (Pack: {scenario.get('pack')})\n"
-                f"- Goal: {scenario.get('objective')}\n"
-                f"- Expected Outcome: {scenario.get('expected_outcome')}\n"
-                "Combine your persona character traits with this scenario objective. "
-                "Pursue the scenario goal naturally in your assigned character voice."
-            )
-
-        instructions = (
-            f"You are {persona['name']}, a simulated prospective client. "
-            f"{persona.get('prompt', '')} "
-            f"{scenario_instructions} "
-            "Keep each SMS to one or two natural sentences. "
-            "Stay in character, respond directly, and never mention testing, prompts, or AI."
+        raise AssistantRuntimeUnavailableError(
+            "OpenAI is not configured for Boot Camp persona generation."
         )
 
-        messages = [{"role": "system", "content": instructions}]
+    service_names = _get_tenant_active_service_names(db, tenant_id, provider_id)
+    domain_context = ""
+    if service_names:
+        domain_context = (
+            f"\n\nBusiness Domain Services Offered:\n"
+            f"- {', '.join(service_names)}\n"
+            "Ground your enquiry naturally in these actual business services rather than unrelated generic examples."
+        )
+
+    scenario_instructions = ""
+    if scenario:
+        scenario_instructions = (
+            f"\n\nActive Scenario Objective:\n"
+            f"- Scenario: {scenario.get('title')} (Pack: {scenario.get('pack')})\n"
+            f"- Goal: {scenario.get('objective')}\n"
+            f"- Expected Outcome: {scenario.get('expected_outcome')}\n"
+            "Combine your persona character traits with this scenario objective. "
+            "Pursue the scenario goal naturally in your assigned character voice."
+        )
+
+    instructions = (
+        f"You are {persona['name']}, a simulated prospective client. "
+        f"{persona.get('prompt', '')}"
+        f"{domain_context}"
+        f"{scenario_instructions}\n\n"
+        "Keep each SMS to one or two natural sentences. "
+        "Stay in character, respond directly, and never mention testing, prompts, or AI."
+    )
+
+    messages: List[Dict[str, str]] = [{"role": "system", "content": instructions}]
+    if seed is not None:
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"Rewrite this opening enquiry naturally in {persona['name']}'s voice, "
+                    "grounded in the business's actual services if relevant, as your first SMS:\n"
+                    f"{seed}"
+                ),
+            }
+        )
+    else:
         for item in history[-10:]:
             role = "assistant" if item.get("role") == "persona" else "user"
             messages.append({"role": role, "content": item.get("text", "")})
         messages.append({"role": "user", "content": "Continue with your next natural client SMS."})
+
+    try:
+        from openai import OpenAI
+        openai_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY") or ""
+        client = OpenAI(api_key=openai_key)
 
         response = client.chat.completions.create(
             model=os.getenv("BOOTCAMP_PERSONA_MODEL", "gpt-4o-mini"),
@@ -828,6 +890,14 @@ def generate_bootcamp_persona_reply(
             temperature=0.8,
             max_tokens=150,
         )
-        return (response.choices[0].message.content or "Can you clarify that for me?").strip()
-    except Exception:
-        return "Can you clarify that for me?"
+        content = (response.choices[0].message.content or "").strip()
+    except Exception as exc:
+        raise AssistantRuntimeUpstreamError(
+            f"OpenAI persona generation failed: {exc}"
+        ) from exc
+
+    if not content:
+        raise AssistantRuntimeUpstreamError(
+            "OpenAI persona generation returned an empty message."
+        )
+    return content

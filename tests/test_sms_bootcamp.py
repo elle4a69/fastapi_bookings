@@ -1,5 +1,7 @@
 """Comprehensive tests for SMS Bootcamp endpoints, runner, handoff resolution, and isolated settings."""
 
+import json
+from unittest.mock import MagicMock
 import uuid
 from datetime import datetime, timezone
 import pytest
@@ -27,10 +29,56 @@ from app.services.sms.bootcamp import DEFAULT_STYLE_PROFILE, PERSONAS, clarifica
 
 @pytest.fixture(autouse=True)
 def configure_bootcamp_runner_for_tests(monkeypatch):
-    """Ensure predictable openings and suppress background thread DB queries in tests."""
+    """Ensure predictable offline OpenAI test stub and suppress background thread DB queries in tests."""
     original_openings = list(BOOTCAMP_RUNNER.openings)
     BOOTCAMP_RUNNER.openings = ["Hi, what are your rates for a one hour session?"]
     monkeypatch.setattr(BOOTCAMP_RUNNER, "_run_async", lambda *args, **kwargs: None)
+    monkeypatch.setattr(BOOTCAMP_RUNNER, "_resume_conversation_async", lambda *args, **kwargs: None)
+
+    call_counter = {"n": 0}
+
+    def _stub_completions_create(*args, **kwargs):
+        call_counter["n"] += 1
+        turn_idx = call_counter["n"]
+        messages = kwargs.get("messages") or []
+        resp_fmt = kwargs.get("response_format") or {}
+        system_msg = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
+        last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
+
+        resp = MagicMock()
+        resp.choices = [MagicMock()]
+        resp.choices[0].message.tool_calls = None
+
+        if isinstance(resp_fmt, dict) and resp_fmt.get("type") == "json_object":
+            supplied_marker = "Information supplied by the business owner:\n"
+            supplied = last_user.split(supplied_marker, 1)[-1].strip() if supplied_marker in last_user else "Updated policy noted."
+            resp.choices[0].message.content = json.dumps({
+                "customer_reply": f"{supplied} What day and time were you thinking?",
+                "knowledge_summary": supplied.rstrip(".") + ".",
+            })
+            return resp
+
+        if "simulated prospective client" in system_msg:
+            if "Rewrite this opening enquiry" in last_user:
+                seed_text = last_user.split(":\n", 1)[-1].strip()
+                resp.choices[0].message.content = seed_text
+            else:
+                resp.choices[0].message.content = f"Thanks, follow-up question #{turn_idx} about booking details?"
+            return resp
+
+        last_lower = last_user.lower()
+        if any(tok in last_lower for tok in ("couples", "cancellation", "favorite", "favourite", "snack", "coffee", "pet", "dog", "custom policy", "special thing")):
+            resp.choices[0].message.content = "[[HANDOFF: Policy or personal preference is not recorded]]"
+        else:
+            resp.choices[0].message.content = f"Thanks for getting in touch (reply #{turn_idx}). Which service and time suits you best?"
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = _stub_completions_create
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.sms.bootcamp_service._is_openai_available", lambda: True)
+    monkeypatch.setattr("app.services.assistant.runtime_service.is_openai_available", lambda: True)
+
     yield
     BOOTCAMP_RUNNER.openings = original_openings
 
@@ -285,7 +333,7 @@ def test_information_request_response_records_lesson_and_clears_handoff(
     assert body["status"] == "success"
     assert body["conversation"]["needsHandoff"] is False
     assert body["conversation"]["handoffReason"] is None
-    assert body["conversation"]["status"] == "completed"
+    assert body["conversation"]["status"] == "running"
 
     # Verify Tori's reply message was recorded with information-request source
     messages = body["conversation"]["messages"]
@@ -788,10 +836,24 @@ def test_run_creation_autonomy_level_2_pauses_on_knowledge_gap(client, synthetic
     assert "coffee" in messages[0]["text"].lower() or "snack" in messages[0]["text"].lower()
 
 
-def test_run_creation_autonomy_level_3_runs_to_completion(client, synthetic_bootcamp_data):
-    """Verify Autonomy Level 3 runs all turns to completion without halting on knowledge gaps."""
+def test_run_creation_autonomy_level_3_runs_to_completion(client, synthetic_bootcamp_data, monkeypatch):
+    """Verify Autonomy Level 3 runs all turns to completion autonomously without halting for draft review."""
     data = synthetic_bootcamp_data
     headers = _auth_headers(data["tenant_a"], data["admin_a"])
+
+    turn_counter = {"n": 0}
+
+    def _l3_stub(*args, **kwargs):
+        turn_counter["n"] += 1
+        resp = MagicMock()
+        resp.choices = [MagicMock()]
+        resp.choices[0].message.tool_calls = None
+        resp.choices[0].message.content = f"Autonomous reply #{turn_counter['n']} for your enquiry."
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = _l3_stub
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
 
     payload = {
         "personaIds": ["happy-harry"],
@@ -814,7 +876,7 @@ def test_run_creation_autonomy_level_3_runs_to_completion(client, synthetic_boot
     assert len(conv["messages"]) >= 4  # 2 full turns (seed + 2 tori + 1 next persona)
 
 
-def test_persona_and_scenario_combination(client, synthetic_bootcamp_data):
+def test_persona_and_scenario_combination(client, synthetic_bootcamp_data, monkeypatch):
     """Verify combining persona traits with scenario objectives and initial prompt seeding."""
     data = synthetic_bootcamp_data
     headers = _auth_headers(data["tenant_a"], data["admin_a"])
@@ -836,15 +898,32 @@ def test_persona_and_scenario_combination(client, synthetic_bootcamp_data):
     # Seed message matches pricing enquiry scenario initial prompt
     assert "rates for a one hour session" in conv["messages"][0]["text"].lower()
 
-    # 2. Test offline helper combination function
+    # 2. Verify generate_bootcamp_persona_reply combines persona traits & scenario in OpenAI prompt
     from app.services.sms.bootcamp import PERSONAS, SCENARIOS_BY_ID
     from app.services.sms.bootcamp_service import generate_bootcamp_persona_reply
+
+    captured_messages = []
+
+    def _capture_stub(*args, **kwargs):
+        captured_messages.append(kwargs.get("messages") or [])
+        resp = MagicMock()
+        resp.choices = [MagicMock()]
+        resp.choices[0].message.tool_calls = None
+        resp.choices[0].message.content = "Oh hi! Quick question about your hourly rates—my neighbor told me all about you!"
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = _capture_stub
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
 
     persona = next(p for p in PERSONAS if p["id"] == "chatty-charlie")
     scenario = SCENARIOS_BY_ID["pricing_enquiry"]
     combined_reply = generate_bootcamp_persona_reply(persona, [], seed=None, scenario=scenario)
-    assert "Chatty Charlie" in combined_reply
-    assert "Pricing Enquiry" in combined_reply
+    assert "hourly rates" in combined_reply
+    assert len(captured_messages) == 1
+    system_prompt = captured_messages[0][0]["content"]
+    assert "Chatty Charlie" in system_prompt
+    assert "Pricing Enquiry" in system_prompt
 
 
 # ==============================================================================

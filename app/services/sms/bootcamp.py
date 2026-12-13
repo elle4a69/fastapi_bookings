@@ -584,11 +584,26 @@ def _call_generate_persona(
     history: List[Dict[str, Any]],
     seed: Optional[str] = None,
     scenario: Optional[Dict[str, Any]] = None,
+    *,
+    db: Optional[Session] = None,
+    tenant_id: Optional[int] = None,
+    provider_id: Optional[int] = None,
 ) -> str:
     try:
-        return fn(persona, history, seed, scenario=scenario)
+        return fn(
+            persona,
+            history,
+            seed,
+            scenario=scenario,
+            db=db,
+            tenant_id=tenant_id,
+            provider_id=provider_id,
+        )
     except TypeError:
-        return fn(persona, history, seed)
+        try:
+            return fn(persona, history, seed, scenario=scenario)
+        except TypeError:
+            return fn(persona, history, seed)
 
 
 def _call_generate_tori(
@@ -734,7 +749,16 @@ class BootcampRunner:
             else:
                 seed = random.choice(self.openings) if self.openings else "Hi, what services do you provide?"
 
-            opening = _call_generate_persona(self.generate_persona, persona, [], seed, scenario=scenario)
+            opening = _call_generate_persona(
+                self.generate_persona,
+                persona,
+                [],
+                seed,
+                scenario=scenario,
+                db=db,
+                tenant_id=tenant_id,
+                provider_id=provider_id,
+            )
 
             msg = SmsBootcampMessage(
                 id=str(uuid.uuid4()),
@@ -821,6 +845,8 @@ class BootcampRunner:
                 )
                 if all(c.status in {"completed", "stopped"} for c in convs):
                     run.status = "completed"
+                elif any(c.status == "failed" for c in convs):
+                    run.status = "failed"
                 elif any(c.status == "waiting_approval" for c in convs):
                     run.status = "waiting_approval"
                 elif any(c.status == "handoff" for c in convs):
@@ -838,6 +864,18 @@ class BootcampRunner:
                 run.status = "failed"
                 run.error = str(exc)
                 run.updated_at = utc_now()
+                running_convs = (
+                    db.query(SmsBootcampConversation)
+                    .filter(
+                        SmsBootcampConversation.run_id == run_id,
+                        SmsBootcampConversation.tenant_id == tenant_id,
+                        SmsBootcampConversation.status == "running",
+                    )
+                    .all()
+                )
+                for conv in running_convs:
+                    conv.status = "failed"
+                    conv.updated_at = utc_now()
                 db.commit()
 
     def _is_run_runnable(self, db: Session, tenant_id: int, run_id: str) -> bool:
@@ -865,6 +903,7 @@ class BootcampRunner:
         max_turns: int,
         profile: Dict[str, int],
         autonomy_level: int = 2,
+        start_turn: int = 1,
     ) -> None:
         conv = (
             db.query(SmsBootcampConversation)
@@ -877,7 +916,7 @@ class BootcampRunner:
         if not conv:
             return
 
-        for turn in range(1, max_turns + 1):
+        for turn in range(start_turn, max_turns + 1):
             if not self._is_run_runnable(db, tenant_id, run_id):
                 conv.status = "stopped"
                 conv.updated_at = utc_now()
@@ -923,7 +962,22 @@ class BootcampRunner:
 
             # Level 1: Step-by-step turn review
             if autonomy_level == 1:
-                reply_text = tori_reply.strip() if tori_reply.strip() else "Thank you for reaching out. How can I help you today?"
+                if handoff_reason:
+                    conv.status = "handoff"
+                    conv.needs_handoff = True
+                    conv.handoff_reason = handoff_reason
+                    conv.current_turn = turn
+                    conv.updated_at = utc_now()
+                    db.commit()
+                    return
+
+                reply_text = tori_reply.strip()
+                if not reply_text:
+                    conv.status = "failed"
+                    conv.updated_at = utc_now()
+                    db.commit()
+                    raise RuntimeError("Boot Camp Tori reply generation returned an empty response.")
+
                 self._pace_message()
                 msg_meta = {
                     "status": "draft",
@@ -960,26 +1014,32 @@ class BootcampRunner:
                     db.commit()
                     return
 
-                if tori_reply.strip():
-                    self._pace_message()
-                    msg_meta = {
-                        "status": "sent",
-                        "turn": turn,
-                        "scenario_id": scenario["id"] if scenario else None,
-                        "provider_id": getattr(conv, "provider_id", None),
-                        "executed_tools": executed_tools_meta,
-                        "tool_count": len(executed_tools_meta),
-                    }
-                    tori_msg = SmsBootcampMessage(
-                        id=str(uuid.uuid4()),
-                        conversation_id=conv.id,
-                        tenant_id=tenant_id,
-                        role="tori",
-                        text=tori_reply.strip(),
-                        meta=msg_meta,
-                        created_at=utc_now(),
-                    )
-                    db.add(tori_msg)
+                reply_text = tori_reply.strip()
+                if not reply_text:
+                    conv.status = "failed"
+                    conv.updated_at = utc_now()
+                    db.commit()
+                    raise RuntimeError("Boot Camp Tori reply generation returned an empty response.")
+
+                self._pace_message()
+                msg_meta = {
+                    "status": "sent",
+                    "turn": turn,
+                    "scenario_id": scenario["id"] if scenario else None,
+                    "provider_id": getattr(conv, "provider_id", None),
+                    "executed_tools": executed_tools_meta,
+                    "tool_count": len(executed_tools_meta),
+                }
+                tori_msg = SmsBootcampMessage(
+                    id=str(uuid.uuid4()),
+                    conversation_id=conv.id,
+                    tenant_id=tenant_id,
+                    role="tori",
+                    text=reply_text,
+                    meta=msg_meta,
+                    created_at=utc_now(),
+                )
+                db.add(tori_msg)
 
                 conv.current_turn = turn
                 conv.updated_at = utc_now()
@@ -1005,7 +1065,14 @@ class BootcampRunner:
 
                 self._pace_message()
                 next_persona_text = _call_generate_persona(
-                    self.generate_persona, persona, history, None, scenario=scenario
+                    self.generate_persona,
+                    persona,
+                    history,
+                    None,
+                    scenario=scenario,
+                    db=db,
+                    tenant_id=tenant_id,
+                    provider_id=getattr(conv, "provider_id", None),
                 )
                 persona_msg = SmsBootcampMessage(
                     id=str(uuid.uuid4()),
@@ -1021,7 +1088,21 @@ class BootcampRunner:
 
             # Level 3: Full autonomous simulation
             else:
-                reply_text = tori_reply.strip() if tori_reply.strip() else "Thank you for reaching out. We will accommodate your request."
+                reply_text = tori_reply.strip()
+                if not reply_text:
+                    if handoff_reason:
+                        conv.status = "handoff"
+                        conv.needs_handoff = True
+                        conv.handoff_reason = handoff_reason
+                        conv.current_turn = turn
+                        conv.updated_at = utc_now()
+                        db.commit()
+                        return
+                    conv.status = "failed"
+                    conv.updated_at = utc_now()
+                    db.commit()
+                    raise RuntimeError("Boot Camp Tori reply generation returned an empty response.")
+
                 meta_payload = {
                     "status": "sent",
                     "turn": turn,
@@ -1069,7 +1150,14 @@ class BootcampRunner:
 
                 self._pace_message()
                 next_persona_text = _call_generate_persona(
-                    self.generate_persona, persona, history, None, scenario=scenario
+                    self.generate_persona,
+                    persona,
+                    history,
+                    None,
+                    scenario=scenario,
+                    db=db,
+                    tenant_id=tenant_id,
+                    provider_id=getattr(conv, "provider_id", None),
                 )
                 persona_msg = SmsBootcampMessage(
                     id=str(uuid.uuid4()),
@@ -1083,9 +1171,201 @@ class BootcampRunner:
                 db.add(persona_msg)
                 db.commit()
 
-        if conv.status not in {"handoff", "stopped", "waiting_approval"}:
+        if conv.status not in {"handoff", "stopped", "waiting_approval", "failed"}:
             conv.status = "completed"
             conv.updated_at = utc_now()
+            db.commit()
+
+    def resume_conversation(
+        self,
+        tenant_id: int,
+        run_id: str,
+        conv_id: str,
+        *,
+        sync: bool = False,
+        db: Optional[Session] = None,
+    ) -> None:
+        """Resume a conversation from current_turn + 1 after an information request is answered.
+
+        Thread-safe: only primitive IDs (tenant_id, run_id, conv_id) are passed into the
+        background worker thread, which opens and closes its own fresh DB session.
+        """
+        if sync:
+            if db is not None:
+                self._resume_conversation_sync(db, tenant_id, run_id, conv_id)
+                return
+            session_maker = self.session_factory
+            if session_maker is None:
+                from ...db.database import SessionLocal
+                session_maker = SessionLocal
+            self._resume_conversation_async(session_maker, tenant_id, run_id, conv_id)
+            return
+
+        session_maker = self.session_factory
+        if session_maker is None:
+            from ...db.database import SessionLocal
+            session_maker = SessionLocal
+
+        thread = threading.Thread(
+            target=self._resume_conversation_async,
+            args=(session_maker, tenant_id, run_id, conv_id),
+            daemon=True,
+        )
+        self._threads[f"{run_id}:{conv_id}"] = thread
+        thread.start()
+
+    def _resume_conversation_async(
+        self,
+        session_maker: Callable[[], Session],
+        tenant_id: int,
+        run_id: str,
+        conv_id: str,
+    ) -> None:
+        db = session_maker()
+        try:
+            self._resume_conversation_sync(db, tenant_id, run_id, conv_id)
+        finally:
+            db.close()
+
+    def _resume_conversation_sync(
+        self,
+        db: Session,
+        tenant_id: int,
+        run_id: str,
+        conv_id: str,
+    ) -> None:
+        try:
+            run = (
+                db.query(SmsBootcampRun)
+                .filter(SmsBootcampRun.id == run_id, SmsBootcampRun.tenant_id == tenant_id)
+                .first()
+            )
+            conv = (
+                db.query(SmsBootcampConversation)
+                .filter(
+                    SmsBootcampConversation.id == conv_id,
+                    SmsBootcampConversation.run_id == run_id,
+                    SmsBootcampConversation.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if not run or not conv:
+                return
+
+            available = {p["id"]: p for p in PERSONAS}
+            persona = available.get(conv.persona_id)
+            if not persona:
+                conv.status = "completed"
+                conv.updated_at = utc_now()
+                db.commit()
+                return
+
+            scenario = SCENARIOS_BY_ID.get(conv.scenario_id) if conv.scenario_id else None
+            start_turn = (conv.current_turn or 0) + 1
+            if start_turn > run.max_turns:
+                conv.status = "completed"
+                conv.updated_at = utc_now()
+                db.commit()
+            else:
+                if not self._is_run_runnable(db, tenant_id, run_id):
+                    conv.status = "stopped"
+                    conv.updated_at = utc_now()
+                    db.commit()
+                    return
+
+                # Generate the persona's follow-up reply to Tori's information-request answer first.
+                messages = (
+                    db.query(SmsBootcampMessage)
+                    .filter(
+                        SmsBootcampMessage.conversation_id == conv.id,
+                        SmsBootcampMessage.tenant_id == tenant_id,
+                    )
+                    .order_by(SmsBootcampMessage.created_at)
+                    .all()
+                )
+                history = [{"id": m.id, "role": m.role, "text": m.text, "meta": m.meta} for m in messages]
+                if history and history[-1].get("role") == "tori":
+                    self._pace_message()
+                    next_persona_text = _call_generate_persona(
+                        self.generate_persona,
+                        persona,
+                        history,
+                        None,
+                        scenario=scenario,
+                        db=db,
+                        tenant_id=tenant_id,
+                        provider_id=getattr(conv, "provider_id", None),
+                    )
+                    persona_msg = SmsBootcampMessage(
+                        id=str(uuid.uuid4()),
+                        conversation_id=conv.id,
+                        tenant_id=tenant_id,
+                        role="persona",
+                        text=next_persona_text.strip(),
+                        meta={"turn": start_turn, "scenario_id": conv.scenario_id},
+                        created_at=utc_now(),
+                    )
+                    db.add(persona_msg)
+                    db.commit()
+
+                profile = run.style_profile or DEFAULT_STYLE_PROFILE
+                autonomy_level = getattr(run, "autonomy_level", 2)
+                self._run_persona(
+                    db=db,
+                    tenant_id=tenant_id,
+                    run_id=run_id,
+                    conv_id=conv_id,
+                    persona=persona,
+                    scenario=scenario,
+                    max_turns=run.max_turns,
+                    profile=profile,
+                    autonomy_level=autonomy_level,
+                    start_turn=start_turn,
+                )
+
+            run = (
+                db.query(SmsBootcampRun)
+                .filter(SmsBootcampRun.id == run_id, SmsBootcampRun.tenant_id == tenant_id)
+                .first()
+            )
+            if run and run.status not in {"stopped", "paused"}:
+                convs = (
+                    db.query(SmsBootcampConversation)
+                    .filter(SmsBootcampConversation.run_id == run_id)
+                    .all()
+                )
+                if all(c.status in {"completed", "stopped"} for c in convs):
+                    run.status = "completed"
+                elif any(c.status == "failed" for c in convs):
+                    run.status = "failed"
+                elif any(c.status == "waiting_approval" for c in convs):
+                    run.status = "waiting_approval"
+                elif any(c.status == "handoff" for c in convs):
+                    run.status = "paused"
+                run.updated_at = utc_now()
+                db.commit()
+        except Exception as exc:
+            logger.exception("Error resuming bootcamp conversation %s: %s", conv_id, exc)
+            conv = (
+                db.query(SmsBootcampConversation)
+                .filter(
+                    SmsBootcampConversation.id == conv_id,
+                    SmsBootcampConversation.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if conv:
+                conv.status = "failed"
+                conv.updated_at = utc_now()
+            run = (
+                db.query(SmsBootcampRun)
+                .filter(SmsBootcampRun.id == run_id, SmsBootcampRun.tenant_id == tenant_id)
+                .first()
+            )
+            if run:
+                run.status = "failed"
+                run.error = str(exc)
+                run.updated_at = utc_now()
             db.commit()
 
     def advance_turn(
@@ -1123,8 +1403,16 @@ class BootcampRunner:
         )
         history = [{"id": m.id, "role": m.role, "text": m.text, "meta": m.meta} for m in messages]
 
-        seed = scenario.get("initial_prompt") if scenario else None
-        customer_reply = _call_generate_persona(self.generate_persona, persona, history, seed, scenario=scenario)
+        customer_reply = _call_generate_persona(
+            self.generate_persona,
+            persona,
+            history,
+            None,
+            scenario=scenario,
+            db=db,
+            tenant_id=conv.tenant_id,
+            provider_id=conv.provider_id,
+        )
         cust_msg = SmsBootcampMessage(
             id=str(uuid.uuid4()),
             conversation_id=conv.id,
@@ -1155,26 +1443,36 @@ class BootcampRunner:
 
         conv.current_turn = next_turn
         if run.autonomy_level == 1:
-            reply_text = tori_reply.strip() if tori_reply.strip() else "Thank you for reaching out. How can I help you today?"
-            msg_meta = {
-                "status": "draft",
-                "turn": next_turn,
-                "scenario_id": conv.scenario_id,
-                "provider_id": conv.provider_id,
-                "executed_tools": executed_tools_meta,
-                "tool_count": len(executed_tools_meta),
-            }
-            tori_msg = SmsBootcampMessage(
-                id=str(uuid.uuid4()),
-                conversation_id=conv.id,
-                tenant_id=conv.tenant_id,
-                role="tori",
-                text=reply_text,
-                meta=msg_meta,
-                created_at=utc_now(),
-            )
-            db.add(tori_msg)
-            conv.status = "waiting_approval"
+            if handoff_reason:
+                conv.status = "handoff"
+                conv.needs_handoff = True
+                conv.handoff_reason = handoff_reason
+            else:
+                reply_text = tori_reply.strip()
+                if not reply_text:
+                    conv.status = "failed"
+                    conv.updated_at = utc_now()
+                    db.commit()
+                    raise RuntimeError("Boot Camp Tori reply generation returned an empty response.")
+                msg_meta = {
+                    "status": "draft",
+                    "turn": next_turn,
+                    "scenario_id": conv.scenario_id,
+                    "provider_id": conv.provider_id,
+                    "executed_tools": executed_tools_meta,
+                    "tool_count": len(executed_tools_meta),
+                }
+                tori_msg = SmsBootcampMessage(
+                    id=str(uuid.uuid4()),
+                    conversation_id=conv.id,
+                    tenant_id=conv.tenant_id,
+                    role="tori",
+                    text=reply_text,
+                    meta=msg_meta,
+                    created_at=utc_now(),
+                )
+                db.add(tori_msg)
+                conv.status = "waiting_approval"
         elif run.autonomy_level == 2:
             if handoff_reason:
                 conv.status = "handoff"

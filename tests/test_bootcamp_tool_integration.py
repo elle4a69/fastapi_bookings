@@ -32,6 +32,7 @@ from app.models.sms_bootcamp import (
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.assistant import AssistantToolEngine, RuntimeContext, get_assistant_tool_definitions
+from app.services.assistant.tools import ALLOWED_READ_ONLY_TOOL_NAMES, MUTATING_TOOL_NAMES
 from app.services.sms.bootcamp import DEFAULT_STYLE_PROFILE
 from app.services.sms.bootcamp_service import (
     generate_bootcamp_information_resolution,
@@ -329,9 +330,11 @@ def test_bootcamp_10_tier_prompt_hierarchy_and_learned_facts(bootcamp_test_env, 
     mock_client.chat.completions.create.assert_called_once()
     call_kwargs = mock_client.chat.completions.create.call_args[1]
 
-    # Verify tools schema provided
+    # Verify read-only tools schema provided (no mutating booking/arrival tools in BootCamp)
     assert "tools" in call_kwargs
-    assert len(call_kwargs["tools"]) == 5
+    provided_tool_names = {t["function"]["name"] for t in call_kwargs["tools"]}
+    assert provided_tool_names == ALLOWED_READ_ONLY_TOOL_NAMES
+    assert not (MUTATING_TOOL_NAMES & provided_tool_names)
     assert call_kwargs["tool_choice"] == "auto"
 
     # Verify 10-Tier Hierarchy in system message
@@ -414,8 +417,20 @@ def test_bootcamp_information_resolution_benefits_from_10_tier_policy(bootcamp_t
     assert "Complimentary herbal tea is served in the relaxation lounge." in system_msg
 
 
-def test_bootcamp_controls_pause_resume_stop_remain_operational(client, bootcamp_test_env):
+def test_bootcamp_controls_pause_resume_stop_remain_operational(client, bootcamp_test_env, monkeypatch):
     """Verify that existing Bootcamp run lifecycle controls (pause, resume, stop) remain 100% operational."""
+    from app.api.routers.sms_bootcamp import BOOTCAMP_RUNNER
+
+    mock_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.choices = [MagicMock()]
+    mock_resp.choices[0].message.content = "Hi! I'd love to book a Swedish Relaxation Massage."
+    mock_resp.choices[0].message.tool_calls = None
+    mock_client.chat.completions.create.return_value = mock_resp
+    monkeypatch.setattr("openai.OpenAI", lambda *args, **kwargs: mock_client)
+    monkeypatch.setattr("app.services.sms.bootcamp_service._is_openai_available", lambda: True)
+    monkeypatch.setattr(BOOTCAMP_RUNNER, "_run_async", lambda *args, **kwargs: None)
+
     env = bootcamp_test_env
     tenant_a = env["tenant_a"]
     admin_a = env["admin_a"]
