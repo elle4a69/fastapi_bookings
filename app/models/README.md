@@ -17,7 +17,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
 - **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
-- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`.
+- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`, `TenantOperationalSettings`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
 - **Business Assistant**: `BusinessAssistantConversation`, `BusinessAssistantMessage`, `BusinessAssistantToolRun`, `BusinessAssistantMemory`, `BusinessAssistantOnboardingProgress`, `SupportTicketDeduplicationClaim`, `SupportTicketEvent`, `AssistantErrorLog`.
@@ -28,7 +28,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 ## 2. Architecture & Key Files
 
 ```text
-app/models/                   # 55 domain model modules + __init__.py (56 files total)
+app/models/                   # 56 domain model modules + __init__.py (57 files total)
 ├── __init__.py               # Re-exports all models and populates Base.metadata
 ├── additional_field.py       # AdditionalField, AdditionalFieldResponse (intake custom fields)
 ├── addon.py                  # AddOn, ServiceAddOn (service add-ons and mappings)
@@ -58,6 +58,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 ├── message_style_example.py  # MessageStyleExample (approved few-shot dialogue exemplars)
 ├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog (with unique tenant-prefixed dedupe_key), DeviceToken, NotificationPreference
 ├── onboarding.py             # OnboardingPlan, OnboardingStep, OnboardingAuditLog (voice-first onboarding)
+├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, config_version)
 ├── outbox.py                 # OutboxEvent, BookingEventType, BookingEvent (generic transactional outbox)
 ├── package.py                # ServicePackage, PackageStep (multi-step service bundles)
 ├── payment.py                # Payment (recorded payment transactions)
@@ -114,7 +115,7 @@ app/models/                   # 55 domain model modules + __init__.py (56 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `f2c6d8e0a743` (`f2c6d8e0a743_port1b_notification_log_dedupe.py`, chained off `e1b5c7d9f632`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `a3d7e9f1b854` (`a3d7e9f1b854_port2a_tenant_operational_settings.py`, chained off `f2c6d8e0a743`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

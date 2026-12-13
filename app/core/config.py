@@ -328,6 +328,26 @@ class Settings(BaseSettings):
         "",
         description="Optional JSON array of RTCIceServer configurations for anonymized arrival audio calls",
     )
+    WEBRTC_STUN_URLS: str = Field(
+        "",
+        description="Comma-separated STUN server URLs for Arrival WebRTC audio calls",
+    )
+    WEBRTC_TURN_URLS: str = Field(
+        "",
+        description="Comma-separated TURN server URLs for Arrival WebRTC audio calls",
+    )
+    WEBRTC_TURN_USERNAME: str = Field(
+        "",
+        description="Optional TURN username for Arrival WebRTC relay",
+    )
+    WEBRTC_TURN_PASSWORD: str = Field(
+        "",
+        description="Optional TURN credential/password for Arrival WebRTC relay (never exposed in admin GET)",
+    )
+    WEBRTC_FORCE_RELAY: bool = Field(
+        False,
+        description="Force ICE relay-only transport for Arrival WebRTC calls",
+    )
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":

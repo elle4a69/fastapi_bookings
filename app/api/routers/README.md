@@ -48,7 +48,7 @@ graph TD
     Deps --> DB[(Database Session)]
 ```
 
-### Complete Router Registry (`app/api/routers/` — 74 Routers + `__init__.py`)
+### Complete Router Registry (`app/api/routers/` — 75 Routers + `__init__.py`)
 
 #### Authentication, Identity, Platform Billing & Governance
 - [__init__.py](file:///F:/Projects/fastapi_bookings/app/api/routers/__init__.py): Aggregate router exports and registration helper.
@@ -115,7 +115,8 @@ graph TD
 - [public_bootstrap.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bootstrap.py): Public tenant bootstrap token and configuration endpoint.
 - [public_arrival.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_arrival.py): Public Arrival v2 capability-authenticated customer check-in, live chat, header-auth SSE (`/events`), and anonymized WebRTC audio signaling (`/call/signal`, 100 KB cap) router (`/api/public/arrival/*`, `X-Arrival-Token` header or `SecretStr` body only, fail-closed `503` Waiting Concierge).
 - [short_links.py](file:///F:/Projects/fastapi_bookings/app/api/routers/short_links.py): Native Postgres short links (`POST /api/admin/short-links`, `DELETE /api/admin/short-links/{id}`, public `GET /s/{code}` and Fernet-encrypted arrival `GET /a/{code}` returning `302 Found` with anti-open-redirect/anti-SSRF validation and `Cache-Control: no-store` / `Referrer-Policy: no-referrer`), delegating arrival link creation to `app/services/sms/short_link_service.py`.
-- [mobile_app.py](file:///F:/Projects/fastapi_bookings/app/api/routers/mobile_app.py): Zero-APK-rebuild Android user app endpoints (`/api/mobile/*` and thin aliases `/api/auth/login`, `/api/auth/logout`, `/api/user/app-config`, `/api/user/events`, `/api/mobile/arrivals/{id}/acknowledge`) with HttpOnly `assistant_ui_admin_session` cookie + Bearer auth, strict tenant isolation, and `DeclarativeAlertEnvelope` SSE streaming.
+- [mobile_app.py](file:///F:/Projects/fastapi_bookings/app/api/routers/mobile_app.py): Zero-APK-rebuild Android user app endpoints (`/api/mobile/*` and thin aliases `/api/auth/login`, `/api/auth/logout`, `/api/user/app-config`, `/api/user/events`, `/api/user/voice-trigger-settings`, `/api/mobile/arrivals/{id}/acknowledge`, `/api/mobile/arrivals/{id}/ack-end-warning`) with HttpOnly `assistant_ui_admin_session` cookie + Bearer auth, strict tenant isolation, initial `snapshot` SSE frame, phone-redacted `DeclarativeAlertEnvelope.kt` wire format, and tenant-scoped `TenantOperationalSettings` + WebRTC ICE config.
+- [operational_settings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/operational_settings.py): Authenticated, tenant-scoped admin endpoints (`/api/admin/operational-settings/*`) for Arrivals v2 settings, 6 quick-reply slots with validated image upload/delete, parking image upload/delete, write-only TURN credential handling (`has_webrtc_turn_password`), voice-trigger & browser alarm defaults, and centralized blocked-contacts listing & audit-preserving unblock.
 - [public_bookings.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_bookings.py): Public appointment intake endpoints consumed by the booking widget, triggering opt-in confirmation SMS when a public booking is created in `CONFIRMED` status.
 - [public_clients.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_clients.py): Public client lookup, registration, and portal auth endpoints (`POST /password-reset/request` and `GET /terms` fail closed with HTTP `501 Not Implemented` until backed by real delivery/storage).
 - [public_entities.py](file:///F:/Projects/fastapi_bookings/app/api/routers/public_entities.py): Public read-only listing routes for services, providers, locations, categories, add-ons, and packages.
@@ -282,6 +283,9 @@ pytest tests/test_sms_direct_transports.py tests/test_sms_webhooks.py -v
 
 # 13. Test Phase 3D Bulk SMS Campaigns & Per-Account STOP Opt-Out
 pytest tests/test_bulk_sms_campaigns.py -v
+
+# 14. Test Port 2A Operational Settings & Android DeclarativeAlertEnvelope Wire Contract
+pytest tests/test_mobile_app.py tests/test_operational_settings.py -v
 ```
 
 ---

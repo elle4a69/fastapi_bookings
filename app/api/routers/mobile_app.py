@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 from ..deps import DatabaseId, get_current_tenant, get_db
 from ...core.config import settings
 from ...core.security import create_access_token, decode_access_token, verify_password
+from ...models.booking import Booking
 from ...models.sms_account import SmsAccount
+from ...models.sms_arrival import SmsArrivalSession
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...schemas.sms_arrival import ArrivalAcknowledgeResponse
@@ -30,12 +32,20 @@ from ...services.sms.arrival_service import (
     ArrivalStateError,
     acknowledge_arrival as acknowledge_arrival_service,
 )
+from ...services.sms.operational_settings_service import (
+    DEFAULT_ARRIVAL_SMS_KEYWORDS,
+    build_webrtc_ice_servers,
+    get_or_create_operational_settings,
+    normalize_quick_replies,
+    redact_phone_numbers,
+    sanitize_mobile_payload,
+    save_voice_trigger_settings,
+)
 
 router = APIRouter(tags=["mobile-app"])
 
 SESSION_COOKIE_NAME = "assistant_ui_admin_session"
 _SSE_KEEPALIVE_SECONDS = 15.0
-_DEFAULT_ARRIVAL_SMS_KEYWORDS = ["arrived", "here", "outside", "lobby"]
 
 
 class MobileLoginRequest(BaseModel):
@@ -54,16 +64,51 @@ class MobileLogoutResponse(BaseModel):
     ok: bool = True
 
 
+class VoiceTriggerSettingsRequest(BaseModel):
+    voiceTriggerEnabled: bool
+    voiceTriggerPhrase: str = ""
+    voiceTriggerMessage1: str
+    voiceTriggerMessage2: str
+
+
+class VoiceTriggerSettingsResponse(BaseModel):
+    voiceTriggerEnabled: bool
+    voiceTriggerPhrase: str
+    voiceTriggerMessage1: str
+    voiceTriggerMessage2: str
+    configVersion: int
+
+
 class MobileAppConfigResponse(BaseModel):
+    configVersion: int
     frontendBuildId: str
     arrivalTriggerSmsNumbers: list[str]
     arrivalTriggerSmsKeywords: list[str]
     newBookingChimeCount: int
+    arrivalWindowBeforeMinutes: int
+    arrivalWindowAfterMinutes: int
     voiceCallEnabled: bool
+    arrivalChatEnabled: bool
+    allowCallBeforeCheckin: bool
+    requireCheckinForChatAndCall: bool
+    webrtcIceServers: list[dict[str, Any]]
+    webrtcForceRelay: bool
+    arrivalQuickReplies: list[dict[str, Any]]
+    voiceTriggerEnabled: bool
+    voiceTriggerPhrase: str
+    voiceTriggerMessage1: str
+    voiceTriggerMessage2: str
+    defaultStartPath: str
     androidLatestVersionCode: int
     androidLatestVersionName: str
     androidApkUrl: str
     androidApkSha256: str
+
+
+class EndWarningAckResponse(BaseModel):
+    status: str
+    arrival_id: int
+    acknowledged_at: datetime
 
 
 def _extract_raw_token(
@@ -145,55 +190,331 @@ async def get_current_mobile_user(
 
 
 def _is_https_request(request: Request) -> bool:
-    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    forwarded_proto = (
+        (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    )
     if forwarded_proto == "https":
         return True
     return request.url.scheme == "https"
+
+
+def _resolve_frontend_build_id() -> str:
+    return (
+        os.getenv("FRONTEND_BUILD_ID", "").strip()
+        or getattr(settings, "APP_ENV", "production")
+    )
 
 
 def build_declarative_alert_envelope(
     event_type: str,
     data: dict[str, Any],
 ) -> dict[str, Any]:
-    """Convert an arrival broker event into a DeclarativeAlertEnvelope-compatible payload."""
-    arrival_id = data.get("arrival_session_id") or data.get("arrival_id")
-    booking_id = data.get("booking_id")
+    """Convert an arrival/operational broker event into an exact
+    ``DeclarativeAlertEnvelope.kt`` wire-compatible payload with phone redaction.
+    """
+    clean_data = sanitize_mobile_payload(dict(data or {}))
+    norm_type = (event_type or "alert").strip().lower()
 
-    titles = {
-        "arrival_checked_in": "Customer Arrived",
-        "arrival_acknowledged": "Arrival Acknowledged",
-        "arrival_message": "Arrival Chat Message",
-        "call_signal": "Arrival Call Signal",
-    }
-    bodies = {
-        "arrival_checked_in": "A customer has checked in for their appointment.",
-        "arrival_acknowledged": "An arrival alert has been acknowledged.",
-        "arrival_message": "New message on an active arrival session.",
-        "call_signal": "Incoming call signal on an active arrival session.",
-    }
+    raw_session_id = (
+        clean_data.get("sessionId")
+        if clean_data.get("sessionId") is not None
+        else clean_data.get("arrival_session_id")
+        if clean_data.get("arrival_session_id") is not None
+        else clean_data.get("arrival_id")
+    )
+    session_id_str = str(raw_session_id) if raw_session_id is not None else None
+    booking_id = (
+        clean_data.get("bookingId")
+        if clean_data.get("bookingId") is not None
+        else clean_data.get("booking_id")
+    )
+    call_id = clean_data.get("callId") or clean_data.get("call_id")
+    call_id_str = str(call_id) if call_id is not None else None
+    status_val = clean_data.get("status")
+    config_version = (
+        clean_data.get("configVersion")
+        if clean_data.get("configVersion") is not None
+        else clean_data.get("config_version")
+    )
 
-    ack_endpoint = (
-        f"/api/mobile/arrivals/{arrival_id}/acknowledge"
-        if arrival_id is not None
+    # System / non-alert control events handled directly by UserEventDecoder.decode()
+    if norm_type == "config_updated":
+        return {
+            "eventType": "config_updated",
+            "category": "system",
+            "configVersion": int(config_version) if config_version is not None else None,
+            "voiceTriggerEnabled": clean_data.get("voiceTriggerEnabled"),
+            "frontendBuildId": clean_data.get("frontendBuildId")
+            or _resolve_frontend_build_id(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    if norm_type == "calendar_refresh":
+        return {
+            "eventType": "calendar_refresh",
+            "category": "system",
+            "bookingId": booking_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    if norm_type == "ui_reload":
+        return {
+            "eventType": "ui_reload",
+            "frontendBuildId": clean_data.get("frontendBuildId")
+            or _resolve_frontend_build_id(),
+            "reason": str(clean_data.get("reason") or "server_deploy"),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    # Resolve canonical eventType for Android UserEventDecoder
+    wire_event_type = (
+        "arrival_activated" if norm_type == "arrival_checked_in" else norm_type
+    )
+
+    # Determine behavior & category
+    explicit_behavior = str(clean_data.get("behavior") or "").strip().lower()
+    if explicit_behavior in ("continuous_until_ack", "burst", "silence"):
+        behavior = explicit_behavior
+    elif wire_event_type in (
+        "arrival_activated",
+        "arrival_repeat",
+        "arrival",
+        "incoming_call",
+        "booking_end_warning",
+    ):
+        behavior = "continuous_until_ack"
+    elif wire_event_type == "call_signal":
+        sig_type = str(clean_data.get("signal_type") or "").strip().lower()
+        if sig_type == "offer":
+            behavior = "continuous_until_ack"
+        elif sig_type in ("hangup", "reject"):
+            behavior = "silence"
+        else:
+            behavior = "burst"
+    elif wire_event_type == "call_updated":
+        norm_status = str(status_val or "").strip().lower()
+        if norm_status in ("connected", "declined", "ended", "missed", "closed"):
+            behavior = "silence"
+        elif norm_status == "ringing":
+            behavior = "continuous_until_ack"
+        else:
+            behavior = "silence"
+    elif wire_event_type in (
+        "arrival_acknowledged",
+        "arrival_closed",
+        "booking_end_warning_acked",
+        "silence",
+    ):
+        behavior = "silence"
+    elif wire_event_type in ("arrival_message", "new_booking", "booking_created"):
+        behavior = "burst"
+    else:
+        behavior = "burst"
+
+    category = str(clean_data.get("category") or "").strip()
+    if not category:
+        if wire_event_type in ("incoming_call", "call_signal", "call_updated"):
+            category = "incoming_call"
+        elif wire_event_type == "arrival_message":
+            category = "arrival_message"
+        elif wire_event_type in ("new_booking", "booking_created"):
+            category = "new_booking"
+        elif wire_event_type in ("booking_end_warning", "booking_end_warning_acked"):
+            category = "booking_end_warning"
+        elif wire_event_type in (
+            "arrival_activated",
+            "arrival_repeat",
+            "arrival",
+            "arrival_acknowledged",
+            "arrival_closed",
+        ):
+            category = "arrival"
+        else:
+            category = "general"
+
+    # Build targetAlertId & alertId
+    if clean_data.get("targetAlertId"):
+        target_alert_id: Optional[str] = redact_phone_numbers(
+            str(clean_data["targetAlertId"]).strip()
+        )
+    elif category == "incoming_call" and call_id_str:
+        target_alert_id = f"call:{call_id_str}"
+    elif category == "booking_end_warning" and session_id_str:
+        target_alert_id = f"end_warning:{session_id_str}"
+    elif session_id_str:
+        target_alert_id = f"arrival:{session_id_str}"
+    else:
+        target_alert_id = None
+
+    if clean_data.get("alertId"):
+        alert_id = redact_phone_numbers(str(clean_data["alertId"]).strip())
+    elif target_alert_id:
+        alert_id = target_alert_id
+    else:
+        alert_id = f"{wire_event_type}:{int(datetime.now(timezone.utc).timestamp())}"
+
+    # Alert mode, allowAck, explicit ackEndpoint, maxDurationMs
+    alert_mode = (
+        str(clean_data["alertMode"]).strip()
+        if clean_data.get("alertMode")
         else None
     )
-    alert_id = (
-        f"{event_type}:{arrival_id}"
-        if arrival_id is not None
-        else f"{event_type}:{int(datetime.now(timezone.utc).timestamp())}"
+    if clean_data.get("allowAck") is not None:
+        allow_ack = bool(clean_data["allowAck"])
+    else:
+        allow_ack = alert_mode != "require_message"
+
+    if clean_data.get("ackEndpoint") is not None:
+        raw_ack = str(clean_data["ackEndpoint"]).strip()
+        ack_endpoint: Optional[str] = raw_ack if raw_ack.startswith("/") else None
+    elif not allow_ack or behavior == "silence":
+        ack_endpoint = None
+    elif category == "booking_end_warning" and session_id_str:
+        ack_endpoint = f"/api/mobile/arrivals/{session_id_str}/ack-end-warning"
+    elif category == "arrival" and session_id_str:
+        ack_endpoint = f"/api/mobile/arrivals/{session_id_str}/acknowledge"
+    else:
+        ack_endpoint = None
+
+    max_duration_ms: Optional[int] = None
+    if clean_data.get("maxDurationMs") is not None:
+        try:
+            parsed_max = int(clean_data["maxDurationMs"])
+            if parsed_max > 0:
+                max_duration_ms = parsed_max
+        except (TypeError, ValueError):
+            max_duration_ms = None
+    elif category == "booking_end_warning" and behavior == "continuous_until_ack":
+        max_duration_ms = 30_000
+
+    # Titles & bodyLines (always phone-redacted)
+    default_titles = {
+        "arrival": "Customer Has Arrived",
+        "arrival_message": "New Arrival Message",
+        "new_booking": "New Booking Confirmed",
+        "incoming_call": "Incoming Customer Call",
+        "booking_end_warning": "Booking Ending Soon",
+    }
+    raw_title = str(clean_data.get("title") or "").strip() or default_titles.get(
+        category, "Operational Alert"
+    )
+    title = redact_phone_numbers(raw_title)
+
+    body_lines: list[str] = []
+    raw_lines = clean_data.get("bodyLines")
+    if isinstance(raw_lines, list):
+        for item in raw_lines:
+            text = redact_phone_numbers(str(item or "").strip())
+            if text:
+                body_lines.append(text)
+    else:
+        fallback_body = (
+            str(clean_data.get("body") or clean_data.get("message") or "").strip()
+        )
+        if fallback_body:
+            body_lines.append(redact_phone_numbers(fallback_body))
+        elif behavior != "silence":
+            default_bodies = {
+                "arrival": "A customer has checked in for their appointment.",
+                "arrival_message": "New message on an active arrival session.",
+                "new_booking": "A new booking has been confirmed.",
+                "incoming_call": "Incoming voice call on an active arrival session.",
+                "booking_end_warning": "Appointment is ending soon.",
+            }
+            default_line = default_bodies.get(category)
+            if default_line:
+                body_lines.append(default_line)
+
+    # burstCount & forceMaxAlarmVolume
+    if clean_data.get("burstCount") is not None:
+        burst_count = max(0, min(10, int(clean_data["burstCount"])))
+    elif behavior == "burst":
+        burst_count = 1 if category == "arrival_message" else 2
+    else:
+        burst_count = 0
+
+    if clean_data.get("forceMaxAlarmVolume") is not None:
+        force_max_volume = bool(clean_data["forceMaxAlarmVolume"])
+    else:
+        force_max_volume = behavior in ("continuous_until_ack", "burst")
+
+    # deepLinkPath
+    default_deep_link = (
+        f"/admin/sms-assistant?tab=arrivals&session={session_id_str}"
+        if session_id_str
+        else "/admin/calendar"
+        if category == "new_booking"
+        else "/admin/sms-assistant?tab=arrivals"
+    )
+    raw_deep_link = str(clean_data.get("deepLinkPath") or "").strip()
+    deep_link_path = (
+        raw_deep_link if raw_deep_link.startswith("/") else default_deep_link
     )
 
-    return {
+    envelope: dict[str, Any] = {
         "alertId": alert_id,
-        "eventType": event_type,
-        "arrivalId": arrival_id,
-        "bookingId": booking_id,
-        "title": titles.get(event_type, "Operational Alert"),
-        "body": bodies.get(event_type, "Operational event received."),
-        "requiresAck": event_type == "arrival_checked_in",
+        "eventType": wire_event_type,
+        "category": category,
+        "behavior": behavior,
+        "burstCount": burst_count,
+        "forceMaxAlarmVolume": force_max_volume,
+        "title": title,
+        "bodyLines": body_lines,
         "ackEndpoint": ack_endpoint,
+        "deepLinkPath": deep_link_path,
+        "targetAlertId": target_alert_id,
+        "alertMode": alert_mode,
+        "allowAck": allow_ack,
+        "maxDurationMs": max_duration_ms,
+        "sessionId": session_id_str,
+        "arrivalId": raw_session_id,
+        "bookingId": booking_id,
+        "callId": call_id_str,
+        "status": str(status_val).strip().lower() if status_val is not None else None,
+        "configVersion": int(config_version) if config_version is not None else None,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "payload": dict(data),
+    }
+    return envelope
+
+
+def _build_tenant_snapshot(db: Session, tenant_id: int) -> dict[str, Any]:
+    """Build initial W3C SSE ``snapshot`` payload for a connecting mobile/browser client."""
+    cfg = get_or_create_operational_settings(db, tenant_id)
+    unacked_rows = (
+        db.query(SmsArrivalSession, Booking)
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .filter(
+            Booking.tenant_id == tenant_id,
+            SmsArrivalSession.arrived_at.isnot(None),
+            SmsArrivalSession.acknowledged_at.is_(None),
+        )
+        .order_by(SmsArrivalSession.arrived_at.asc())
+        .limit(50)
+        .all()
+    )
+    active_arrivals: list[dict[str, Any]] = []
+    for sess, booking in unacked_rows:
+        active_arrivals.append(
+            build_declarative_alert_envelope(
+                "arrival_activated",
+                {
+                    "arrival_session_id": sess.id,
+                    "booking_id": booking.id,
+                    "title": "Customer Has Arrived",
+                    "bodyLines": ["Customer is waiting."],
+                    "alertMode": "ack_or_message",
+                    "allowAck": True,
+                },
+            )
+        )
+
+    return {
+        "eventType": "snapshot",
+        "configVersion": int(cfg.config_version),
+        "frontendBuildId": _resolve_frontend_build_id(),
+        "activeArrivals": active_arrivals,
+        "activeEndWarnings": [],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -279,6 +600,9 @@ async def get_mobile_app_config(
     db: Session = Depends(get_db),
 ) -> MobileAppConfigResponse:
     """Return tenant-scoped runtime configuration for the Android user app."""
+    cfg = get_or_create_operational_settings(db, tenant.id)
+    db.commit()
+
     rows = (
         db.query(SmsAccount.sender_address)
         .filter(
@@ -288,29 +612,123 @@ async def get_mobile_app_config(
         .order_by(SmsAccount.id.asc())
         .all()
     )
-    sender_numbers = sorted(
+    account_sender_numbers = sorted(
         {
             addr.strip()
             for (addr,) in rows
             if isinstance(addr, str) and addr.strip()
         }
     )
-    frontend_build_id = (
-        os.getenv("FRONTEND_BUILD_ID", "").strip()
-        or getattr(settings, "APP_ENV", "production")
+    configured_numbers = [
+        str(n).strip()
+        for n in (cfg.arrival_trigger_sms_numbers_json or [])
+        if str(n or "").strip()
+    ]
+    trigger_numbers = configured_numbers if configured_numbers else account_sender_numbers
+
+    configured_keywords = [
+        str(k).strip()
+        for k in (cfg.arrival_trigger_sms_keywords_json or [])
+        if str(k or "").strip()
+    ]
+    trigger_keywords = (
+        configured_keywords
+        if cfg.arrival_trigger_sms_keywords_json is not None
+        else list(DEFAULT_ARRIVAL_SMS_KEYWORDS)
     )
 
+    quick_replies = [
+        {
+            "slot": item["slot"],
+            "label": item["label"],
+            "message": item["message"],
+        }
+        for item in normalize_quick_replies(cfg.arrival_quick_replies_json)
+    ]
+
     return MobileAppConfigResponse(
-        frontendBuildId=frontend_build_id,
-        arrivalTriggerSmsNumbers=sender_numbers,
-        arrivalTriggerSmsKeywords=list(_DEFAULT_ARRIVAL_SMS_KEYWORDS),
-        newBookingChimeCount=2,
-        voiceCallEnabled=True,
+        configVersion=int(cfg.config_version),
+        frontendBuildId=_resolve_frontend_build_id(),
+        arrivalTriggerSmsNumbers=trigger_numbers,
+        arrivalTriggerSmsKeywords=trigger_keywords,
+        newBookingChimeCount=int(cfg.new_booking_chime_count),
+        arrivalWindowBeforeMinutes=int(cfg.arrival_window_before_minutes),
+        arrivalWindowAfterMinutes=int(cfg.arrival_window_after_minutes),
+        voiceCallEnabled=bool(cfg.voice_call_enabled),
+        arrivalChatEnabled=bool(cfg.arrival_chat_enabled),
+        allowCallBeforeCheckin=bool(cfg.allow_call_before_checkin),
+        requireCheckinForChatAndCall=bool(cfg.require_checkin_for_chat_and_call),
+        webrtcIceServers=build_webrtc_ice_servers(cfg),
+        webrtcForceRelay=bool(cfg.webrtc_force_relay),
+        arrivalQuickReplies=quick_replies,
+        voiceTriggerEnabled=bool(cfg.voice_trigger_enabled),
+        voiceTriggerPhrase=cfg.voice_trigger_phrase,
+        voiceTriggerMessage1=cfg.voice_trigger_message_1,
+        voiceTriggerMessage2=cfg.voice_trigger_message_2,
+        defaultStartPath="/admin/calendar",
         androidLatestVersionCode=1,
         androidLatestVersionName="1.0.0",
         androidApkUrl="",
         androidApkSha256="",
     )
+
+
+@router.get(
+    "/api/mobile/voice-trigger-settings",
+    response_model=VoiceTriggerSettingsResponse,
+)
+@router.get(
+    "/api/user/voice-trigger-settings",
+    response_model=VoiceTriggerSettingsResponse,
+)
+async def get_mobile_voice_trigger_settings(
+    tenant: Tenant = Depends(get_current_tenant),
+    _user: User = Depends(get_current_mobile_user),
+    db: Session = Depends(get_db),
+) -> VoiceTriggerSettingsResponse:
+    """Return tenant-scoped voice-activated offline deterrence settings."""
+    cfg = get_or_create_operational_settings(db, tenant.id)
+    db.commit()
+    return VoiceTriggerSettingsResponse(
+        voiceTriggerEnabled=bool(cfg.voice_trigger_enabled),
+        voiceTriggerPhrase=cfg.voice_trigger_phrase,
+        voiceTriggerMessage1=cfg.voice_trigger_message_1,
+        voiceTriggerMessage2=cfg.voice_trigger_message_2,
+        configVersion=int(cfg.config_version),
+    )
+
+
+@router.put(
+    "/api/mobile/voice-trigger-settings",
+    response_model=VoiceTriggerSettingsResponse,
+)
+@router.put(
+    "/api/user/voice-trigger-settings",
+    response_model=VoiceTriggerSettingsResponse,
+)
+async def update_mobile_voice_trigger_settings(
+    payload: VoiceTriggerSettingsRequest,
+    tenant: Tenant = Depends(get_current_tenant),
+    _user: User = Depends(get_current_mobile_user),
+    db: Session = Depends(get_db),
+) -> VoiceTriggerSettingsResponse:
+    """Persist tenant-scoped voice-trigger settings and emit config_updated SSE."""
+    try:
+        saved = save_voice_trigger_settings(
+            db,
+            tenant.id,
+            enabled=payload.voiceTriggerEnabled,
+            phrase=payload.voiceTriggerPhrase,
+            message1=payload.voiceTriggerMessage1,
+            message2=payload.voiceTriggerMessage2,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from None
+    db.commit()
+    return VoiceTriggerSettingsResponse(**saved)
 
 
 @router.get("/api/mobile/events")
@@ -319,11 +737,17 @@ async def stream_mobile_events(
     request: Request,
     tenant: Tenant = Depends(get_current_tenant),
     _user: User = Depends(get_current_mobile_user),
+    db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Tenant-scoped W3C SSE stream emitting DeclarativeAlertEnvelope frames."""
+    """Tenant-scoped W3C SSE stream emitting an initial ``snapshot`` frame followed by
+    ``DeclarativeAlertEnvelope.kt``-compatible frames.
+    """
     tenant_id = tenant.id
+    snapshot_payload = _build_tenant_snapshot(db, tenant_id)
+    db.commit()
 
     async def event_generator():
+        yield format_sse_event("snapshot", snapshot_payload)
         async with arrival_event_broker.subscribe_tenant(tenant_id) as queue:
             while True:
                 if await request.is_disconnected():
@@ -337,17 +761,18 @@ async def stream_mobile_events(
                     continue
 
                 envelope = build_declarative_alert_envelope(event_type, data)
+                wire_event = envelope.get("eventType") or event_type
                 yield format_sse_event(
-                    event_type,
+                    wire_event,
                     envelope,
-                    event_id=envelope["alertId"],
+                    event_id=envelope.get("alertId"),
                 )
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -387,4 +812,51 @@ async def mobile_acknowledge_arrival(
     return ArrivalAcknowledgeResponse(
         status="acknowledged" if mutation.changed else "already_acknowledged",
         acknowledged_at=mutation.scoped.session.acknowledged_at,
+    )
+
+
+@router.post(
+    "/api/mobile/arrivals/{arrival_id}/ack-end-warning",
+    response_model=EndWarningAckResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def mobile_ack_end_warning(
+    arrival_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    _user: User = Depends(get_current_mobile_user),
+    db: Session = Depends(get_db),
+) -> EndWarningAckResponse:
+    """Acknowledge a booking-end warning alert for a tenant-owned arrival session and
+    broadcast a ``silence`` event to all connected mobile/browser clients.
+    """
+    row = (
+        db.query(SmsArrivalSession, Booking)
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .filter(
+            SmsArrivalSession.id == arrival_id,
+            Booking.tenant_id == tenant.id,
+        )
+        .first()
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session not found.",
+        )
+
+    session_row, booking = row
+    now = datetime.now(timezone.utc)
+    arrival_event_broker.publish_tenant_event(
+        tenant.id,
+        "booking_end_warning_acked",
+        {
+            "arrival_session_id": session_row.id,
+            "booking_id": booking.id,
+            "targetAlertId": f"end_warning:{session_row.id}",
+        },
+    )
+    return EndWarningAckResponse(
+        status="acknowledged",
+        arrival_id=session_row.id,
+        acknowledged_at=now,
     )

@@ -51,6 +51,11 @@ services:
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://signoz-otel-collector:4318}
       - CURATOR_WORKER_ENABLED=false
       - MMS_MEDIA_DIR=/app/data/mms_media
+      - WEBRTC_STUN_URLS=${WEBRTC_STUN_URLS:-}
+      - WEBRTC_TURN_URLS=${WEBRTC_TURN_URLS:-}
+      - WEBRTC_TURN_USERNAME=${WEBRTC_TURN_USERNAME:-}
+      - WEBRTC_TURN_PASSWORD=${WEBRTC_TURN_PASSWORD:-}
+      - WEBRTC_FORCE_RELAY=${WEBRTC_FORCE_RELAY:-false}
     volumes:
       - mms_media_data:/app/data/mms_media
     networks:

@@ -63,7 +63,8 @@ flowchart TD
 ### Key Files (13 Python modules + `transports/`)
 - [ai_orchestrator.py](file:///F:/Projects/fastapi_bookings/app/services/sms/ai_orchestrator.py): Burst turn aggregation, account-safe prompt composition, review/autopilot gating, and fail-closed `needs-review` / `SmsAiJob.status="FAILED"` handling on LLM errors.
 - [arrival_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_service.py): Self-service lobby arrival token creation, arrival check-in, Arrival v2 chat messaging (`arrival_messages`), staff auto-pause takeover, anonymized WebRTC audio call signal persistence (`create_call_signal`, 100 KB cap), SSE broker event publication, repeating staff chime alerts (`process_repeated_arrival_alerts`), and continuous 60-second background runner (`start_arrival_alert_worker_loop`) wired into lifespan.
-- [arrival_event_broker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_event_broker.py): Thread-safe, loop-safe async pub/sub SSE broker partitioned by `tenant_id` (staff) and `arrival_session_id` (customer) with periodic keepalive formatting.
+- [arrival_event_broker.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_event_broker.py): Thread-safe, loop-safe async pub/sub SSE broker partitioned by `tenant_id` (staff/mobile) and `arrival_session_id` (customer), bridged across containers and Uvicorn workers over Redis Pub/Sub (`fb:arrival_events`) with origin-ID deduplication, periodic keepalive formatting, and lifecycle hooks in `app/main.py` `app_lifespan`.
+- [operational_settings_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/operational_settings_service.py): Lazy-created per-tenant `TenantOperationalSettings` management, 6-slot arrival quick replies with validated MMS image attachments, parking photo storage, `build_webrtc_ice_servers` (`WEBRTC_*` + `ARRIVAL_WEBRTC_ICE_SERVERS_JSON` fallback), write-only TURN credential redaction (`has_webrtc_turn_password`), `redact_phone_numbers` / `sanitize_mobile_payload`, voice-trigger deterrence settings, and centralized blocked-contacts merge + audit-preserving unblock.
 - [arrival_concierge_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/arrival_concierge_service.py): Fail-closed OpenAI Waiting Concierge for Arrival v2 customer chat (raises `ConciergeUnavailableError` -> HTTP `503` when `OPENAI_API_KEY` is missing or upstream fails; never substitutes synthetic fallback prose).
 - [booking_facade.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_facade.py): Existing booking-domain adapter; it is not called by the local fallback in this integration slice.
 - [booking_notification_service.py](file:///F:/Projects/fastapi_bookings/app/services/sms/booking_notification_service.py): Transactional opt-in booking confirmation SMS (`enqueue_booking_confirmation_sms`) and ~30s throttled scheduled booking reminder worker (`process_due_booking_reminders`) with deterministic `SmsAccount` selection, `NotificationLog.dedupe_key` idempotency, reschedule reset, lead-time guard, quiet-hours deferral, and `STOP` opt-out enforcement.
@@ -97,15 +98,21 @@ CLICKSEND_API_KEY=key_abcdef123456
 # OpenAI Assistant
 OPENAI_API_KEY=sk-proj-...
 
-# Outbox Worker Configuration & MMS Media Storage
+# Outbox Worker Configuration, MMS Media Storage & Arrival WebRTC
 OUTBOX_POLL_INTERVAL=5.0
 OUTBOX_LEASE_SECONDS=120
 OUTBOX_BATCH_SIZE=20
 MMS_MEDIA_DIR=/app/data/mms_media
+WEBRTC_STUN_URLS=
+WEBRTC_TURN_URLS=
+WEBRTC_TURN_USERNAME=
+WEBRTC_TURN_PASSWORD=
+WEBRTC_FORCE_RELAY=false
 ```
 
 ### Models & Schema Dependencies
-Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/) and [app/models/notification.py](file:///F:/Projects/fastapi_bookings/app/models/notification.py) (latest Port 1B migration `f2c6d8e0a743`):
+Uses tables defined in [app/models/sms_*.py](file:///F:/Projects/fastapi_bookings/app/models/), [app/models/operational_settings.py](file:///F:/Projects/fastapi_bookings/app/models/operational_settings.py), and [app/models/notification.py](file:///F:/Projects/fastapi_bookings/app/models/notification.py) (latest Port 2A migration `a3d7e9f1b854`):
+- `tenant_operational_settings`: Per-tenant Arrivals v2 windows, guest instructions & parking image, 6 quick reply slots, WebRTC STUN/TURN overrides (redacted password), mobile SMS triggers, voice-trigger deterrence settings, browser alarm preferences, and monotonic `config_version`.
 - `sms_accounts`: Gateway credentials, transport type, prompt profiles, AI mode (`off`, `draft`, `autopilot`), `autoresponder_cooldown_days`, `autoresponder_delay_seconds`, `ai_debounce_min_seconds`, `ai_debounce_max_seconds`, and `restrict_au_mobile_only`.
 - `sms_conversations`: Thread state, customer phone number, active client link, `unread_count`, `state`, and `deleted_at` (soft-delete with auto-reopen on new inbound SMS).
 - `sms_messages`: Individual SMS/MMS messages with direction, status, `customer_turn_ref`, and lightweight disk-backed `ai_metadata["attachments"]`.
@@ -312,6 +319,9 @@ python -m pytest tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/tes
 
 # 10. Test Phase 3D Bulk SMS Campaigns & Per-Account STOP Opt-Out
 .\.venv\Scripts\python.exe -m pytest tests/test_bulk_sms_campaigns.py -v
+
+# 11. Test Port 2A Operational Settings, Mobile Wire Contract & Redis SSE Fan-Out
+.\.venv\Scripts\python.exe -m pytest tests/test_mobile_app.py tests/test_operational_settings.py tests/test_sms_arrivals.py -v
 ```
 
 ---

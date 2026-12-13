@@ -159,6 +159,7 @@ from .api.routers import (
     admin_support_tickets,
     short_links,
     mobile_app,
+    operational_settings,
 )
 from .services.business_assistant.gpt_live.router import router as gpt_live_router
 from .api.routers.voice import router as voice_router
@@ -213,6 +214,13 @@ async def app_lifespan(app: FastAPI):
             sentinel_scheduler.start()
         except Exception as exc:
             logging.getLogger(__name__).warning("Failed starting sentinel scheduler: %s", exc)
+
+        try:
+            from .services.sms.arrival_event_broker import arrival_event_broker
+            await arrival_event_broker.start_redis_subscriber()
+            logging.getLogger(__name__).info("ArrivalEventBroker Redis Pub/Sub subscriber started")
+        except Exception as exc:
+            logging.getLogger(__name__).error("Failed starting ArrivalEventBroker Redis subscriber: %s", exc)
 
         try:
             from .services.sms.arrival_service import start_arrival_alert_worker_loop
@@ -294,6 +302,12 @@ async def app_lifespan(app: FastAPI):
         logging.getLogger(__name__).warning("Failed initializing Codex Control Centre")
 
     yield
+
+    try:
+        from .services.sms.arrival_event_broker import arrival_event_broker
+        await arrival_event_broker.stop_redis_subscriber()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("ArrivalEventBroker subscriber shutdown error: %s", exc)
 
     if arrival_alert_stop_event and arrival_alert_worker_task:
         try:
@@ -654,6 +668,7 @@ app.include_router(support_tickets.router)
 app.include_router(admin_support_tickets.router)
 app.include_router(short_links.router)
 app.include_router(mobile_app.router)
+app.include_router(operational_settings.router)
 
 # Codex Control Centre Admin Routers
 app.include_router(

@@ -15,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { OperationalSettingsPanel } from "./operational-settings-panel";
 
 export default function SmsSettingsTab() {
   const navigate = useNavigate();
@@ -239,6 +240,9 @@ export default function SmsSettingsTab() {
           </Card>
         </div>
       </div>
+
+      {/* 3. Tenant Operational Settings, Arrivals v2, Quick Replies, Alarm & Blocked Contacts */}
+      <OperationalSettingsPanel />
     </div>
   );
 }

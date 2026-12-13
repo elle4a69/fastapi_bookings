@@ -3,6 +3,7 @@ import { Outlet, useLocation } from "react-router-dom"
 
 import { AppHeader } from "@/components/app-header"
 import { AppSidebar } from "@/components/app-sidebar"
+import { GlobalOperationalAlarm } from "@/components/global-operational-alarm"
 import { SupportButton } from "@/components/support-button"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -55,6 +56,7 @@ export function AdminLayout() {
               </div>
             </SidebarInset>
             <SupportButton />
+            <GlobalOperationalAlarm />
             <FieldPointerOverlay />
             <AgentSidebar />
             <GhostCursor />

@@ -30,8 +30,9 @@ frontend/src/pages/admin/sms/
 ├── inbox.tsx                   # 3-pane SMS triage workspace, timeline stream, context & notes panel
 ├── operations-state.ts         # Pure inbox filter and ordering rules
 ├── operations-state.test.ts    # Regression tests for operations list state
+├── operational-settings-panel.tsx # Tenant Operational Settings panel (Arrivals v2, 6 quick replies + photo upload, WebRTC TURN, voice trigger, browser alarm & blocked contacts)
 ├── quick-tools-sheet.tsx       # Quick tools bottom sheet with 5 programmable macros & calendar slot picker
-├── settings.tsx                # Knowledge base RAG configuration, curator proposals & AI settings
+├── settings.tsx                # Assistant Studio bridge + embedded OperationalSettingsPanel
 ├── simulator.tsx               # Synthetic conversation runner & multi-turn scenario tests
 └── triage-tab.tsx              # AI draft approval, rejection & modification interface
 ```
@@ -73,7 +74,7 @@ frontend/src/pages/admin/sms/
   - **Behavioral Settings Preview**: Readout comparing current active calibration vs prior applied profile across the 8 style dimensions.
   - **Save & Reset Actions**: Consumes `GET /api/admin/sms/bootcamp/settings` and `PUT /api/admin/sms/bootcamp/settings` with sandboxed fallback.
   - **Partial Profile Safety**: API and local-storage settings are normalized against `DEFAULT_STYLE_PROFILE`; missing persona traits render as safe defaults rather than crashing the preview.
-- **Assistant Studio Governance Bridge ([`settings.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/settings.tsx))**: Seamless guidance banner and deep-link bridge directing operators to canonical **Assistant Studio** (`/admin/assistant-studio`) for 10-tier prompt policy, knowledge review & curation, few-shot style library, variables & tool catalog, and safety evaluation. Eliminates disconnected, duplicate prompt/RAG controls in the operational messaging center.
+- **Assistant Studio Governance Bridge & Operational Settings ([`settings.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/settings.tsx), [`operational-settings-panel.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/operational-settings-panel.tsx))**: Seamless guidance banner and deep-link bridge directing operators to canonical **Assistant Studio** (`/admin/assistant-studio`) alongside the embedded `<OperationalSettingsPanel />` for Arrivals v2 check-in windows, instructions, parking photo & 6 quick-reply photo uploads (`authenticatedAdminFetch`), WebRTC STUN/TURN configuration (write-only password), mobile voice-deterrence triggers, live Web Audio browser alarm controls (`frontend/src/lib/incoming-message-alarm.ts` + `<GlobalOperationalAlarm />` mounted once in `admin-layout.tsx` over header-authenticated SSE), and centralized blocked contacts with audit-preserving unblock.
 - **Scenario Simulator ([`simulator.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/simulator.tsx))**: Dedicated test bench for synthetic webhook turns and scenario fixtures. Scenario creation is deliberately absent from the live inbox.
 - **Coding Worker Status ([`agent-console-tab.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/sms/agent-console-tab.tsx))**: Displays an unavailable state only. It does not show fabricated logs, accept commands, or report coding-worker execution until a separately approved isolated worker and ticket handoff exist. Legacy console tab has been cleanly removed from the active SMS tabs list.
 
@@ -114,6 +115,8 @@ frontend/src/pages/admin/sms/
 - `POST /api/admin/sms/arrivals/{id}/call/signal`: Persists and relays anonymized staff WebRTC audio signaling frames (100 KB cap).
 - `GET /api/admin/push/vapid-public-key`, `POST /api/admin/push/subscribe`, `DELETE /api/admin/push/subscribe`, `POST /api/admin/push/test`: Authenticated VAPID Web Push subscription and self-test endpoints (fail-closed `503` when VAPID keys are unset).
 - `GET /api/public/arrival/session`, `POST /api/public/arrival/arrive`, `GET /api/public/arrival/messages`, `POST /api/public/arrival/messages`, `GET /api/public/arrival/events`, `POST /api/public/arrival/call/signal`: Capability-authenticated (`X-Arrival-Token` header) public Arrival v2 customer endpoints.
+- `GET /api/admin/operational-settings`, `PUT /api/admin/operational-settings`, `POST/GET/DELETE /api/admin/operational-settings/quick-replies/{slot}/image`, `POST/GET/DELETE /api/admin/operational-settings/parking-image`, `GET/DELETE /api/admin/operational-settings/blocked-contacts`: Tenant-scoped operational settings, quick-reply & parking media, and centralized blocked-contacts management.
+- `GET /api/mobile/events`, `GET /api/mobile/app-config`, `GET/PUT /api/mobile/voice-trigger-settings`, `POST /api/mobile/arrivals/{id}/acknowledge`, `POST /api/mobile/arrivals/{id}/ack-end-warning`: Header-authenticated SSE stream (`DeclarativeAlertEnvelope.kt` wire format + initial `snapshot` frame) consumed by both `<GlobalOperationalAlarm />` and the Android companion app.
 - `GET /api/admin/sms/conversations/quick-tools`: Fetches the 5 programmable macro slots (0-4) for the active tenant/operator.
 - `POST /api/admin/sms/conversations/quick-tools`: Saves or updates an individual macro slot (`{ slot_index, label, content }`).
 - `GET /api/admin/sms/knowledge/proposals`: Lists pending knowledge proposals awaiting human curator review.

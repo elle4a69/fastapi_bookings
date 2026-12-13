@@ -94,6 +94,7 @@ from .sms_quick_tool import SmsQuickTool
 from .sms_booking_proposal import SmsBookingProposal
 from .bulk_sms import SmsOptOut, BulkSmsCampaign, BulkSmsRecipient
 from .short_link import ShortLink
+from .operational_settings import TenantOperationalSettings
 
 # Curated Memory model
 from .curated_memory import CuratedMemory, KnowledgeProposal
@@ -297,6 +298,7 @@ __all__ = [
     "AppointmentWorkflowCase",
     "AppointmentWorkflowEvent",
     "ShortLink",
+    "TenantOperationalSettings",
 ]
 
 
