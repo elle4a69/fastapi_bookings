@@ -14,7 +14,7 @@ The Assistant Studio owns:
   2. *Prompt Composer*: Visual multi-layer editor backed by `GET` and `PUT` `/api/admin/assistant-studio/policy` persisting `tenant_policy` directly to `Tenant.assistant_policy`, provider overlay to `SmsPromptProfile`, and training notes / Style Lab priors to `SmsBootcampSettings`.
   3. *Simulator Sandbox*: Conversational simulation turns backed by `POST /api/admin/assistant-studio/simulate`, executing `RuntimeContext`, `PromptPolicyAssembler`, and `AssistantToolEngine` against live database tables.
   4. *Example Library*: Live CRUD operations on `MessageStyleExample` via `GET`, `POST`, `PUT`, `DELETE` `/api/admin/assistant-studio/examples`. Platform seeds (`tenant_id === null`) are locked system-wide with read-only badges and disabled mutation controls. Tenant-owned examples support full edit, active toggle, and deletion.
-  5. *Knowledge Review & Curator*: Human-in-the-loop review queue backed by `GET /api/admin/assistant-studio/curator/proposals` and `POST /api/admin/assistant-studio/curator/proposals/{id}/curate`.
+  5. *Knowledge Review & Curator*: Human-in-the-loop review queue, real OpenAI 1536-dim embedding status & backfill, inline proposal editing & AI redraft, bulk approval, historical SMS pair mining modal, 11-check Knowledge Integrity Audit with 409 stale-revision protection, and tenant-scoped Knowledge Files (CRUD, search, line purge, 2 MiB cap).
   6. *Import Centre*: Dataset import via `POST /api/admin/assistant-studio/import` calling `import_approved_style_examples` with cryptographic SHA-256 validation.
   7. *Variables & Tools*: Live variable registry resolution (`GET /api/admin/assistant-studio/variables`) and server-enforced tool schemas (`GET /api/admin/assistant-studio/tools`).
   8. *Evaluation & Safety*: Live benchmark suite execution via `POST /api/admin/assistant-studio/evaluate` verifying 6 safety, availability, travel radius, and multi-tenant invariants.
@@ -78,7 +78,20 @@ This module deliberately avoids direct SQL execution by LLM models, exposure of 
 | `PUT` | `/api/admin/assistant-studio/examples/{id}` | Update existing style example (forbids mutating platform seeds `tenant_id === null`) |
 | `DELETE` | `/api/admin/assistant-studio/examples/{id}` | Delete style example from database (forbids deleting platform seeds `tenant_id === null`) |
 | `GET` | `/api/admin/assistant-studio/curator/proposals` | List pending/reviewed knowledge proposals for tenant |
-| `POST` | `/api/admin/assistant-studio/curator/proposals/{id}/curate` | Promote factual proposals to `CuratedMemory`, procedural style to `MessageStyleExample`, or quarantine/reject |
+| `POST` | `/api/admin/assistant-studio/curator/proposals/{id}/curate` | Promote factual proposals to `CuratedMemory` (with optional inline `edited_user_query`/`edited_response` and real embeddings), procedural style to `MessageStyleExample`, or quarantine/reject |
+| `PATCH` | `/api/admin/assistant-studio/curator/proposals/{id}` | Edit pending proposal in place with collision-safe fingerprint update |
+| `POST` | `/api/admin/assistant-studio/curator/proposals/{id}/redraft` | AI-redraft pending proposal (fail-closed `503` if OpenAI unconfigured) |
+| `POST` | `/api/admin/assistant-studio/curator/proposals/redraft-pending` | Batch AI-redraft pending proposals in scope |
+| `POST` | `/api/admin/assistant-studio/curator/proposals/approve-pending` | Bulk-approve pending proposals through full safety & embedding pipeline |
+| `POST` | `/api/admin/assistant-studio/curator/proposals/approve-selected` | Bulk-approve explicitly selected tenant-scoped proposal IDs |
+| `GET` | `/api/admin/assistant-studio/curator/embeddings/status` | Live pgvector embedding coverage metrics & configured model |
+| `POST` | `/api/admin/assistant-studio/curator/embeddings/backfill` | Backfill 1536-dim OpenAI embeddings (fail-closed `503` if unconfigured) |
+| `POST` | `/api/admin/assistant-studio/curator/learnings/sms-pair-preview` | Read-only PII/dynamic-filtered preview of historical SMS Q&A pairs |
+| `POST` | `/api/admin/assistant-studio/curator/learnings/sms-pair-import` | Import selected SMS pair candidates as deduped pending proposals |
+| `POST` | `/api/admin/assistant-studio/curator/integrity/run` | Execute 11-check Knowledge Integrity Audit + optional AI owner questions |
+| `GET` | `/api/admin/assistant-studio/curator/integrity/issues` | List persisted `KnowledgeAuditIssue` findings |
+| `POST` | `/api/admin/assistant-studio/curator/integrity/issues/{id}/resolve` | Resolve issue with optimistic `409 Conflict` revision guard |
+| `GET/POST/PUT/DELETE` | `/api/admin/assistant-studio/curator/knowledge-files` | Tenant-scoped UTF-8 text asset CRUD + `/search` and `/purge` (2 MiB cap) |
 | `POST` | `/api/admin/assistant-studio/import` | Execute SHA-256 verified asset importer into `MessageStyleExample` |
 | `GET` | `/api/admin/assistant-studio/variables` | Return registered variables with live resolved values |
 | `GET` | `/api/admin/assistant-studio/tools` | Return 5 server-enforced live tool definitions |

@@ -30,11 +30,14 @@ retrievable as factual authority.
 ## Setup, Configuration & Dependencies
 
 The service uses SQLAlchemy asynchronous sessions and `pgvector`-compatible
-embeddings. The embedding pipeline generates 1536-dimensional semantic vectors
-in the shared latent space (`OPENAI_EMBEDDING_MODEL`, defaulting to
-`text-embedding-3-small`) after local PII scrubbing. For test and offline
-environments without network connectivity or API credentials, it gracefully
-falls back to deterministic unit vectors.
+embeddings. `compute_embedding()` delegates to `app/services/knowledge/embeddings.py`
+(`embed_text_async`) using `OPENAI_EMBEDDING_MODEL` (defaulting to
+`text-embedding-3-small`, 1536 dimensions) after local PII scrubbing.
+When `OPENAI_API_KEY` is unset (local SQLite development/tests), `compute_embedding()`
+honestly returns `None` (leaving `embedding` as `NULL`, surfaced in
+`GET /embeddings/status` and backfillable via `POST /embeddings/backfill`) instead of
+generating random Gaussian noise. When `OPENAI_API_KEY` is configured, upstream or
+dimension errors fail closed (`EmbeddingUpstreamError`).
 
 PostgreSQL stores 1536-dimensional vectors using the native `vector` extension
 indexed via an approximate nearest neighbor HNSW cosine distance index

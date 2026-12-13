@@ -212,11 +212,11 @@ class BoundedKnowledgeRetriever:
         # Safety & Scope checks
         if norm_query.tenant_id <= 0:
             logger.warning("Invalid tenant_id in RetrievalQuery: %s", norm_query.tenant_id)
-            return RetrievalResult(metadata={"error": "invalid_tenant_id", "cache_hit": False})
+            return RetrievalResult(metadata={"error": "invalid_tenant_id", "cache_hit": False, "embedding_used": False})
 
         if is_system_safety_violation(norm_query.query):
             logger.warning("Safety violation detected in knowledge query: %s", norm_query.query)
-            return RetrievalResult(metadata={"safety_violation": True, "cache_hit": False})
+            return RetrievalResult(metadata={"safety_violation": True, "cache_hit": False, "embedding_used": False})
 
         # Execute primary PostgreSQL pgvector bounded retrieval across all 3 channels
         rollout_mode = "pgvector_primary"
@@ -255,6 +255,7 @@ class BoundedKnowledgeRetriever:
                 "epoch": epoch,
                 "group_ids": group_ids,
                 "cache_hit": False,
+                "embedding_used": norm_query.embedding is not None,
                 "facts_count": len(fact_items),
                 "behaviour_count": len(behaviour_items),
                 "examples_count": len(example_items),

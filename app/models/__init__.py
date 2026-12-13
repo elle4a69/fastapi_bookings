@@ -107,6 +107,7 @@ from .operational_settings import TenantOperationalSettings
 
 # Curated Memory model
 from .curated_memory import CuratedMemory, KnowledgeProposal
+from .knowledge_curator_assets import KnowledgeFile, KnowledgeAuditIssue
 
 # Knowledge Graph Projection model
 from .knowledge_projection import KnowledgeGraphProjection
@@ -252,6 +253,8 @@ __all__ = [
     "BulkSmsRecipient",
     "CuratedMemory",
     "KnowledgeProposal",
+    "KnowledgeFile",
+    "KnowledgeAuditIssue",
     "KnowledgeGraphProjection",
     "TenantWebsite",
     "init_website_tables",

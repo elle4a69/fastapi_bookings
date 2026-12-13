@@ -7,6 +7,7 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.config import settings
 from app.db.database import Base
 from app.models import Provider, Tenant, User
 from app.models.audit import AuditLog
@@ -23,7 +24,8 @@ from app.services.curation.retrieval import retrieve_durable_knowledge
 
 
 @pytest_asyncio.fixture
-async def curator_db():
+async def curator_db(monkeypatch):
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -157,6 +159,7 @@ async def test_owner_acceptance_creates_reviewed_memory_and_audit(curator_db):
     assert memory.tenant_id == tenant.id
     assert memory.authority == "owner_verified"
     assert memory.status == "active"
+    assert memory.embedding is None  # Honest NULL when OPENAI_API_KEY is unset
     audit_actions = set((await session.execute(select(AuditLog.action))).scalars().all())
     assert "knowledge_proposal_created" in audit_actions
     assert "knowledge_proposal_accepted" in audit_actions

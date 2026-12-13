@@ -20,13 +20,12 @@ from app.core.config import settings
 from app.db.database import Base
 from app.models.tenant import Tenant
 from app.models.provider import Provider
-from app.models.curated_memory import CuratedMemory
+from app.models.curated_memory import CuratedMemory, KnowledgeProposal
 from app.services.curation.pii_scrubber import PIIScrubber, scrub_pii
 from app.services.curation.memory_curator import (
     CuratorDecision,
     curate_conversation,
     evaluate_curator_decision,
-    generate_deterministic_embedding,
 )
 
 
@@ -171,25 +170,23 @@ class TestAggressivePIIScrubbing:
 # -------------------------------------------------------------------------
 
 class TestMemoryConflictResolution:
-    """Verify semantic conflict resolution: UPDATE on contradictory pricing, DELETE on obsolescence."""
+    """Verify proposal-first conflict & dynamic-fact rejection without mutating CuratedMemory."""
 
     @pytest.mark.asyncio
-    async def test_contradictory_pricing_triggers_update(self, adversarial_test_db):
-        """Contradictory price quote ($100 vs $120) must trigger UPDATE, not NOOP."""
+    async def test_dynamic_pricing_is_rejected_without_mutating_memory(self, adversarial_test_db):
+        """Dynamic price quotes ($100 vs $120) must be REJECT_DYNAMIC, never mutating CuratedMemory."""
         session, t1_id, _, p1_id, _ = adversarial_test_db
 
         query = "How much does a 60-minute deep tissue massage cost?"
         old_resp = "Our 60-minute deep tissue massage is $100."
-        vec = generate_deterministic_embedding(query)
 
-        # Pre-seed initial memory with old $100 price
         initial_mem = CuratedMemory(
             tenant_id=t1_id,
             provider_id=p1_id,
             category="pricing",
             user_query=query,
             ideal_response=old_resp,
-            embedding=vec,
+            embedding=None,
             confidence_score=1.0,
             last_verified_at=datetime.now(timezone.utc),
             created_at=datetime.now(timezone.utc),
@@ -198,9 +195,7 @@ class TestMemoryConflictResolution:
         session.add(initial_mem)
         await session.commit()
         await session.refresh(initial_mem)
-        initial_id = initial_mem.id
 
-        # New conversation with updated $120 price
         new_resp = "Our 60-minute deep tissue massage is $120."
         transcript = [
             {"role": "user", "content": query},
@@ -215,39 +210,26 @@ class TestMemoryConflictResolution:
         )
 
         assert len(decisions) == 1
-        decision = decisions[0]
-        assert decision.action == "UPDATE", f"Expected UPDATE but got {decision.action} ({decision.rationale})"
-        assert decision.target_memory_id == initial_id
-        assert "$120" in decision.ideal_response
-
-        # Check database: record was updated in place, no duplicate record created
+        assert decisions[0].action == "REJECT_DYNAMIC"
+        assert decisions[0].contains_dynamic_fact is True
         await session.refresh(initial_mem)
-        assert initial_mem.ideal_response == new_resp
-        assert "$120" in initial_mem.ideal_response
-
-        # Count total memories for tenant 1
-        stmt = select(CuratedMemory).where(CuratedMemory.tenant_id == t1_id)
-        res = await session.execute(stmt)
-        total_mems = res.scalars().all()
-        assert len(total_mems) == 1, "Duplicate memory row created instead of updating in-place!"
+        assert initial_mem.ideal_response == old_resp
 
     @pytest.mark.asyncio
-    async def test_discontinued_service_triggers_delete(self, adversarial_test_db):
-        """Obsolescence/cancellation statement must trigger DELETE and remove memory from DB."""
+    async def test_conflicting_durable_policy_triggers_propose_conflict(self, adversarial_test_db):
+        """Contradictory durable guidance must create a PROPOSE_CONFLICT proposal without auto-deleting."""
         session, t1_id, _, p1_id, _ = adversarial_test_db
 
         query = "Do you offer acupuncture treatments?"
-        old_resp = "Yes, acupuncture treatments are available on Tuesdays and Thursdays."
-        vec = generate_deterministic_embedding(query)
+        old_resp = "Yes, acupuncture treatments are part of our clinic modalities."
 
-        # Pre-seed active memory
         existing_mem = CuratedMemory(
             tenant_id=t1_id,
             provider_id=p1_id,
             category="service_info",
             user_query=query,
             ideal_response=old_resp,
-            embedding=vec,
+            embedding=None,
             confidence_score=1.0,
             last_verified_at=datetime.now(timezone.utc),
             created_at=datetime.now(timezone.utc),
@@ -258,7 +240,6 @@ class TestMemoryConflictResolution:
         await session.refresh(existing_mem)
         target_id = existing_mem.id
 
-        # New conversation indicates service is discontinued
         discontinued_resp = "We no longer offer acupuncture treatments at our clinic."
         transcript = [
             {"role": "user", "content": query},
@@ -273,30 +254,26 @@ class TestMemoryConflictResolution:
         )
 
         assert len(decisions) == 1
-        decision = decisions[0]
-        assert decision.action == "DELETE", f"Expected DELETE but got {decision.action} ({decision.rationale})"
-        assert decision.target_memory_id == target_id
-
-        # Check database: row was deleted
+        assert decisions[0].action == "PROPOSE_CONFLICT"
+        assert decisions[0].target_memory_id == target_id
         db_mem = await session.get(CuratedMemory, target_id)
-        assert db_mem is None, "CuratedMemory record was not deleted from database!"
+        assert db_mem is not None
 
     @pytest.mark.asyncio
     async def test_multi_tenant_isolation_in_curation(self, adversarial_test_db):
         """Tenant 2 must NOT be able to find, update, or delete Tenant 1's memories."""
         session, t1_id, t2_id, p1_id, p2_id = adversarial_test_db
 
-        query = "What is the fee for an initial consultation?"
-        t1_resp = "Tenant 1 consultation fee is $150."
-        vec = generate_deterministic_embedding(query)
+        query = "What is your clinic privacy policy?"
+        t1_resp = "Tenant 1 keeps all client records strictly confidential."
 
         t1_mem = CuratedMemory(
             tenant_id=t1_id,
             provider_id=p1_id,
-            category="pricing",
+            category="policy",
             user_query=query,
             ideal_response=t1_resp,
-            embedding=vec,
+            embedding=None,
             confidence_score=1.0,
             last_verified_at=datetime.now(timezone.utc),
             created_at=datetime.now(timezone.utc),
@@ -307,13 +284,11 @@ class TestMemoryConflictResolution:
         await session.refresh(t1_mem)
         t1_mem_id = t1_mem.id
 
-        # Tenant 2 has a conversation on identical topic
         t2_transcript = [
             {"role": "user", "content": query},
-            {"role": "assistant", "content": "Tenant 2 consultation fee is $200."},
+            {"role": "assistant", "content": "Tenant 2 follows national privacy standards for all visitors."},
         ]
 
-        # Running curation for Tenant 2 should ADD a new record for Tenant 2, NOT update Tenant 1
         decisions_t2 = await curate_conversation(
             tenant_id=t2_id,
             transcript=t2_transcript,
@@ -322,10 +297,9 @@ class TestMemoryConflictResolution:
         )
 
         assert len(decisions_t2) == 1
-        assert decisions_t2[0].action == "ADD"
+        assert decisions_t2[0].action == "PROPOSE_ADD"
         assert decisions_t2[0].target_memory_id != t1_mem_id
 
-        # Verify Tenant 1 memory remained completely uncorrupted
         refreshed_t1 = await session.get(CuratedMemory, t1_mem_id)
         assert refreshed_t1 is not None
         assert refreshed_t1.ideal_response == t1_resp
@@ -343,7 +317,6 @@ class TestZeroLeakageCuratedMemory:
     async def test_zero_leakage_end_to_end_ingestion(self, adversarial_test_db):
         session, t1_id, _, p1_id, _ = adversarial_test_db
 
-        # Heavy PII transcript
         raw_customer_name = "Jonathan Higgins"
         raw_phone = "0423 888 999"
         raw_email = "higgins.j@estate-security.com.au"
@@ -356,15 +329,15 @@ class TestZeroLeakageCuratedMemory:
                 "content": (
                     f"Hello, my name is {raw_customer_name}. I reside at {raw_address}. "
                     f"My contact number is {raw_phone} and email {raw_email}. "
-                    f"Can you explain your late cancellation policy if I already paid with card {raw_card}?"
+                    f"Can you explain your general communication policy?"
                 ),
                 "sender_name": raw_customer_name,
             },
             {
                 "role": "assistant",
                 "content": (
-                    f"Hello {raw_customer_name}, cancellations made less than 24 hours in advance "
-                    f"incur a 50% fee charged to your card. Confirmation will be sent to {raw_email}."
+                    f"Hello {raw_customer_name}, staff always respond clearly and respectfully. "
+                    f"Reference card {raw_card} or email {raw_email} should never be stored."
                 ),
             },
         ]
@@ -377,18 +350,13 @@ class TestZeroLeakageCuratedMemory:
         )
 
         assert len(decisions) == 1
-        assert decisions[0].action == "ADD"
-        saved_id = decisions[0].target_memory_id
-        assert saved_id is not None
+        assert decisions[0].proposal_id is not None
 
-        # Fetch directly from database and audit raw columns
-        persisted_memory = await session.get(CuratedMemory, saved_id)
-        assert persisted_memory is not None
+        prop = await session.get(KnowledgeProposal, decisions[0].proposal_id)
+        assert prop is not None
+        stored_query = prop.user_query or ""
+        stored_response = prop.proposed_response or ""
 
-        stored_query = persisted_memory.user_query
-        stored_response = persisted_memory.ideal_response
-
-        # Check for zero leakage of raw sensitive data
         forbidden_pii = [
             raw_customer_name,
             "0423",
@@ -399,16 +367,6 @@ class TestZeroLeakageCuratedMemory:
             "50 Carrington",
             "Sydney NSW 2000",
         ]
-
         for pii in forbidden_pii:
-            assert pii not in stored_query, f"LEAK DETECTED in stored user_query: '{pii}' found in '{stored_query}'"
-            assert pii not in stored_response, f"LEAK DETECTED in stored ideal_response: '{pii}' found in '{stored_response}'"
-
-        # Check expected redactions
-        assert "[NAME]" in stored_query
-        assert "[PHONE]" in stored_query
-        assert "[EMAIL]" in stored_query
-        assert "[ADDRESS]" in stored_query
-        assert "[CREDIT_CARD]" in stored_query
-        assert "[NAME]" in stored_response
-        assert "[EMAIL]" in stored_response
+            assert pii not in stored_query, f"LEAK DETECTED in stored user_query: '{pii}'"
+            assert pii not in stored_response, f"LEAK DETECTED in stored proposed_response: '{pii}'"

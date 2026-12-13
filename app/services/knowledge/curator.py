@@ -20,6 +20,10 @@ from sqlalchemy.orm import Session
 from app.models.curated_memory import CuratedMemory, KnowledgeProposal
 from app.models.learning_event import LearningEvent, compute_text_diff
 from app.services.curation.pii_scrubber import scrub_pii
+from app.services.knowledge.embeddings import (
+    format_memory_embedding_text,
+    maybe_embed_text_sync,
+)
 from app.services.knowledge.gateway import knowledge_gateway
 from app.services.knowledge.classifier import (
     classify_curated_memory_candidate,
@@ -544,12 +548,22 @@ class UnifiedCurator:
                     rationale="Draft learning candidate rejected by the safety classifier",
                 )
 
-            # Material Edit: Record behavioural signal and increment evidence count
+            # Material Edit: Match pending style proposals by deterministic content fingerprint
+            # so distinct edits always create distinct pending proposals instead of being dropped.
+            norm_query = " ".join((clean_query or "").lower().split())
+            norm_human = " ".join((clean_human or "").lower().split())
+            style_fingerprint = hashlib.sha256(
+                f"style_signal:{event.tenant_id}:{event.provider_id}:{norm_query}:{norm_human}".encode("utf-8")
+            ).hexdigest()
+
             existing_proposal = (
                 self.get_scoped_proposals_query(
                     db, event.tenant_id, event.provider_id, status="pending"
                 )
-                .filter(KnowledgeProposal.category == "style")
+                .filter(
+                    KnowledgeProposal.category == "style",
+                    KnowledgeProposal.fingerprint == style_fingerprint,
+                )
                 .first()
             )
 
@@ -559,9 +573,6 @@ class UnifiedCurator:
                 evidence_count = existing_proposal.evidence_count
                 prop_id = existing_proposal.id
             else:
-                fingerprint = hashlib.sha256(
-                    f"style_signal:{event.tenant_id}:{event.provider_id}:{now.isoformat()}".encode()
-                ).hexdigest()
                 new_prop = KnowledgeProposal(
                     tenant_id=event.tenant_id,
                     provider_id=event.provider_id,
@@ -572,7 +583,7 @@ class UnifiedCurator:
                     authority="draft_edit_signal",
                     user_query=clean_query or None,
                     proposed_response=clean_human or None,
-                    fingerprint=fingerprint,
+                    fingerprint=style_fingerprint,
                     reason_code="material_draft_edit",
                     confidence_score=0.5,
                     contains_dynamic_fact=False,
@@ -727,12 +738,17 @@ class UnifiedCurator:
                 f"learning_event:{event.id};curator:2.0;conv:{event.conversation_id or ''}"
             )[:128]
 
+        memory_embedding = maybe_embed_text_sync(
+            format_memory_embedding_text(effective_query, effective_response, category)
+        )
+
         new_memory = CuratedMemory(
             tenant_id=event.tenant_id,
             provider_id=event.provider_id,
             category=category[:64],
             user_query=effective_query,
             ideal_response=effective_response,
+            embedding=memory_embedding,
             knowledge_kind=knowledge_kind,
             authority=authority,
             status="active",

@@ -8,13 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.db.database import Base
 from app.models.tenant import Tenant
 from app.models.provider import Provider
-from app.models.curated_memory import CuratedMemory
+from app.models.curated_memory import CuratedMemory, KnowledgeProposal
 from app.services.curation.memory_curator import (
     CuratorDecision,
+    compute_embedding,
     curate_conversation,
     extract_qa_candidates,
     is_valuable_qa,
-    generate_deterministic_embedding,
     compute_cosine_distance,
 )
 
@@ -109,27 +109,56 @@ def test_is_valuable_qa():
     ) is True
 
 
-def test_deterministic_embedding():
-    """Verify deterministic fallback produces a normalized 1536-dim vector."""
-    vec1 = generate_deterministic_embedding("What is the booking fee?")
-    vec2 = generate_deterministic_embedding("What is the booking fee?")
-    vec_diff = generate_deterministic_embedding("Something completely different")
+@pytest.mark.asyncio
+async def test_compute_embedding_honest_none_when_unconfigured(monkeypatch):
+    """Verify compute_embedding returns None honestly when OPENAI_API_KEY is unset (no Gaussian noise)."""
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
+    vec = await compute_embedding("What is the cancellation policy?")
+    assert vec is None
 
-    assert len(vec1) == 1536
-    assert vec1 == vec2  # Reproducible
-    assert vec1 != vec_diff
-
-    # Cosine distance to self should be ~0.0
-    dist_self = compute_cosine_distance(vec1, vec2)
-    assert dist_self < 1e-5
+    # Cosine distance sanity check on real normalized vectors
+    unit_a = [1.0] + [0.0] * 1535
+    unit_b = [0.0, 1.0] + [0.0] * 1534
+    assert compute_cosine_distance(unit_a, unit_a) < 1e-5
+    assert abs(compute_cosine_distance(unit_a, unit_b) - 1.0) < 1e-5
 
 
 @pytest.mark.asyncio
 async def test_curate_conversation_add_new_memory(async_test_db):
-    """Test curation pipeline ADD action for fresh domain knowledge with PII scrubbing."""
+    """Test proposal-first curation pipeline PROPOSE_ADD for durable guidance and PII rejection."""
     session, tenant_id, provider_id = async_test_db
 
-    transcript = [
+    # 1. Durable non-PII policy produces PROPOSE_ADD
+    durable_transcript = [
+        {
+            "role": "user",
+            "content": "What is your general communication policy?",
+        },
+        {
+            "role": "assistant",
+            "content": "Staff always communicate respectfully and explain next steps clearly.",
+        },
+    ]
+
+    decisions = await curate_conversation(
+        tenant_id=tenant_id,
+        transcript=durable_transcript,
+        db=session,
+        provider_id=provider_id,
+    )
+
+    assert len(decisions) == 1
+    decision = decisions[0]
+    assert decision.action == "PROPOSE_ADD"
+    assert decision.proposal_id is not None
+
+    prop = await session.get(KnowledgeProposal, decision.proposal_id)
+    assert prop is not None
+    assert prop.tenant_id == tenant_id
+    assert prop.status == "pending"
+
+    # 2. Transcript containing customer PII is scrubbed and rejected without retaining PII
+    pii_transcript = [
         {
             "role": "user",
             "content": "Hi, my name is Alice Cooper. What is your refund policy if I get sick?",
@@ -137,51 +166,38 @@ async def test_curate_conversation_add_new_memory(async_test_db):
         },
         {
             "role": "assistant",
-            "content": "Hi Alice, if you are sick with medical proof, you receive a 100% refund.",
+            "content": "Hi Alice, please contact reception to discuss options.",
         },
     ]
-
-    decisions = await curate_conversation(
+    pii_decisions = await curate_conversation(
         tenant_id=tenant_id,
-        transcript=transcript,
+        transcript=pii_transcript,
         db=session,
         provider_id=provider_id,
     )
-
-    assert len(decisions) == 1
-    decision = decisions[0]
-    assert decision.action == "ADD"
-    assert decision.category == "policy"
-    assert decision.target_memory_id is not None
-
-    # Verify memory was inserted in database
-    db_mem = await session.get(CuratedMemory, decision.target_memory_id)
-    assert db_mem is not None
-    assert db_mem.tenant_id == tenant_id
-    assert db_mem.category == "policy"
-    # Verify PII was scrubbed from both user_query and ideal_response
-    assert "Alice Cooper" not in db_mem.user_query
-    assert "[NAME]" in db_mem.user_query
-    assert "Alice" not in db_mem.ideal_response
-    assert "[NAME]" in db_mem.ideal_response
+    assert len(pii_decisions) == 1
+    assert pii_decisions[0].action == "REJECT_DYNAMIC"
+    pii_prop = await session.get(KnowledgeProposal, pii_decisions[0].proposal_id)
+    assert pii_prop is not None
+    assert pii_prop.user_query is None
+    assert pii_prop.proposed_response is None
 
 
 @pytest.mark.asyncio
-async def test_curate_conversation_noop_for_identical_memory(async_test_db):
-    """Test curation pipeline returns NOOP when knowledge already exists."""
+async def test_curate_conversation_duplicate_for_identical_memory(async_test_db):
+    """Test curation pipeline returns PROPOSE_DUPLICATE when durable knowledge already exists."""
     session, tenant_id, provider_id = async_test_db
 
-    query = "What is your parking situation?"
-    answer = "We offer free parking at the rear of the building on 10 High Street."
-    vec = generate_deterministic_embedding(query)
+    query = "What is your clinic communication policy?"
+    answer = "Staff respond respectfully and explain every next step clearly."
 
     existing = CuratedMemory(
         tenant_id=tenant_id,
         provider_id=provider_id,
-        category="location",
+        category="policy",
         user_query=query,
         ideal_response=answer,
-        embedding=vec,
+        embedding=None,
         confidence_score=1.0,
         last_verified_at=datetime.now(timezone.utc),
         created_at=datetime.now(timezone.utc),
@@ -204,26 +220,25 @@ async def test_curate_conversation_noop_for_identical_memory(async_test_db):
     )
 
     assert len(decisions) == 1
-    assert decisions[0].action == "NOOP"
+    assert decisions[0].action == "PROPOSE_DUPLICATE"
     assert decisions[0].target_memory_id == existing.id
 
 
 @pytest.mark.asyncio
-async def test_curate_conversation_update_existing_memory(async_test_db):
-    """Test curation pipeline updates existing memory when response details change."""
+async def test_curate_conversation_conflict_for_existing_memory(async_test_db):
+    """Test curation pipeline returns PROPOSE_CONFLICT when durable response details change."""
     session, tenant_id, provider_id = async_test_db
 
-    query = "What is the consultation pricing?"
-    initial_answer = "Standard consultation is $100 for 30 minutes."
-    vec = generate_deterministic_embedding(query)
+    query = "What is your clinic communication policy?"
+    initial_answer = "Staff respond respectfully during clinic hours."
 
     existing = CuratedMemory(
         tenant_id=tenant_id,
         provider_id=provider_id,
-        category="pricing",
+        category="policy",
         user_query=query,
         ideal_response=initial_answer,
-        embedding=vec,
+        embedding=None,
         confidence_score=1.0,
         last_verified_at=datetime.now(timezone.utc),
         created_at=datetime.now(timezone.utc),
@@ -233,7 +248,7 @@ async def test_curate_conversation_update_existing_memory(async_test_db):
     await session.commit()
     await session.refresh(existing)
 
-    updated_answer = "Effective immediately, standard consultation is $120 for 30 minutes."
+    updated_answer = "Staff always follow up with written summaries after every visit."
     transcript = [
         {"role": "user", "content": query},
         {"role": "assistant", "content": updated_answer},
@@ -248,24 +263,21 @@ async def test_curate_conversation_update_existing_memory(async_test_db):
 
     assert len(decisions) == 1
     decision = decisions[0]
-    assert decision.action == "UPDATE"
+    assert decision.action == "PROPOSE_CONFLICT"
     assert decision.target_memory_id == existing.id
-
-    # Verify database record updated
+    # CuratedMemory must NOT be mutated directly without review
     await session.refresh(existing)
-    assert existing.ideal_response == updated_answer
+    assert existing.ideal_response == initial_answer
 
 
 @pytest.mark.asyncio
 async def test_curate_conversation_empty_and_trivial(async_test_db):
-    """Test curation pipeline gracefully handles empty and trivial transcripts."""
+    """Test curation pipeline gracefully returns empty list for empty and trivial transcripts."""
     session, tenant_id, provider_id = async_test_db
 
-    # Empty
     res1 = await curate_conversation(tenant_id, [], session)
-    assert res1[0].action == "NOOP"
+    assert res1 == []
 
-    # Only greetings
     res2 = await curate_conversation(
         tenant_id,
         [
@@ -274,4 +286,4 @@ async def test_curate_conversation_empty_and_trivial(async_test_db):
         ],
         session,
     )
-    assert res2[0].action == "NOOP"
+    assert res2 == []

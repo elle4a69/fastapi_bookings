@@ -254,17 +254,34 @@ class AssistantRuntimeService:
                 logger.warning("Style example retrieval failed: %s", exc)
 
         # 3. Retrieve curated memory via knowledge gateway (Tier 7)
+        from ..knowledge.embeddings import (
+            EmbeddingUpstreamError,
+            embed_text_sync,
+            is_embeddings_configured,
+        )
         from ..knowledge.gateway import knowledge_gateway
         from ..knowledge.types import RetrievalQuery
 
         curated_memories: List[Any] = []
         if db and tenant_id and user_message:
+            bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
+            is_postgres = bind is not None and getattr(bind.dialect, "name", "") == "postgresql"
+            query_embedding: Optional[List[float]] = None
+            if is_postgres and is_embeddings_configured():
+                try:
+                    query_embedding = embed_text_sync(user_message)
+                except EmbeddingUpstreamError as exc:
+                    raise AssistantRuntimeUpstreamError(
+                        f"Semantic query embedding failed: {exc}"
+                    ) from exc
+
             try:
                 retrieval_res = knowledge_gateway.retrieve(
                     RetrievalQuery(
                         tenant_id=tenant_id,
                         provider_id=provider_id,
                         query=user_message,
+                        embedding=query_embedding,
                     ),
                     db=db,
                 )

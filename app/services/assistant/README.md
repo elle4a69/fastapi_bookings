@@ -54,6 +54,7 @@ Prompts are assembled in strict descending order of authority:
 ## 3. Setup, Configuration & Dependencies
 
 - **Database Models**: Integrates with `Tenant`, `Provider`, `Location`, `Service`, `CuratedMemory`, and `SmsBookingProposal`.
+- **Semantic Query Embeddings (Port 4A)**: On PostgreSQL with `OPENAI_API_KEY` configured, `AssistantRuntimeService.execute_turn` computes a 1536-dim query embedding via `app/services/knowledge/embeddings.py` (`embed_text_sync`, `OPENAI_EMBEDDING_MODEL`) and supplies `RetrievalQuery.embedding` to `knowledge_gateway.retrieve(...)`, failing closed (`AssistantRuntimeUpstreamError`) on upstream embedding failures.
 - **Domain Services**:
   - `app/services/booking/availability_service.py` (5-segment operational window availability calculation).
   - `app/services/booking/conversational_booking_service.py` (Stage 1 `propose_sms_booking` and Stage 2 atomic `confirm_sms_booking_proposal`).

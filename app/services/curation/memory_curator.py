@@ -12,12 +12,10 @@ import json
 import logging
 import math
 import os
-import random
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
-import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +29,11 @@ from ...models.user import User
 from .knowledge_policy import APPROVED_AUTHORITIES, classify_knowledge_safety
 from .pii_scrubber import scrub_pii
 from ...core.config import settings
+from app.services.knowledge.embeddings import (
+    embed_text_async,
+    format_memory_embedding_text,
+    is_embeddings_configured,
+)
 from app.services.knowledge.gateway import knowledge_gateway
 
 
@@ -149,71 +152,19 @@ def is_valuable_qa(user_query: str, assistant_response: str) -> bool:
     )
 
 
-def generate_deterministic_embedding(text: str, dim: int = 1536) -> list[float]:
-    """Generate a stable local embedding without disclosing text externally."""
+async def compute_embedding(text: str) -> Optional[list[float]]:
+    """Generate a 1536-dimensional semantic vector via OpenAI when configured.
 
-    seed = int(hashlib.sha256(text.encode("utf-8")).hexdigest(), 16) % (2**32)
-    rng = random.Random(seed)
-    vector = [rng.gauss(0.0, 1.0) for _ in range(dim)]
-    norm = math.sqrt(sum(value * value for value in vector))
-    return [value / norm for value in vector] if norm else [0.0] * dim
-
-
-async def compute_semantic_embedding(text: str) -> Optional[list[float]]:
-    """Generate 1536-dimensional semantic embedding via configured OpenAI API.
-
-    Returns None if OPENAI_API_KEY is absent or if external network call fails.
-    """
-    api_key = getattr(settings, "OPENAI_API_KEY", "")
-    if not api_key or not text.strip():
-        return None
-
-    url = "https://api.openai.com/v1/embeddings"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    model = getattr(settings, "OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-    payload = {
-        "model": model,
-        "input": text.strip(),
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-            embedding = data.get("data", [{}])[0].get("embedding")
-            if isinstance(embedding, list) and len(embedding) == 1536:
-                return [float(x) for x in embedding]
-    except Exception as exc:
-        logger.warning(
-            "External semantic embedding generation failed for text (%s): %s",
-            text[:30],
-            exc,
-        )
-
-    return None
-
-
-async def compute_embedding(text: str) -> list[float]:
-    """Generate 1536-dimensional semantic vector in shared latent space.
-
-    Scans and scrubs PII first. If OpenAI API credentials are configured,
-    calls the live semantic embedding pipeline (text-embedding-3-small).
-    For test/offline environments without credentials or network connectivity,
-    gracefully falls back to deterministic unit vectors.
+    Scrubs PII before sending text upstream.
+    - When OPENAI_API_KEY is unset (e.g. local SQLite dev/tests), returns None honestly
+      so unindexed rows remain visibly NULL and backfillable.
+    - When OPENAI_API_KEY is configured, calls ``embed_text_async`` and fails closed
+      on upstream/dimension errors (never substitutes random Gaussian noise).
     """
     clean_text = scrub_pii(text).strip()
-    if not clean_text:
-        return [0.0] * 1536
-
-    semantic_vector = await compute_semantic_embedding(clean_text)
-    if semantic_vector is not None:
-        return semantic_vector
-
-    return generate_deterministic_embedding(clean_text)
+    if not clean_text or not is_embeddings_configured():
+        return None
+    return await embed_text_async(clean_text)
 
 
 def compute_cosine_distance(left: list[float], right: list[float]) -> float:
@@ -255,7 +206,7 @@ def detect_category(query: str, response: str) -> str:
 async def find_candidate_memories(
     db: AsyncSession,
     tenant_id: int,
-    embedding: list[float],
+    embedding: Optional[list[float]],
     provider_id: Optional[int] = None,
     limit: int = 5,
 ) -> list[tuple[CuratedMemory, float]]:
@@ -297,7 +248,7 @@ async def find_candidate_memories(
     result = await db.execute(stmt)
     ranked: list[tuple[CuratedMemory, float]] = []
     for memory in result.scalars().all():
-        if memory.embedding is not None:
+        if embedding is not None and memory.embedding is not None:
             distance = compute_cosine_distance(embedding, list(memory.embedding))
         else:
             distance = 1.0
@@ -737,7 +688,13 @@ async def review_proposal(
                 category=proposal.category,
                 user_query=proposal.user_query,
                 ideal_response=proposal.proposed_response,
-                embedding=await compute_embedding(proposal.user_query),
+                embedding=await compute_embedding(
+                    format_memory_embedding_text(
+                        proposal.user_query,
+                        proposal.proposed_response,
+                        proposal.category,
+                    )
+                ),
                 confidence_score=max(0.9, proposal.confidence_score),
                 knowledge_kind=proposal.knowledge_kind,
                 authority="owner_verified" if verified_role == "owner" else "admin_verified",

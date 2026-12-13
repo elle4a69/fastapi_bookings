@@ -66,6 +66,11 @@ from ...services.knowledge.classifier import (
     classify_style_example,
     classify_text,
 )
+from ...services.knowledge.embeddings import (
+    EmbeddingUpstreamError,
+    format_memory_embedding_text,
+    maybe_embed_text_sync,
+)
 from ...services.knowledge.gateway import knowledge_gateway
 from ...services.sms.bootcamp import DEFAULT_STYLE_PROFILE
 from .assistant_studio_curator import router as curator_router
@@ -195,6 +200,8 @@ class CurateProposalRequest(BaseModel):
     action: Optional[str] = Field(None, description="'approved', 'accept', 'quarantined', or 'rejected'")
     decision: Optional[str] = Field(None, description="Alias for action ('accept', 'reject', 'quarantine')")
     notes: Optional[str] = None
+    edited_user_query: Optional[str] = None
+    edited_response: Optional[str] = None
 
 
 class ImportDatasetRequest(BaseModel):
@@ -965,6 +972,32 @@ def curate_proposal(
         )
     now = _utc_now()
 
+    def _set_proposal_status_collision_safe(target_status: str) -> None:
+        """Transition proposal.status without violating uq_knowledge_proposal_tenant_fingerprint_status."""
+        collision = (
+            db.query(KnowledgeProposal)
+            .filter(
+                KnowledgeProposal.tenant_id == tenant.id,
+                KnowledgeProposal.fingerprint == proposal.fingerprint,
+                KnowledgeProposal.status == target_status,
+                KnowledgeProposal.id != proposal.id,
+            )
+            .first()
+        )
+        if collision is not None:
+            import hashlib
+            proposal.fingerprint = hashlib.sha256(
+                f"{proposal.fingerprint}:{proposal.id}:{target_status}:{now.isoformat()}".encode("utf-8")
+            ).hexdigest()
+        proposal.status = target_status
+
+    if payload.edited_user_query is not None or payload.edited_response is not None:
+        from ...services.curation.pii_scrubber import scrub_pii
+        if payload.edited_user_query is not None:
+            proposal.user_query = scrub_pii(payload.edited_user_query).strip()
+        if payload.edited_response is not None:
+            proposal.proposed_response = scrub_pii(payload.edited_response).strip()
+
     if action in ("approved", "accept", "active"):
         # Style guidance proposals must go to MessageStyleExample and NEVER pollute CuratedMemory
         if proposal.knowledge_kind == "style_example" or proposal.category == "style":
@@ -973,7 +1006,7 @@ def curate_proposal(
                 proposal.proposed_response or "",
             )
             if not style_c.is_safe:
-                proposal.status = "rejected"
+                _set_proposal_status_collision_safe("rejected")
                 proposal.reason_code = f"classifier_{style_c.category.value.lower()}"
                 proposal.resolution_code = "rejected_by_curator_classifier"
                 proposal.reviewed_at = now
@@ -1001,7 +1034,7 @@ def curate_proposal(
                 content_hash=c_hash,
             )
             db.add(style_ex)
-            proposal.status = "accepted"
+            _set_proposal_status_collision_safe("accepted")
             proposal.resolution_code = "approved_into_style_example"
             proposal.reviewed_at = now
             proposal.updated_at = now
@@ -1026,7 +1059,7 @@ def curate_proposal(
             or fact_classification.category != ClassificationCategory.FACTUAL_PROPOSAL
             or not fact_classification.is_safe
         ):
-            proposal.status = "rejected"
+            _set_proposal_status_collision_safe("rejected")
             proposal.reason_code = f"classifier_{fact_classification.category.value.lower()}"
             proposal.resolution_code = "rejected_by_curator_classifier"
             proposal.reviewed_at = now
@@ -1042,7 +1075,7 @@ def curate_proposal(
             proposal.user_query or "", fact_to_screen
         )
         if not classification.is_safe:
-            proposal.status = "rejected"
+            _set_proposal_status_collision_safe("rejected")
             proposal.reason_code = f"classifier_{classification.category.value.lower()}"
             proposal.resolution_code = "rejected_by_curator_classifier"
             proposal.reviewed_at = now
@@ -1053,6 +1086,20 @@ def curate_proposal(
                 detail=f"Proposal cannot be promoted because it fails the knowledge safety classifier: {classification.reason}",
             )
 
+        try:
+            mem_embedding = maybe_embed_text_sync(
+                format_memory_embedding_text(
+                    proposal.user_query or "General Query",
+                    fact_to_screen,
+                    proposal.category or "faq",
+                )
+            )
+        except EmbeddingUpstreamError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to compute semantic embedding for promoted memory: {exc}",
+            ) from exc
+
         # 1. Promote to CuratedMemory
         memory = CuratedMemory(
             tenant_id=tenant.id,
@@ -1060,6 +1107,7 @@ def curate_proposal(
             category=proposal.category or "faq",
             user_query=proposal.user_query or "General Query",
             ideal_response=fact_to_screen,
+            embedding=mem_embedding,
             knowledge_kind="durable_fact",
             authority="owner_verified",
             status="active",
@@ -1070,7 +1118,7 @@ def curate_proposal(
             updated_at=now,
         )
         db.add(memory)
-        proposal.status = "accepted"
+        _set_proposal_status_collision_safe("accepted")
         proposal.resolution_code = "approved_by_admin"
         proposal.reviewed_at = now
         proposal.updated_at = now
@@ -1091,7 +1139,7 @@ def curate_proposal(
         }
 
     elif action in ("quarantined", "quarantine"):
-        proposal.status = "rejected"
+        _set_proposal_status_collision_safe("rejected")
         proposal.proposal_type = "quarantine"
         proposal.reason_code = "quarantined"
         proposal.resolution_code = payload.notes or "quarantined_by_curator"
@@ -1101,7 +1149,7 @@ def curate_proposal(
         return {"ok": True, "proposal_id": proposal.id, "status": "quarantined"}
 
     elif action in ("rejected", "reject"):
-        proposal.status = "rejected"
+        _set_proposal_status_collision_safe("rejected")
         proposal.reason_code = "rejected_by_curator"
         proposal.resolution_code = payload.notes or "rejected"
         proposal.reviewed_at = now

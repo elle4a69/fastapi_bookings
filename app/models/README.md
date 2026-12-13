@@ -19,7 +19,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `AppointmentAssistantMessage`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
 - **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`, `TenantOperationalSettings`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
-- **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
+- **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `KnowledgeFile` (tenant/provider UTF-8 text assets, max 2 MiB), `KnowledgeAuditIssue` (11-check integrity audit findings with optimistic `record_revisions_json`), `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
 - **Business Assistant**: `BusinessAssistantConversation`, `BusinessAssistantMessage`, `BusinessAssistantToolRun`, `BusinessAssistantMemory`, `BusinessAssistantOnboardingProgress`, `SupportTicketDeduplicationClaim`, `SupportTicketEvent`, `AssistantErrorLog`.
 - **Support Tickets**: `SupportTicket`, `SupportTicketMessage`, `SupportTicketAuditEvent` (tenant-scoped support tickets with threaded messages, append-only audit events, triage priority, idempotency, error context, and external codex thread coordination).
 
@@ -47,6 +47,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── client_dispute.py         # ClientDispute (self-service client disputes and resolutions)
 ├── conversation.py           # ChannelType, MessageDirection, MessageSource, DeliveryStatus, ChannelAccount, Conversation
 ├── curated_memory.py         # CuratedMemory (active durable facts with pgvector) and KnowledgeProposal queue
+├── knowledge_curator_assets.py # KnowledgeFile (UTF-8 scoped files, 2 MiB cap) & KnowledgeAuditIssue (11-check audit + 409 revision guard)
 ├── external_identity.py      # ExternalIdentityLink, ExternalOrganizationLink, IdentityOutboxEvent (WP1 Logto)
 ├── gdpr_consent.py           # GdprConsent compatibility export module
 ├── general_systems.py        # PluginState, GdprConsent (plugin toggles and GDPR consent logs)
@@ -115,7 +116,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `b4e8f0a2c965` (`b4e8f0a2c965_port2b_arrivals_v2_engine_and_calls.py`, chained off `a3d7e9f1b854`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `d4a1e7b8f902` (`d4a1e7b8f902_port4_knowledge_files_and_audit_issues.py`, chained off `c5f9a1b3d076`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

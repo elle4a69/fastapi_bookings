@@ -38,9 +38,12 @@ app/services/knowledge/
 ├── asset_importer.py         # Checksum-verified packaged intent example importer
 ├── example_service.py        # Bounded procedural style example retrieval
 ├── cache.py                  # Redis composite epoch management, key hashing, and query result caching
-├── retrieval.py              # Bounded multi-channel pgvector retrieval (Facts, Behaviour, Examples)
+├── embeddings.py             # Real OpenAI 1536-dim semantic embeddings (sync/async, fail-closed, zero Gaussian fallback)
+├── sms_pair_miner.py         # Historical SMS Q&A pair miner (PII/dynamic-filtered preview & deduped proposal import)
+├── integrity_audit.py        # 11-check Knowledge Integrity Audit + optimistic 409 stale-revision guard
+├── retrieval.py              # Bounded multi-channel pgvector retrieval (Facts, Behaviour, Examples, embedding_used metadata)
 ├── gateway.py                # KnowledgeGateway: retrieve, publish, and invalidate orchestrations
-├── curator.py                # UnifiedCurator: autonomous 9-step continuous knowledge curation pipeline
+├── curator.py                # UnifiedCurator: autonomous 9-step continuous knowledge curation pipeline (content-fingerprinted style edits + real embeddings)
 ├── curator_worker.py         # CuratorWorker: autonomous leasing worker & async background polling loop
 └── README.md                 # This living architectural documentation
 ```
@@ -72,6 +75,7 @@ app/services/knowledge/
 | `KNOWLEDGE_BEHAVIOUR_LIMIT` | `3` | Maximum behavioural guidance items in bounded context (Spec 48) |
 | `KNOWLEDGE_EXAMPLES_LIMIT` | `2` | Maximum style examples in bounded context (Spec 48) |
 | `KNOWLEDGE_CACHE_TTL_SECONDS` | `300` | Redis knowledge retrieval cache TTL in seconds (Spec 49) |
+| `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI model for 1536-dimensional `pgvector` semantic embeddings (fail-closed on upstream/dimension errors) |
 | `CURATOR_WORKER_ENABLED` | `True` | Master switch for background Curator worker execution |
 | `CURATOR_WORKER_INTERVAL_SECONDS` | `5.0` | Curator worker polling interval in seconds |
 

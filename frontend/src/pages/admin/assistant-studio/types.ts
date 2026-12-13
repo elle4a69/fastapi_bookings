@@ -272,3 +272,78 @@ export interface DrawerDetailContext {
   node?: GraphNode | null;
   stage?: PipelineStageMetric | null;
 }
+
+export interface EmbeddingsStatusData {
+  ok: boolean;
+  configured: boolean;
+  model: string;
+  dimensions: number;
+  total_active: number;
+  embedded_count: number;
+  unembedded_count: number;
+  coverage_pct: number;
+}
+
+export interface SmsPairCandidate {
+  user_query: string;
+  proposed_response: string;
+  category: string;
+  knowledge_kind: string;
+  confidence_score: number;
+  rationale?: string;
+  fingerprint?: string;
+}
+
+export interface SmsPairPreviewResponse {
+  ok: boolean;
+  scanned_pairs: number;
+  candidates: SmsPairCandidate[];
+  filtered_out: number;
+}
+
+export interface KnowledgeAuditIssueItem {
+  id: number;
+  tenant_id: number;
+  provider_id: number | null;
+  run_id: string;
+  issue_type: string;
+  severity: 'low' | 'medium' | 'high' | 'critical' | string;
+  status: 'open' | 'resolved' | 'dismissed' | string;
+  title: string;
+  description: string;
+  record_ids: number[];
+  record_revisions: Record<string, string>;
+  recommended_action?: string | null;
+  owner_question?: string | null;
+  metadata?: Record<string, any>;
+  resolution_action?: string | null;
+  resolution_notes?: string | null;
+  resolved_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IntegrityRunResponse {
+  ok: boolean;
+  run_id: string;
+  scanned_memories: number;
+  issues_found: number;
+  by_type: Record<string, number>;
+  by_severity: Record<string, number>;
+  owner_questions_status: string;
+  owner_questions_error?: string | null;
+  issues: KnowledgeAuditIssueItem[];
+}
+
+export interface KnowledgeFileItem {
+  id: number;
+  tenant_id: number;
+  provider_id: number | null;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  content_hash: string;
+  content?: string;
+  created_at: string;
+  updated_at: string;
+}
