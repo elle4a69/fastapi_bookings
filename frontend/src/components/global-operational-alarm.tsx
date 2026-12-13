@@ -30,6 +30,18 @@ interface ActiveOperationalAlert {
   deepLinkPath: string;
   allowAck: boolean;
   maxDurationMs: number | null;
+  caseId: number | null;
+}
+
+function parseOptionalInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
 }
 
 function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
@@ -38,17 +50,33 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
   const alertId = typeof obj.alertId === "string" ? obj.alertId.trim() : "";
   const behavior = typeof obj.behavior === "string" ? obj.behavior.trim().toLowerCase() : "";
   if (!alertId || !behavior) return null;
+  const eventType = typeof obj.eventType === "string" ? obj.eventType : "alert";
+  const category = typeof obj.category === "string" ? obj.category : "general";
   const bodyLines = Array.isArray(obj.bodyLines)
     ? obj.bodyLines.filter((line): line is string => typeof line === "string" && line.trim().length > 0)
     : [];
   const rawDeepLink = typeof obj.deepLinkPath === "string" ? obj.deepLinkPath.trim() : "";
-  const deepLinkPath = rawDeepLink.startsWith("/") ? rawDeepLink : "/admin/sms-assistant?tab=arrivals";
+  const defaultDeepLink =
+    category === "appointment_workflow"
+      ? "/admin/sms-assistant?tab=workflows"
+      : "/admin/sms-assistant?tab=arrivals";
+  const deepLinkPath = rawDeepLink.startsWith("/") ? rawDeepLink : defaultDeepLink;
   const rawAck = typeof obj.ackEndpoint === "string" ? obj.ackEndpoint.trim() : "";
-  const ackEndpoint = rawAck.startsWith("/") ? rawAck : null;
+  const ackEndpoint =
+    category === "appointment_workflow"
+      ? "/api/admin/appointment-workflows/alerts/ack"
+      : rawAck.startsWith("/")
+        ? rawAck
+        : null;
+  const workflowCaseMatch =
+    category === "appointment_workflow" ? /^workflow:(\d+)$/.exec(alertId) : null;
+  const caseId =
+    parseOptionalInt(obj.caseId ?? obj.case_id) ??
+    (workflowCaseMatch ? parseOptionalInt(workflowCaseMatch[1]) : null);
   return {
     alertId,
-    eventType: typeof obj.eventType === "string" ? obj.eventType : "alert",
-    category: typeof obj.category === "string" ? obj.category : "general",
+    eventType,
+    category,
     behavior,
     title: typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Operational Alert",
     bodyLines,
@@ -56,6 +84,7 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
     deepLinkPath,
     allowAck: typeof obj.allowAck === "boolean" ? obj.allowAck : true,
     maxDurationMs: typeof obj.maxDurationMs === "number" && obj.maxDurationMs > 0 ? obj.maxDurationMs : null,
+    caseId,
   };
 }
 
@@ -147,19 +176,40 @@ export function GlobalOperationalAlarm() {
           return;
         }
 
+        if (
+          eventType === "appointment_workflow_alert" ||
+          eventType === "appointment_workflow_alert_acked" ||
+          eventType === "calendar_refresh"
+        ) {
+          window.dispatchEvent(
+            new CustomEvent("fb:appointment-workflow-event", {
+              detail: { eventType, ...payload },
+            }),
+          );
+        }
+
         const behavior = typeof payload.behavior === "string" ? payload.behavior.toLowerCase() : "";
         if (
           behavior === "silence" ||
           eventType === "arrival_acknowledged" ||
           eventType === "arrival_closed" ||
-          eventType === "booking_end_warning_acked"
+          eventType === "booking_end_warning_acked" ||
+          eventType === "appointment_workflow_alert_acked"
         ) {
           const targetId =
             (typeof payload.targetAlertId === "string" && payload.targetAlertId.trim()) ||
             (typeof payload.alertId === "string" && payload.alertId.trim()) ||
             "";
           setAlerts((prev) => {
-            if (!targetId) return [];
+            if (targetId === "workflow:all") {
+              return prev.filter((item) => item.category !== "appointment_workflow");
+            }
+            if (!targetId) {
+              if (eventType === "appointment_workflow_alert_acked") {
+                return prev.filter((item) => item.category !== "appointment_workflow");
+              }
+              return [];
+            }
             return prev.filter((item) => item.alertId !== targetId);
           });
           return;
@@ -169,7 +219,11 @@ export function GlobalOperationalAlarm() {
         if (!parsed) return;
 
         triggerAudioForAlert(parsed);
-        if (parsed.behavior === "continuous_until_ack") {
+        if (
+          parsed.behavior === "continuous_until_ack" ||
+          parsed.category === "appointment_workflow" ||
+          eventType === "appointment_workflow_alert"
+        ) {
           setAlerts((prev) => {
             const exists = prev.some((item) => item.alertId === parsed.alertId);
             if (exists) {
@@ -199,10 +253,29 @@ export function GlobalOperationalAlarm() {
     }
     setAcknowledgingId(alert.alertId);
     try {
-      const resp = await authenticatedAdminFetch(alert.ackEndpoint, { method: "POST" });
+      const init: RequestInit =
+        alert.category === "appointment_workflow"
+          ? {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(alert.caseId !== null ? { case_id: alert.caseId } : {}),
+            }
+          : { method: "POST" };
+      const resp = await authenticatedAdminFetch(alert.ackEndpoint, init);
       if (resp.ok) {
         stopIncomingAlarm();
         setAlerts((prev) => prev.filter((item) => item.alertId !== alert.alertId));
+        if (alert.category === "appointment_workflow") {
+          window.dispatchEvent(
+            new CustomEvent("fb:appointment-workflow-event", {
+              detail: {
+                eventType: "appointment_workflow_alert_acked",
+                caseId: alert.caseId,
+                targetAlertId: alert.alertId,
+              },
+            }),
+          );
+        }
       }
     } finally {
       setAcknowledgingId(null);

@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import {
   Ban,
   BellRing,
+  CalendarClock,
   Image as ImageIcon,
   Loader2,
   MapPin,
@@ -77,6 +78,14 @@ interface OperationalSettingsDto {
   voice_trigger_message_2: string;
   browser_alarm_enabled: boolean;
   browser_alarm_volume: number;
+  appointment_workflow_enabled: boolean;
+  appointment_grace_minutes: number;
+  appointment_followup_interval_minutes: number;
+  appointment_max_followups: number;
+  appointment_no_show_threshold_minutes: number;
+  appointment_ignore_buffer_on_late_reschedule: boolean;
+  appointment_auto_reschedule_enabled: boolean;
+  appointment_escalate_on_conflict: boolean;
   config_version: number;
 }
 
@@ -184,6 +193,15 @@ export function OperationalSettingsPanel() {
         voice_trigger_message_2: settingsData.voice_trigger_message_2,
         browser_alarm_enabled: localAlarm.enabled,
         browser_alarm_volume: localAlarm.volume,
+        appointment_workflow_enabled: settingsData.appointment_workflow_enabled,
+        appointment_grace_minutes: settingsData.appointment_grace_minutes,
+        appointment_followup_interval_minutes: settingsData.appointment_followup_interval_minutes,
+        appointment_max_followups: settingsData.appointment_max_followups,
+        appointment_no_show_threshold_minutes: settingsData.appointment_no_show_threshold_minutes,
+        appointment_ignore_buffer_on_late_reschedule:
+          settingsData.appointment_ignore_buffer_on_late_reschedule,
+        appointment_auto_reschedule_enabled: settingsData.appointment_auto_reschedule_enabled,
+        appointment_escalate_on_conflict: settingsData.appointment_escalate_on_conflict,
       };
 
       const resp = await authenticatedAdminFetch("/api/admin/operational-settings", {
@@ -375,8 +393,9 @@ export function OperationalSettingsPanel() {
             Operational Settings & Arrivals v2
           </h3>
           <p className="text-xs text-muted-foreground">
-            Configure guest check-in windows, arrival instructions, 6 quick replies, mobile voice triggers,
-            browser alarm audio, and blocked contacts. Config version v{settingsData.config_version}.
+            Configure guest check-in windows, arrival instructions, 6 quick replies, late-client appointment
+            monitoring, mobile voice triggers, browser alarm audio, and blocked contacts. Config version v
+            {settingsData.config_version}.
           </p>
         </div>
         <Button
@@ -888,7 +907,207 @@ export function OperationalSettingsPanel() {
         </CardContent>
       </Card>
 
-      {/* 4. Browser Alarm Controls */}
+      {/* 4. Late-Client Appointment Monitor */}
+      <Card data-testid="settings-appointment-workflow-card">
+        <CardHeader className="pb-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <CardTitle className="text-sm flex items-center gap-2">
+                <CalendarClock className="h-4 w-4 text-amber-500" />
+                Late-Client Appointment Monitor
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Automatically monitor late arrivals, send client follow-ups, evaluate late reschedules,
+                and escalate conflicts to the Appointment Assistant.
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 pt-0.5">
+              <Switch
+                id="appointment-workflow-enabled"
+                data-testid="settings-appointment-workflow-enabled"
+                checked={settingsData.appointment_workflow_enabled}
+                onCheckedChange={(checked) =>
+                  setSettingsData({ ...settingsData, appointment_workflow_enabled: checked })
+                }
+              />
+              <Label htmlFor="appointment-workflow-enabled" className="text-xs font-medium">
+                {settingsData.appointment_workflow_enabled ? "Active" : "Paused"}
+              </Label>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="appointment-grace-minutes" className="text-xs">
+                Grace Period (mins)
+              </Label>
+              <Input
+                id="appointment-grace-minutes"
+                data-testid="settings-appointment-grace-minutes"
+                type="number"
+                min={1}
+                max={60}
+                value={settingsData.appointment_grace_minutes}
+                onChange={(e) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_grace_minutes: Math.max(
+                      1,
+                      Math.min(60, Number(e.target.value) || 5),
+                    ),
+                  })
+                }
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="appointment-followup-interval" className="text-xs">
+                Follow-up Interval (mins)
+              </Label>
+              <Input
+                id="appointment-followup-interval"
+                data-testid="settings-appointment-followup-interval"
+                type="number"
+                min={2}
+                max={60}
+                value={settingsData.appointment_followup_interval_minutes}
+                onChange={(e) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_followup_interval_minutes: Math.max(
+                      2,
+                      Math.min(60, Number(e.target.value) || 10),
+                    ),
+                  })
+                }
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="appointment-max-followups" className="text-xs">
+                Max Follow-ups
+              </Label>
+              <Input
+                id="appointment-max-followups"
+                data-testid="settings-appointment-max-followups"
+                type="number"
+                min={1}
+                max={5}
+                value={settingsData.appointment_max_followups}
+                onChange={(e) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_max_followups: Math.max(
+                      1,
+                      Math.min(5, Number(e.target.value) || 2),
+                    ),
+                  })
+                }
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="appointment-noshow-threshold" className="text-xs">
+                No-Show Threshold (mins)
+              </Label>
+              <Input
+                id="appointment-noshow-threshold"
+                data-testid="settings-appointment-noshow-threshold"
+                type="number"
+                min={5}
+                max={120}
+                value={settingsData.appointment_no_show_threshold_minutes}
+                onChange={(e) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_no_show_threshold_minutes: Math.max(
+                      5,
+                      Math.min(120, Number(e.target.value) || 25),
+                    ),
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3">
+              <div className="space-y-0.5">
+                <Label
+                  htmlFor="appointment-ignore-buffer"
+                  className="text-xs font-semibold leading-snug"
+                >
+                  Ignore Buffer on Late Reschedule
+                </Label>
+                <p className="text-[11px] text-muted-foreground leading-snug">
+                  Allow late shift into post-booking buffer (in-call only) if no booking collides.
+                </p>
+              </div>
+              <Switch
+                id="appointment-ignore-buffer"
+                data-testid="settings-appointment-ignore-buffer"
+                checked={settingsData.appointment_ignore_buffer_on_late_reschedule}
+                onCheckedChange={(checked) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_ignore_buffer_on_late_reschedule: checked,
+                  })
+                }
+              />
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3">
+              <div className="space-y-0.5">
+                <Label
+                  htmlFor="appointment-auto-reschedule"
+                  className="text-xs font-semibold leading-snug"
+                >
+                  Auto-Reschedule Enabled
+                </Label>
+                <p className="text-[11px] text-muted-foreground leading-snug">
+                  Automatically shift appointment when client ETA fits cleanly.
+                </p>
+              </div>
+              <Switch
+                id="appointment-auto-reschedule"
+                data-testid="settings-appointment-auto-reschedule"
+                checked={settingsData.appointment_auto_reschedule_enabled}
+                onCheckedChange={(checked) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_auto_reschedule_enabled: checked,
+                  })
+                }
+              />
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3">
+              <div className="space-y-0.5">
+                <Label
+                  htmlFor="appointment-escalate-conflict"
+                  className="text-xs font-semibold leading-snug"
+                >
+                  Escalate on Conflict
+                </Label>
+                <p className="text-[11px] text-muted-foreground leading-snug">
+                  Alert the operator in Appointment Assistant when a reschedule collides.
+                </p>
+              </div>
+              <Switch
+                id="appointment-escalate-conflict"
+                data-testid="settings-appointment-escalate-conflict"
+                checked={settingsData.appointment_escalate_on_conflict}
+                onCheckedChange={(checked) =>
+                  setSettingsData({
+                    ...settingsData,
+                    appointment_escalate_on_conflict: checked,
+                  })
+                }
+              />
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 5. Browser Alarm Controls */}
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-sm flex items-center gap-2">
