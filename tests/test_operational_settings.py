@@ -366,3 +366,61 @@ def test_redact_phone_numbers_preserves_uuids_dates_and_shortlinks():
     assert "+61" not in redacted
     assert "0412" not in redacted
     assert "[redacted-phone]" in redacted
+
+
+def test_appointment_workflow_settings_roundtrip_and_validation(client, db_session):
+    _tenant, _user, headers = _seed_admin(db_session, "wfsettings")
+
+    # Defaults match Port 3 specification
+    res_get = client.get("/api/admin/operational-settings", headers=headers)
+    assert res_get.status_code == 200, res_get.text
+    defaults = res_get.json()
+    assert defaults["appointment_workflow_enabled"] is False
+    assert defaults["appointment_grace_minutes"] == 5
+    assert defaults["appointment_followup_interval_minutes"] == 10
+    assert defaults["appointment_max_followups"] == 2
+    assert defaults["appointment_no_show_threshold_minutes"] == 25
+    assert defaults["appointment_ignore_buffer_on_late_reschedule"] is True
+    assert defaults["appointment_auto_reschedule_enabled"] is True
+    assert defaults["appointment_escalate_on_conflict"] is True
+
+    # Valid PUT round-trip
+    res_put = client.put(
+        "/api/admin/operational-settings",
+        headers=headers,
+        json={
+            "appointment_workflow_enabled": True,
+            "appointment_grace_minutes": 8,
+            "appointment_followup_interval_minutes": 12,
+            "appointment_max_followups": 3,
+            "appointment_no_show_threshold_minutes": 35,
+            "appointment_ignore_buffer_on_late_reschedule": False,
+            "appointment_auto_reschedule_enabled": False,
+            "appointment_escalate_on_conflict": False,
+        },
+    )
+    assert res_put.status_code == 200, res_put.text
+    updated = res_put.json()
+    assert updated["appointment_workflow_enabled"] is True
+    assert updated["appointment_grace_minutes"] == 8
+    assert updated["appointment_followup_interval_minutes"] == 12
+    assert updated["appointment_max_followups"] == 3
+    assert updated["appointment_no_show_threshold_minutes"] == 35
+    assert updated["appointment_ignore_buffer_on_late_reschedule"] is False
+    assert updated["appointment_auto_reschedule_enabled"] is False
+    assert updated["appointment_escalate_on_conflict"] is False
+
+    # Out-of-bounds values rejected by Pydantic validation (422)
+    bad_grace = client.put(
+        "/api/admin/operational-settings",
+        headers=headers,
+        json={"appointment_grace_minutes": 0},
+    )
+    assert bad_grace.status_code == 422
+
+    bad_max = client.put(
+        "/api/admin/operational-settings",
+        headers=headers,
+        json={"appointment_max_followups": 9},
+    )
+    assert bad_max.status_code == 422

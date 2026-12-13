@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 _BOOKING_REMINDER_POLL_INTERVAL_SECONDS = 30
 _last_booking_reminder_check_at: datetime | None = None
+_APPOINTMENT_WORKFLOW_POLL_INTERVAL_SECONDS = 15
+_last_appointment_workflow_check_at: datetime | None = None
 
 async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
     """Fetch and process enqueued SMS outbound jobs with lease locking."""
@@ -275,6 +277,23 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 process_due_booking_reminders(db, now=tick_now)
         except Exception as reminder_ex:
             logger.error(f"Error in booking reminder SMS processing: {reminder_ex}")
+
+        # Run Late-Client Appointment Monitor tick (throttled to ~15s)
+        try:
+            global _last_appointment_workflow_check_at
+            wf_now = datetime.now(timezone.utc)
+            if (
+                _last_appointment_workflow_check_at is None
+                or (wf_now - _last_appointment_workflow_check_at).total_seconds()
+                >= _APPOINTMENT_WORKFLOW_POLL_INTERVAL_SECONDS
+            ):
+                _last_appointment_workflow_check_at = wf_now
+                from ..booking.appointment_workflow_service import (
+                    process_appointment_workflow_tick,
+                )
+                await process_appointment_workflow_tick(db, now=wf_now)
+        except Exception as wf_ex:
+            logger.error(f"Error in appointment workflow tick execution: {wf_ex}")
 
     finally:
         if should_close:

@@ -16,7 +16,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Platform Billing & Subscription Projections**: `BillingAccount` (tenant to Flexprice customer ID mapping, no payment credentials), `SubscriptionProjection` (out-of-order resilient projection of external subscription state), `EntitlementSnapshot` (active tenant feature limits and quotas), `ProviderEventInbox` (verified SHA-256 digested incoming provider events), `UsageEventOutbox` (idempotent metered consumption queue).
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
-- **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
+- **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `AppointmentAssistantMessage`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
 - **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`, `TenantOperationalSettings`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
@@ -32,7 +32,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── __init__.py               # Re-exports all models and populates Base.metadata
 ├── additional_field.py       # AdditionalField, AdditionalFieldResponse (intake custom fields)
 ├── addon.py                  # AddOn, ServiceAddOn (service add-ons and mappings)
-├── appointment_workflow.py   # AppointmentWorkflowCase, AppointmentWorkflowEvent (autonomous monitoring, ETA, late nudges, atomic reschedule audit)
+├── appointment_workflow.py   # AppointmentWorkflowCase, AppointmentWorkflowEvent, AppointmentAssistantMessage (Port 3 Late-Client Monitor, 45s lease, proposed/offered slots, operator chat & alerts)
 ├── audit.py                  # AuditLog (immutable tenant/platform audit trail)
 ├── booking.py                # Booking, ServiceMode (appointment lifecycle, in-call/out-call, idempotency, reschedule_count)
 ├── booking_form.py           # BookingForm (persisted tenant-scoped configurable booking forms)
@@ -58,7 +58,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── message_style_example.py  # MessageStyleExample (approved few-shot dialogue exemplars)
 ├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog (with unique tenant-prefixed dedupe_key), DeviceToken, NotificationPreference
 ├── onboarding.py             # OnboardingPlan, OnboardingStep, OnboardingAuditLog (voice-first onboarding)
-├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, config_version)
+├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, 8 Late-Client Appointment Monitor settings, config_version)
 ├── outbox.py                 # OutboxEvent, BookingEventType, BookingEvent (generic transactional outbox)
 ├── package.py                # ServicePackage, PackageStep (multi-step service bundles)
 ├── payment.py                # Payment (recorded payment transactions)

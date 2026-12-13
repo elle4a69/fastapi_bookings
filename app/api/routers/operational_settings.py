@@ -76,6 +76,14 @@ class OperationalSettingsUpdateRequest(BaseModel):
     voice_trigger_message_2: Optional[str] = Field(None, max_length=300)
     browser_alarm_enabled: Optional[bool] = None
     browser_alarm_volume: Optional[int] = Field(None, ge=0, le=100)
+    appointment_workflow_enabled: Optional[bool] = None
+    appointment_grace_minutes: Optional[int] = Field(None, ge=1, le=60)
+    appointment_followup_interval_minutes: Optional[int] = Field(None, ge=1, le=60)
+    appointment_max_followups: Optional[int] = Field(None, ge=1, le=5)
+    appointment_no_show_threshold_minutes: Optional[int] = Field(None, ge=5, le=120)
+    appointment_ignore_buffer_on_late_reschedule: Optional[bool] = None
+    appointment_auto_reschedule_enabled: Optional[bool] = None
+    appointment_escalate_on_conflict: Optional[bool] = None
 
 
 class UnblockContactRequest(BaseModel):

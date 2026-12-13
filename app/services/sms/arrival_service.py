@@ -619,6 +619,17 @@ def mark_customer_arrived(
         scoped.session.status = "arrived"
         scoped.session.last_activity_at = current_time
 
+        from ..booking.appointment_workflow_service import resolve_case_on_arrival
+
+        resolve_case_on_arrival(
+            db,
+            tenant_id=scoped.booking.tenant_id,
+            booking_id=scoped.booking.id,
+            now=current_time,
+            reason="client_arrived_web",
+            arrival_session_id=scoped.session.id,
+        )
+
         in_room = find_in_room_arrival_session(
             db,
             tenant_id=scoped.booking.tenant_id,
@@ -1936,6 +1947,18 @@ def handle_inbound_sms_arrival_tunnel(
         scoped.session.arrived_at = current_time
         scoped.session.status = "arrived"
         scoped.session.last_activity_at = current_time
+
+        from ..booking.appointment_workflow_service import resolve_case_on_arrival
+
+        resolve_case_on_arrival(
+            db,
+            tenant_id=scoped.booking.tenant_id,
+            booking_id=scoped.booking.id,
+            now=current_time,
+            reason="client_arrived_sms",
+            arrival_session_id=scoped.session.id,
+        )
+
         in_room = find_in_room_arrival_session(
             db,
             tenant_id=scoped.booking.tenant_id,

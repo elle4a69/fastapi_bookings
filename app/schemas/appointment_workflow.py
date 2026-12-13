@@ -42,6 +42,14 @@ class AppointmentWorkflowCaseListItem(BaseModel):
     resolved_at: Optional[datetime] = None
     resolution_reason: Optional[str] = None
     next_check_at: Optional[datetime] = None
+    monitored_start_time: Optional[datetime] = None
+    proposed_start_time: Optional[datetime] = None
+    proposed_end_time: Optional[datetime] = None
+    offered_slots_json: Optional[List[Dict[str, Any]]] = None
+    requires_user_attention: bool = False
+    user_alert_acked_at: Optional[datetime] = None
+    lease_until: Optional[datetime] = None
+    context_json: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
 
@@ -101,3 +109,51 @@ class AppointmentWorkflowResolveRequest(BaseModel):
 
 class AppointmentWorkflowPauseRequest(BaseModel):
     paused: bool
+
+
+class AppointmentAssistantMessageResponse(BaseModel):
+    id: int
+    tenant_id: int
+    provider_id: Optional[int] = None
+    case_id: Optional[int] = None
+    booking_id: Optional[int] = None
+    sender: str
+    text: str
+    metadata_json: Optional[Dict[str, Any]] = None
+    requires_alert: bool = False
+    alert_acked_at: Optional[datetime] = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AppointmentAssistantThreadResponse(BaseModel):
+    messages: List[AppointmentAssistantMessageResponse] = Field(default_factory=list)
+    unacked_alert_count: int = 0
+
+
+class AppointmentAssistantMessageRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    case_id: Optional[int] = None
+
+
+class AppointmentAssistantMessageReplyResponse(BaseModel):
+    user_message: AppointmentAssistantMessageResponse
+    assistant_message: AppointmentAssistantMessageResponse
+
+
+class AppointmentWorkflowAlertAckRequest(BaseModel):
+    case_id: Optional[int] = None
+    message_ids: Optional[List[int]] = None
+
+
+class AppointmentWorkflowAlertAckResponse(BaseModel):
+    acked_messages: int
+    acked_cases: int
+    acknowledged_at: datetime
+
+
+class AppointmentWorkflowCaseActionRequest(BaseModel):
+    slot_index: Optional[int] = Field(None, ge=0, le=10)
+    new_start: Optional[datetime] = None
+    new_end: Optional[datetime] = None

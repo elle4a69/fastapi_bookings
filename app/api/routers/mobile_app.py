@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import os
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import or_
@@ -232,6 +232,12 @@ def build_declarative_alert_envelope(
         if clean_data.get("bookingId") is not None
         else clean_data.get("booking_id")
     )
+    case_id = (
+        clean_data.get("caseId")
+        if clean_data.get("caseId") is not None
+        else clean_data.get("case_id")
+    )
+    case_id_str = str(case_id) if case_id is not None else None
     call_id = clean_data.get("callId") or clean_data.get("call_id")
     call_id_str = str(call_id) if call_id is not None else None
     status_val = clean_data.get("status")
@@ -303,10 +309,14 @@ def build_declarative_alert_envelope(
             behavior = "continuous_until_ack"
         else:
             behavior = "silence"
+    elif wire_event_type == "appointment_workflow_alert":
+        sev = str(clean_data.get("severity") or "").strip().lower()
+        behavior = "continuous_until_ack" if sev == "urgent" else "burst"
     elif wire_event_type in (
         "arrival_acknowledged",
         "arrival_closed",
         "booking_end_warning_acked",
+        "appointment_workflow_alert_acked",
         "silence",
     ):
         behavior = "silence"
@@ -325,6 +335,11 @@ def build_declarative_alert_envelope(
             category = "new_booking"
         elif wire_event_type in ("booking_end_warning", "booking_end_warning_acked"):
             category = "booking_end_warning"
+        elif wire_event_type in (
+            "appointment_workflow_alert",
+            "appointment_workflow_alert_acked",
+        ):
+            category = "appointment_workflow"
         elif wire_event_type in (
             "arrival_activated",
             "arrival_repeat",
@@ -345,6 +360,8 @@ def build_declarative_alert_envelope(
         target_alert_id = f"call:{call_id_str}"
     elif category == "booking_end_warning" and session_id_str:
         target_alert_id = f"end_warning:{session_id_str}"
+    elif category == "appointment_workflow" and case_id_str:
+        target_alert_id = f"workflow:{case_id_str}"
     elif session_id_str:
         target_alert_id = f"arrival:{session_id_str}"
     else:
@@ -377,6 +394,12 @@ def build_declarative_alert_envelope(
         ack_endpoint = f"/api/mobile/arrivals/{session_id_str}/ack-end-warning"
     elif category == "arrival" and session_id_str:
         ack_endpoint = f"/api/mobile/arrivals/{session_id_str}/acknowledge"
+    elif category == "appointment_workflow":
+        ack_endpoint = (
+            f"/api/mobile/appointment-workflows/{case_id_str}/ack"
+            if case_id_str
+            else "/api/mobile/appointment-workflows/alerts/ack"
+        )
     else:
         ack_endpoint = None
 
@@ -398,6 +421,7 @@ def build_declarative_alert_envelope(
         "new_booking": "New Booking Confirmed",
         "incoming_call": "Incoming Customer Call",
         "booking_end_warning": "Booking Ending Soon",
+        "appointment_workflow": "Appointment Assistant Alert",
     }
     raw_title = str(clean_data.get("title") or "").strip() or default_titles.get(
         category, "Operational Alert"
@@ -424,6 +448,7 @@ def build_declarative_alert_envelope(
                 "new_booking": "A new booking has been confirmed.",
                 "incoming_call": "Incoming voice call on an active arrival session.",
                 "booking_end_warning": "Appointment is ending soon.",
+                "appointment_workflow": "An appointment workflow case requires your attention.",
             }
             default_line = default_bodies.get(category)
             if default_line:
@@ -444,7 +469,9 @@ def build_declarative_alert_envelope(
 
     # deepLinkPath
     default_deep_link = (
-        f"/admin/sms-assistant?tab=arrivals&session={session_id_str}"
+        "/admin/sms-assistant?tab=workflows"
+        if category == "appointment_workflow"
+        else f"/admin/sms-assistant?tab=arrivals&session={session_id_str}"
         if session_id_str
         else "/admin/calendar"
         if category == "new_booking"
@@ -892,3 +919,90 @@ async def mobile_ack_end_warning(
         arrival_id=mutation.scoped.session.id,
         acknowledged_at=mutation.scoped.session.booking_end_alarm_acked_at,
     )
+
+
+_WORKFLOW_ACK_ALLOWED_ROLES = frozenset({"owner", "admin", "staff", "provider"})
+
+
+def _resolve_mobile_workflow_provider_scope(user: User) -> Optional[int]:
+    role = (user.role or "").strip().lower()
+    if role not in _WORKFLOW_ACK_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient role to acknowledge appointment workflow alerts.",
+        )
+    if role == "provider":
+        if user.provider_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Provider account is not linked to a provider profile.",
+            )
+        return user.provider_id
+    return None
+
+
+@router.post(
+    "/api/mobile/appointment-workflows/alerts/ack",
+    status_code=status.HTTP_200_OK,
+)
+async def mobile_ack_workflow_alerts(
+    payload: Optional[dict[str, Any]] = Body(default=None),
+    tenant: Tenant = Depends(get_current_tenant),
+    user: User = Depends(get_current_mobile_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Acknowledge Appointment Assistant alerts via mobile cookie or Bearer auth."""
+    provider_id = _resolve_mobile_workflow_provider_scope(user)
+    body = payload if isinstance(payload, dict) else {}
+    raw_case_id = body.get("case_id") if body.get("case_id") is not None else body.get("caseId")
+    case_id = int(raw_case_id) if raw_case_id is not None else None
+    raw_msg_ids = body.get("message_ids") if body.get("message_ids") is not None else body.get("messageIds")
+    message_ids = [int(mid) for mid in raw_msg_ids] if isinstance(raw_msg_ids, list) else None
+
+    from ...services.booking.appointment_workflow_service import acknowledge_assistant_alerts
+
+    result = acknowledge_assistant_alerts(
+        db,
+        tenant_id=tenant.id,
+        provider_id=provider_id,
+        case_id=case_id,
+        message_ids=message_ids,
+    )
+    db.commit()
+    return {
+        "status": "acknowledged",
+        "acked_messages": result["acked_messages"],
+        "acked_cases": result["acked_cases"],
+        "acknowledged_at": result["acknowledged_at"].isoformat(),
+    }
+
+
+@router.post(
+    "/api/mobile/appointment-workflows/{case_id}/ack",
+    status_code=status.HTTP_200_OK,
+)
+async def mobile_ack_workflow_case(
+    case_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    user: User = Depends(get_current_mobile_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Acknowledge a specific Appointment Assistant case alert via mobile cookie or Bearer auth."""
+    provider_id = _resolve_mobile_workflow_provider_scope(user)
+
+    from ...services.booking.appointment_workflow_service import acknowledge_assistant_alerts
+
+    result = acknowledge_assistant_alerts(
+        db,
+        tenant_id=tenant.id,
+        provider_id=provider_id,
+        case_id=case_id,
+    )
+    db.commit()
+    return {
+        "status": "acknowledged",
+        "case_id": case_id,
+        "acked_messages": result["acked_messages"],
+        "acked_cases": result["acked_cases"],
+        "acknowledged_at": result["acknowledged_at"].isoformat(),
+    }

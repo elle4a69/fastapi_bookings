@@ -12,7 +12,11 @@ from .client import Client
 from .location import Location, LocationProvider, LocationService, LocationCategory, LocationProduct, LocationProvider, LocationService, LocationCategory, LocationProduct
 from .booking import Booking, ServiceMode
 from .booking_slot_allocation import BookingSlotAllocation
-from .appointment_workflow import AppointmentWorkflowCase, AppointmentWorkflowEvent
+from .appointment_workflow import (
+    AppointmentAssistantMessage,
+    AppointmentWorkflowCase,
+    AppointmentWorkflowEvent,
+)
 from .audit import AuditLog
 from .payment import Payment
 from .notification import (
@@ -301,6 +305,7 @@ __all__ = [
     "EntitlementSnapshot",
     "ProviderEventInbox",
     "UsageEventOutbox",
+    "AppointmentAssistantMessage",
     "AppointmentWorkflowCase",
     "AppointmentWorkflowEvent",
     "ShortLink",

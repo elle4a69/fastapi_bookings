@@ -135,6 +135,32 @@ class TenantOperationalSettings(Base):
         Integer, nullable=False, default=65, server_default=text("65")
     )
 
+    # Late-Client Appointment Monitor (Port 3)
+    appointment_workflow_enabled = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    appointment_grace_minutes = Column(
+        Integer, nullable=False, default=5, server_default=text("5")
+    )
+    appointment_followup_interval_minutes = Column(
+        Integer, nullable=False, default=10, server_default=text("10")
+    )
+    appointment_max_followups = Column(
+        Integer, nullable=False, default=2, server_default=text("2")
+    )
+    appointment_no_show_threshold_minutes = Column(
+        Integer, nullable=False, default=25, server_default=text("25")
+    )
+    appointment_ignore_buffer_on_late_reschedule = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    appointment_auto_reschedule_enabled = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    appointment_escalate_on_conflict = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+
     # Monotonic config version for SSE config_updated invalidation
     config_version = Column(
         Integer, nullable=False, default=1, server_default=text("1")

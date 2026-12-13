@@ -205,8 +205,6 @@ async def app_lifespan(app: FastAPI):
     curator_worker_task = None
     arrival_alert_stop_event = None
     arrival_alert_worker_task = None
-    appointment_workflow_stop_event = None
-    appointment_workflow_worker_task = None
 
     if not os.getenv("PYTEST_CURRENT_TEST"):
         try:
@@ -248,24 +246,6 @@ async def app_lifespan(app: FastAPI):
                 logging.getLogger(__name__).info("Curator background worker task started")
             except Exception as exc:
                 logging.getLogger(__name__).warning("Failed starting curator worker: %s", exc)
-
-        if settings.APPOINTMENT_WORKFLOW_WORKER_ENABLED:
-            try:
-                from .services.booking.appointment_workflow_service import (
-                    start_appointment_workflow_worker_loop,
-                )
-                appointment_workflow_stop_event = asyncio.Event()
-                appointment_workflow_worker_task = asyncio.create_task(
-                    start_appointment_workflow_worker_loop(
-                        interval_seconds=settings.APPOINTMENT_WORKFLOW_INTERVAL_SECONDS,
-                        stop_event=appointment_workflow_stop_event,
-                    )
-                )
-                logging.getLogger(__name__).info("Appointment workflow monitor worker task started")
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "Failed starting appointment workflow worker: %s", exc
-                )
 
     # Codex Control Centre initialization and startup sweep
     try:
@@ -315,15 +295,6 @@ async def app_lifespan(app: FastAPI):
             await asyncio.wait_for(arrival_alert_worker_task, timeout=5.0)
         except Exception as exc:
             logging.getLogger(__name__).warning("Arrival alert worker shutdown error: %s", exc)
-
-    if appointment_workflow_stop_event and appointment_workflow_worker_task:
-        try:
-            appointment_workflow_stop_event.set()
-            await asyncio.wait_for(appointment_workflow_worker_task, timeout=5.0)
-        except Exception as exc:
-            logging.getLogger(__name__).warning(
-                "Appointment workflow worker shutdown error: %s", exc
-            )
 
     if curator_stop_event and curator_worker_task:
         try:

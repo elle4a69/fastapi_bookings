@@ -372,26 +372,13 @@ async def process_inbound_webhook(
             "opt_out_keyword": opt_out_result["keyword"],
         }
 
-    # 6b. Update any active appointment workflow case on ETA/late/reschedule phrases (non-blocking)
-    from ..booking.appointment_workflow_service import (
-        handle_inbound_sms_for_workflow,
-        has_active_appointment_workflow_case,
-    )
-
-    try:
-        handle_inbound_sms_for_workflow(db, conversation, inbound_message)
-    except Exception:
-        logger.warning(
-            "Appointment workflow inbound SMS hook failed for conversation_id=%s",
-            conversation.id,
-            exc_info=True,
-        )
-
     sender_opted_out = is_phone_opted_out(
         db, account.tenant_id, account.id, norm_msg.sender
     )
 
-    # 6b-ii. Inbound SMS -> Arrival v2 tunnel (keyword check-in + live chat mirror)
+    # 6b-i. Inbound SMS -> Arrival v2 tunnel (keyword check-in + live chat mirror)
+    # Runs before the workflow LLM classifier so arrival keywords immediately resolve any
+    # active late-client case via resolve_case_on_arrival without an OpenAI round-trip.
     from .arrival_service import handle_inbound_sms_arrival_tunnel
 
     arrival_tunnel_result = None
@@ -408,6 +395,31 @@ async def process_inbound_webhook(
             conversation.id,
             exc_info=True,
         )
+
+    # 6b-ii. Commit inbound receipt/message/conversation BEFORE awaiting async workflow LLM classifier
+    # so zero PostgreSQL row locks are held across OpenAI HTTP calls.
+    from ..booking.appointment_workflow_service import (
+        handle_client_workflow_reply,
+        has_active_appointment_workflow_case,
+    )
+
+    if arrival_tunnel_result is None and has_active_appointment_workflow_case(
+        db,
+        tenant_id=account.tenant_id,
+        conversation_id=conversation.id,
+        client_id=conversation.client_id,
+    ):
+        db.commit()
+        try:
+            await handle_client_workflow_reply(db, conversation, inbound_message, now=now_utc)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning(
+                "Appointment workflow inbound SMS hook failed for conversation_id=%s",
+                conversation.id,
+                exc_info=True,
+            )
 
     # 6c. Arrival & active appointment workflow hard-stop
     hard_stop_reason: Optional[str] = None

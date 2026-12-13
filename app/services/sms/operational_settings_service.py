@@ -459,6 +459,16 @@ def serialize_operational_settings(row: TenantOperationalSettings) -> dict[str, 
         "voice_trigger_message_2": row.voice_trigger_message_2 or DEFAULT_VOICE_TRIGGER_MESSAGE_2,
         "browser_alarm_enabled": bool(row.browser_alarm_enabled),
         "browser_alarm_volume": int(row.browser_alarm_volume),
+        "appointment_workflow_enabled": bool(row.appointment_workflow_enabled),
+        "appointment_grace_minutes": int(row.appointment_grace_minutes),
+        "appointment_followup_interval_minutes": int(row.appointment_followup_interval_minutes),
+        "appointment_max_followups": int(row.appointment_max_followups),
+        "appointment_no_show_threshold_minutes": int(row.appointment_no_show_threshold_minutes),
+        "appointment_ignore_buffer_on_late_reschedule": bool(
+            row.appointment_ignore_buffer_on_late_reschedule
+        ),
+        "appointment_auto_reschedule_enabled": bool(row.appointment_auto_reschedule_enabled),
+        "appointment_escalate_on_conflict": bool(row.appointment_escalate_on_conflict),
         "config_version": int(row.config_version),
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -601,6 +611,61 @@ def update_operational_settings(
     if "browser_alarm_volume" in updates and updates["browser_alarm_volume"] is not None:
         row.browser_alarm_volume = max(
             0, min(100, int(updates["browser_alarm_volume"]))
+        )
+
+    if (
+        "appointment_workflow_enabled" in updates
+        and updates["appointment_workflow_enabled"] is not None
+    ):
+        row.appointment_workflow_enabled = bool(updates["appointment_workflow_enabled"])
+    if (
+        "appointment_grace_minutes" in updates
+        and updates["appointment_grace_minutes"] is not None
+    ):
+        row.appointment_grace_minutes = max(
+            1, min(60, int(updates["appointment_grace_minutes"]))
+        )
+    if (
+        "appointment_followup_interval_minutes" in updates
+        and updates["appointment_followup_interval_minutes"] is not None
+    ):
+        row.appointment_followup_interval_minutes = max(
+            1, min(60, int(updates["appointment_followup_interval_minutes"]))
+        )
+    if (
+        "appointment_max_followups" in updates
+        and updates["appointment_max_followups"] is not None
+    ):
+        row.appointment_max_followups = max(
+            1, min(5, int(updates["appointment_max_followups"]))
+        )
+    if (
+        "appointment_no_show_threshold_minutes" in updates
+        and updates["appointment_no_show_threshold_minutes"] is not None
+    ):
+        row.appointment_no_show_threshold_minutes = max(
+            5, min(120, int(updates["appointment_no_show_threshold_minutes"]))
+        )
+    if (
+        "appointment_ignore_buffer_on_late_reschedule" in updates
+        and updates["appointment_ignore_buffer_on_late_reschedule"] is not None
+    ):
+        row.appointment_ignore_buffer_on_late_reschedule = bool(
+            updates["appointment_ignore_buffer_on_late_reschedule"]
+        )
+    if (
+        "appointment_auto_reschedule_enabled" in updates
+        and updates["appointment_auto_reschedule_enabled"] is not None
+    ):
+        row.appointment_auto_reschedule_enabled = bool(
+            updates["appointment_auto_reschedule_enabled"]
+        )
+    if (
+        "appointment_escalate_on_conflict" in updates
+        and updates["appointment_escalate_on_conflict"] is not None
+    ):
+        row.appointment_escalate_on_conflict = bool(
+            updates["appointment_escalate_on_conflict"]
         )
 
     row.config_version = int(row.config_version or 1) + 1

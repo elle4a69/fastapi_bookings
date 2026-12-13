@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from ..deps import DatabaseId, get_current_tenant, get_db, require_role
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...schemas.appointment_workflow import (
+    AppointmentAssistantMessageReplyResponse,
+    AppointmentAssistantMessageRequest,
+    AppointmentAssistantMessageResponse,
+    AppointmentAssistantThreadResponse,
+    AppointmentWorkflowAlertAckRequest,
+    AppointmentWorkflowAlertAckResponse,
+    AppointmentWorkflowCaseActionRequest,
     AppointmentWorkflowCaseDetailResponse,
     AppointmentWorkflowCaseListItem,
     AppointmentWorkflowEtaRequest,
@@ -21,13 +28,18 @@ from ...schemas.appointment_workflow import (
     AppointmentWorkflowRunCheckResponse,
 )
 from ...services.booking.appointment_workflow_service import (
+    AppointmentWorkflowAIError,
     AppointmentWorkflowConflictError,
     AppointmentWorkflowDeliveryError,
     AppointmentWorkflowNotFoundError,
     AppointmentWorkflowValidationError,
+    acknowledge_assistant_alerts,
+    execute_user_case_action,
     get_workflow_case_detail,
+    handle_user_enquiry_message,
+    list_assistant_thread,
     list_workflow_cases,
-    process_appointment_workflow_checks,
+    process_appointment_workflow_tick,
     record_staff_eta,
     reschedule_booking_atomically,
     resolve_workflow_case,
@@ -73,6 +85,116 @@ def list_cases(
     return [AppointmentWorkflowCaseListItem(**item) for item in items]
 
 
+# Static routes MUST be declared BEFORE /{case_id} to avoid path shadowing
+@router.get("/assistant/thread", response_model=AppointmentAssistantThreadResponse)
+def get_assistant_thread(
+    case_id: Optional[int] = Query(None, description="Optional case filter"),
+    limit: int = Query(100, ge=1, le=200),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(_STAFF_OR_PROVIDER_DEP),
+    db: Session = Depends(get_db),
+) -> AppointmentAssistantThreadResponse:
+    """Return persistent phone-redacted Appointment Assistant messages and unacked alert count."""
+    data = list_assistant_thread(
+        db,
+        tenant_id=tenant.id,
+        provider_id=_scoped_provider_id(current_user),
+        case_id=case_id,
+        limit=limit,
+    )
+    return AppointmentAssistantThreadResponse(
+        messages=[
+            AppointmentAssistantMessageResponse.model_validate(m) for m in data["messages"]
+        ],
+        unacked_alert_count=data["unacked_alert_count"],
+    )
+
+
+@router.post("/assistant/message", response_model=AppointmentAssistantMessageReplyResponse)
+async def post_assistant_message(
+    payload: AppointmentAssistantMessageRequest,
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(_STAFF_OR_PROVIDER_DEP),
+    db: Session = Depends(get_db),
+) -> AppointmentAssistantMessageReplyResponse:
+    """Send an operator enquiry to the Appointment Assistant (fails closed on AI error)."""
+    try:
+        result = await handle_user_enquiry_message(
+            db,
+            tenant_id=tenant.id,
+            user_id=current_user.id,
+            text=payload.text,
+            provider_id=_scoped_provider_id(current_user),
+            case_id=payload.case_id,
+        )
+    except AppointmentWorkflowNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from None
+    except AppointmentWorkflowValidationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from None
+    except AppointmentWorkflowAIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from None
+
+    return AppointmentAssistantMessageReplyResponse(
+        user_message=AppointmentAssistantMessageResponse.model_validate(
+            result["user_message"]
+        ),
+        assistant_message=AppointmentAssistantMessageResponse.model_validate(
+            result["assistant_message"]
+        ),
+    )
+
+
+@router.post("/alerts/ack", response_model=AppointmentWorkflowAlertAckResponse)
+def ack_workflow_alerts(
+    payload: Optional[AppointmentWorkflowAlertAckRequest] = Body(default=None),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(_STAFF_OR_PROVIDER_DEP),
+    db: Session = Depends(get_db),
+) -> AppointmentWorkflowAlertAckResponse:
+    """Acknowledge Appointment Assistant alerts and broadcast appointment_workflow_alert_acked."""
+    result = acknowledge_assistant_alerts(
+        db,
+        tenant_id=tenant.id,
+        provider_id=_scoped_provider_id(current_user),
+        case_id=payload.case_id if payload else None,
+        message_ids=payload.message_ids if payload else None,
+    )
+    db.commit()
+    return AppointmentWorkflowAlertAckResponse(**result)
+
+
+@router.post("/run-check", response_model=AppointmentWorkflowRunCheckResponse)
+async def run_workflow_check(
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(_STAFF_OR_PROVIDER_DEP),
+    db: Session = Depends(get_db),
+) -> AppointmentWorkflowRunCheckResponse:
+    """Manually trigger an appointment workflow monitoring sweep for the active scope."""
+    summary = await process_appointment_workflow_tick(
+        db,
+        tenant_id=tenant.id,
+        provider_id=_scoped_provider_id(current_user),
+        force=True,
+    )
+    db.commit()
+    return AppointmentWorkflowRunCheckResponse(
+        checked_bookings=summary.checked_bookings,
+        cases_created=summary.cases_created,
+        check_ins_sent=summary.check_ins_sent,
+        late_nudges_sent=summary.late_nudges_sent,
+        escalated=summary.escalated,
+        auto_resolved=summary.auto_resolved,
+    )
+
+
 @router.get("/{case_id}", response_model=AppointmentWorkflowCaseDetailResponse)
 def get_case_detail(
     case_id: DatabaseId,
@@ -95,27 +217,51 @@ def get_case_detail(
     return AppointmentWorkflowCaseDetailResponse(**detail)
 
 
-@router.post("/run-check", response_model=AppointmentWorkflowRunCheckResponse)
-def run_workflow_check(
+@router.post(
+    "/{case_id}/actions/{action}", response_model=AppointmentWorkflowCaseDetailResponse
+)
+async def run_case_action(
+    case_id: DatabaseId,
+    action: str,
+    payload: Optional[AppointmentWorkflowCaseActionRequest] = Body(default=None),
     tenant: Tenant = Depends(get_current_tenant),
     current_user: User = Depends(_STAFF_OR_PROVIDER_DEP),
     db: Session = Depends(get_db),
-) -> AppointmentWorkflowRunCheckResponse:
-    """Manually trigger an appointment workflow monitoring sweep for the active scope."""
-    summary = process_appointment_workflow_checks(
-        db,
-        tenant_id=tenant.id,
-        provider_id=_scoped_provider_id(current_user),
-    )
-    db.commit()
-    return AppointmentWorkflowRunCheckResponse(
-        checked_bookings=summary.checked_bookings,
-        cases_created=summary.cases_created,
-        check_ins_sent=summary.check_ins_sent,
-        late_nudges_sent=summary.late_nudges_sent,
-        escalated=summary.escalated,
-        auto_resolved=summary.auto_resolved,
-    )
+) -> AppointmentWorkflowCaseDetailResponse:
+    """Execute a 1-tap operator action (cancel_booking, dismiss, keep_slot, approve_reschedule, accept_slot)."""
+    provider_id = _scoped_provider_id(current_user)
+    try:
+        await execute_user_case_action(
+            db,
+            tenant_id=tenant.id,
+            case_id=case_id,
+            action=action,
+            actor_user_id=current_user.id,
+            provider_id=provider_id,
+            slot_index=payload.slot_index if payload else None,
+            new_start=payload.new_start if payload else None,
+            new_end=payload.new_end if payload else None,
+        )
+        db.commit()
+        detail = get_workflow_case_detail(
+            db, tenant_id=tenant.id, case_id=case_id, provider_id=provider_id
+        )
+    except AppointmentWorkflowNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from None
+    except AppointmentWorkflowValidationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from None
+    except AppointmentWorkflowConflictError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from None
+    return AppointmentWorkflowCaseDetailResponse(**detail)
 
 
 @router.post("/{case_id}/eta", response_model=AppointmentWorkflowCaseDetailResponse)
