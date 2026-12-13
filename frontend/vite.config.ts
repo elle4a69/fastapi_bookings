@@ -64,8 +64,8 @@ export default defineConfig({
         // Import custom Web Push notification handler alongside Workbox runtime.
         importScripts: ['/push-sw.js'],
         // API, short-link redirects, and Mapbox static paths are never SPA navigations.
-        // Excluding them keeps /api/*, /s/*, /a/*, and /map/* on the network path.
-        navigateFallbackDenylist: [/^\/api(?:\/|$)/, /^\/s(?:\/|$)/, /^\/a(?:\/|$)/, /^\/map(?:\/|$)/],
+        // Excluding them keeps /api/*, /s/*, /a/*, /c/*, and /map/* on the network path.
+        navigateFallbackDenylist: [/^\/api(?:\/|$)/, /^\/s(?:\/|$)/, /^\/a(?:\/|$)/, /^\/c(?:\/|$)/, /^\/map(?:\/|$)/],
         // Keep Workbox diagnostics out of browser consoles. In particular, a
         // denied API navigation must not emit a misleading "No route found"
         // message while the browser continues to the network.
@@ -89,6 +89,10 @@ export default defineConfig({
         changeOrigin: true,
       },
       '/a': {
+        target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:7080',
+        changeOrigin: true,
+      },
+      '/c': {
         target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:7080',
         changeOrigin: true,
       },

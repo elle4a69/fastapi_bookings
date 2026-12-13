@@ -246,12 +246,13 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
         except Exception as ai_ex:
             logger.error(f"Error in background AI job execution: {ai_ex}")
 
-        # Run repeated arrival alerts processing
+        # Run Arrivals v2 lifecycle tick (repeats, follow-ups, end warnings, deferred alarms,
+        # debounced waiting concierge, call timeouts, and voice-guard expiry)
         try:
-            from .arrival_service import process_repeated_arrival_alerts
-            process_repeated_arrival_alerts(db)
+            from .arrival_service import process_arrival_lifecycle_tick
+            await process_arrival_lifecycle_tick(db)
         except Exception as arrival_ex:
-            logger.error(f"Error in repeated arrival alerts execution: {arrival_ex}")
+            logger.error(f"Error in arrival lifecycle tick execution: {arrival_ex}")
 
         # Run bulk SMS campaign dispatch tick
         try:

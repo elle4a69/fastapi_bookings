@@ -40,13 +40,15 @@ def is_allowed_au_mobile_sender(raw_sender: str) -> bool:
 
 
 def _has_active_arrival_session(db: Session, conversation_id: int) -> bool:
-    """Return True when the conversation has an arrived, unacknowledged arrival session."""
+    """Return True when the conversation has an open, arrived, unacknowledged arrival session."""
     return (
         db.query(SmsArrivalSession.id)
         .filter(
             SmsArrivalSession.conversation_id == conversation_id,
             SmsArrivalSession.arrived_at.isnot(None),
             SmsArrivalSession.acknowledged_at.is_(None),
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
         )
         .first()
         is not None
@@ -389,9 +391,27 @@ async def process_inbound_webhook(
         db, account.tenant_id, account.id, norm_msg.sender
     )
 
+    # 6b-ii. Inbound SMS -> Arrival v2 tunnel (keyword check-in + live chat mirror)
+    from .arrival_service import handle_inbound_sms_arrival_tunnel
+
+    arrival_tunnel_result = None
+    try:
+        arrival_tunnel_result = handle_inbound_sms_arrival_tunnel(
+            db,
+            conversation=conversation,
+            inbound_body=norm_msg.body,
+            now=now_utc,
+        )
+    except Exception:
+        logger.warning(
+            "Inbound SMS arrival tunnel failed for conversation_id=%s",
+            conversation.id,
+            exc_info=True,
+        )
+
     # 6c. Arrival & active appointment workflow hard-stop
     hard_stop_reason: Optional[str] = None
-    if _has_active_arrival_session(db, conversation.id):
+    if arrival_tunnel_result is not None or _has_active_arrival_session(db, conversation.id):
         hard_stop_reason = "active_arrival_session"
     elif has_active_appointment_workflow_case(
         db,

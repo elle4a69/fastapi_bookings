@@ -62,6 +62,9 @@ class Booking(Base):
     has_itinerary_conflict = Column(Boolean, default=False, nullable=False, server_default=text("false"))
     itinerary_conflict = Column(Text, nullable=True)
 
+    # Port 2B: Client self-service reschedule limit counter
+    reschedule_count = Column(Integer, default=0, nullable=False, server_default=text("0"))
+
     @property
     def itinerary_conflict_reason(self) -> Optional[str]:
         return self.itinerary_conflict

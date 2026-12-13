@@ -398,12 +398,10 @@ async def redirect_general_short_link(
     )
 
 
-@router.get("/a/{code}", include_in_schema=False)
-async def redirect_arrival_short_link(
+def _resolve_encrypted_arrival_short_link(
+    db: Session,
     code: str,
-    db: Session = Depends(get_db),
-) -> RedirectResponse:
-    """Public redirect for encrypted arrival short links to /arrive#<token>."""
+) -> tuple[ShortLink, str]:
     now = datetime.now(timezone.utc)
     link = (
         db.query(ShortLink)
@@ -444,6 +442,11 @@ async def redirect_arrival_short_link(
             detail="Arrival session is unavailable.",
         )
     arrival_session, booking = row
+    if arrival_session.status == "closed" or arrival_session.closed_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session is unavailable.",
+        )
     if arrival_expires_at(arrival_session, booking) <= now:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -479,9 +482,32 @@ async def redirect_arrival_short_link(
         .values(click_count=ShortLink.click_count + 1, last_accessed_at=now)
     )
     db.commit()
+    return link, raw_token
 
+
+@router.get("/a/{code}", include_in_schema=False)
+async def redirect_arrival_short_link(
+    code: str,
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    """Public redirect for encrypted arrival short links to /arrive#<token>."""
+    _link, raw_token = _resolve_encrypted_arrival_short_link(db, code)
     return RedirectResponse(
         url=f"/arrive#{raw_token}",
+        status_code=status.HTTP_302_FOUND,
+        headers=_REDIRECT_SECURITY_HEADERS,
+    )
+
+
+@router.get("/c/{code}", include_in_schema=False)
+async def redirect_arrival_call_short_link(
+    code: str,
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    """Public redirect for encrypted arrival call wake-up links to /call#<token>."""
+    _link, raw_token = _resolve_encrypted_arrival_short_link(db, code)
+    return RedirectResponse(
+        url=f"/call#{raw_token}",
         status_code=status.HTTP_302_FOUND,
         headers=_REDIRECT_SECURITY_HEADERS,
     )

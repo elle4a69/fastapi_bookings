@@ -34,7 +34,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── addon.py                  # AddOn, ServiceAddOn (service add-ons and mappings)
 ├── appointment_workflow.py   # AppointmentWorkflowCase, AppointmentWorkflowEvent (autonomous monitoring, ETA, late nudges, atomic reschedule audit)
 ├── audit.py                  # AuditLog (immutable tenant/platform audit trail)
-├── booking.py                # Booking, ServiceMode (appointment lifecycle, in-call/out-call, idempotency)
+├── booking.py                # Booking, ServiceMode (appointment lifecycle, in-call/out-call, idempotency, reschedule_count)
 ├── booking_form.py           # BookingForm (persisted tenant-scoped configurable booking forms)
 ├── booking_series.py         # BookingSeries (recurring appointment series)
 ├── booking_slot_allocation.py# BookingSlotAllocation (discrete 15-minute slot allocation locking table)
@@ -73,7 +73,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── service_provider.py       # ServiceProvider (service-to-provider assignments)
 ├── short_link.py             # ShortLink (native Postgres general & Fernet-encrypted arrival short URLs)
 ├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode, debounce/cooldown/AU mobile controls)
-├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal (hashed-token arrival check-ins, live chat & WebRTC call signals)
+├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal, SmsArrivalCallSession (Arrivals v2 lifecycle, timers, voice guard, live chat with media_rel_path, and stateful WebRTC calls)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
 ├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls, deleted_at soft-delete)
 ├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)
@@ -115,7 +115,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `a3d7e9f1b854` (`a3d7e9f1b854_port2a_tenant_operational_settings.py`, chained off `f2c6d8e0a743`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `b4e8f0a2c965` (`b4e8f0a2c965_port2b_arrivals_v2_engine_and_calls.py`, chained off `a3d7e9f1b854`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

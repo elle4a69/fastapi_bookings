@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -21,7 +22,10 @@ from app.models.sms_conversation import SmsConversation
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.sms import arrival_concierge_service
-from app.services.sms.arrival_service import create_arrival_session
+from app.services.sms.arrival_service import (
+    create_arrival_session,
+    process_arrival_lifecycle_tick,
+)
 
 
 def _staff_headers(tenant: Tenant, user: User) -> dict[str, str]:
@@ -112,8 +116,8 @@ def arrival_v2_data(db_session):
         provider_id=provider_a.id,
         service_id=service_a.id,
         location_id=location_a.id,
-        start_time=now + timedelta(hours=1),
-        end_time=now + timedelta(hours=1, minutes=45),
+        start_time=now + timedelta(minutes=10),
+        end_time=now + timedelta(minutes=55),
         status=BookingStatus.CONFIRMED,
         idempotency_key="synthetic-arrival-v2-booking-a",
     )
@@ -247,15 +251,38 @@ def test_concierge_fails_closed_when_openai_key_missing(
     monkeypatch.setattr(arrival_concierge_service.settings, "OPENAI_API_KEY", "")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
+    # Chat is gated until check-in by default
+    blocked = client.post(
+        "/api/public/arrival/messages",
+        headers={"X-Arrival-Token": inv.token},
+        json={"body": "Where should I park?"},
+    )
+    assert blocked.status_code == 403
+
+    # Check in first
+    arrive_resp = client.post(
+        "/api/public/arrival/arrive",
+        headers={"X-Arrival-Token": inv.token},
+    )
+    assert arrive_resp.status_code == 200
+
     resp = client.post(
         "/api/public/arrival/messages",
         headers={"X-Arrival-Token": inv.token},
         json={"body": "Where should I park?"},
     )
-    assert resp.status_code == 503
-    assert resp.json()["error"]["code"] == "CONCIERGE_UNAVAILABLE"
+    assert resp.status_code == 201
+    assert resp.json()["concierge_status"] == "scheduled"
 
-    # Customer message is durably persisted; zero synthetic concierge fallback prose created.
+    # Run debounced lifecycle tick after delay -> fails closed with zero synthetic fallback prose
+    tick_stats = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session, now=datetime.now(timezone.utc) + timedelta(seconds=60)
+        )
+    )
+    assert tick_stats["concierge_failed"] == 1
+    assert tick_stats["concierge_replied"] == 0
+
     rows = (
         db_session.query(SmsArrivalMessage)
         .filter(SmsArrivalMessage.arrival_session_id == inv.session.id)
@@ -278,12 +305,29 @@ def test_concierge_fails_closed_when_openai_raises(
 
     monkeypatch.setattr(httpx.AsyncClient, "post", _failing_post)
 
+    assert (
+        client.post(
+            "/api/public/arrival/arrive",
+            headers={"X-Arrival-Token": inv.token},
+        ).status_code
+        == 200
+    )
+
     resp = client.post(
         "/api/public/arrival/messages",
         headers={"X-Arrival-Token": inv.token},
         json={"body": "I am outside the main door."},
     )
-    assert resp.status_code == 503
+    assert resp.status_code == 201
+    assert resp.json()["concierge_status"] == "scheduled"
+
+    tick_stats = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session, now=datetime.now(timezone.utc) + timedelta(seconds=60)
+        )
+    )
+    assert tick_stats["concierge_failed"] == 1
+    assert tick_stats["concierge_replied"] == 0
 
     rows = (
         db_session.query(SmsArrivalMessage)
@@ -310,7 +354,7 @@ def test_concierge_live_reply_and_staff_takeover_pauses_concierge(
                 "choices": [
                     {
                         "message": {
-                            "content": "Welcome! Visitor parking is right behind Suite 4A and our team has been notified."
+                            "content": "Got your message! I'll send you my room details for Suite 4A in just a moment."
                         }
                     }
                 ],
@@ -322,6 +366,14 @@ def test_concierge_live_reply_and_staff_takeover_pauses_concierge(
 
     monkeypatch.setattr(httpx.AsyncClient, "post", _ok_post)
 
+    assert (
+        client.post(
+            "/api/public/arrival/arrive",
+            headers={"X-Arrival-Token": inv.token},
+        ).status_code
+        == 200
+    )
+
     first = client.post(
         "/api/public/arrival/messages",
         headers={"X-Arrival-Token": inv.token},
@@ -329,10 +381,16 @@ def test_concierge_live_reply_and_staff_takeover_pauses_concierge(
     )
     assert first.status_code == 201
     data = first.json()
-    assert data["concierge_status"] == "replied"
+    assert data["concierge_status"] == "scheduled"
     assert data["customer_message"]["sender_type"] == "customer"
-    assert data["concierge_reply"]["sender_type"] == "concierge"
-    assert "Suite 4A" in data["concierge_reply"]["body"]
+
+    # Run debounced lifecycle tick -> generates live first-person concierge reply
+    tick_stats = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session, now=datetime.now(timezone.utc) + timedelta(seconds=60)
+        )
+    )
+    assert tick_stats["concierge_replied"] == 1
 
     # Incremental public message polling
     after_customer = client.get(
@@ -341,9 +399,10 @@ def test_concierge_live_reply_and_staff_takeover_pauses_concierge(
     )
     assert after_customer.status_code == 200
     assert len(after_customer.json()) == 1
-    assert after_customer.json()[0]["id"] == data["concierge_reply"]["id"]
+    assert after_customer.json()[0]["sender_type"] == "concierge"
+    assert "Suite 4A" in after_customer.json()[0]["body"]
 
-    # Staff reply pauses AI concierge
+    # Staff reply pauses AI concierge and dispatches outbound SMS
     headers_a = _staff_headers(arrival_v2_data["tenant_a"], arrival_v2_data["admin_a"])
     staff_reply = client.post(
         f"/api/admin/sms/arrivals/{inv.session.id}/messages",
@@ -352,9 +411,10 @@ def test_concierge_live_reply_and_staff_takeover_pauses_concierge(
     )
     assert staff_reply.status_code == 201
     assert staff_reply.json()["concierge_enabled"] is False
+    assert staff_reply.json()["sms_dispatched"] is True
     assert staff_reply.json()["message"]["sender_type"] == "staff"
 
-    # Subsequent customer message does NOT invoke OpenAI (even if API key is missing)
+    # Subsequent customer message does NOT schedule or invoke OpenAI
     monkeypatch.setattr(arrival_concierge_service.settings, "OPENAI_API_KEY", "")
     follow_up = client.post(
         "/api/public/arrival/messages",

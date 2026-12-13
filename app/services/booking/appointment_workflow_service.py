@@ -462,7 +462,12 @@ def process_appointment_workflow_checks(
 
         arrival = (
             db.query(SmsArrivalSession)
-            .filter(SmsArrivalSession.booking_id == booking.id)
+            .filter(
+                SmsArrivalSession.booking_id == booking.id,
+                SmsArrivalSession.status.notin_(["closed", "expired"]),
+                SmsArrivalSession.closed_at.is_(None),
+            )
+            .order_by(SmsArrivalSession.id.desc())
             .first()
         )
         if arrival is not None and arrival.arrived_at is not None:
@@ -506,7 +511,12 @@ def process_appointment_workflow_checks(
         # Arrival v2 cross-suppression: do not open or nudge if customer has already arrived
         arrival = (
             db.query(SmsArrivalSession)
-            .filter(SmsArrivalSession.booking_id == booking.id)
+            .filter(
+                SmsArrivalSession.booking_id == booking.id,
+                SmsArrivalSession.status.notin_(["closed", "expired"]),
+                SmsArrivalSession.closed_at.is_(None),
+            )
+            .order_by(SmsArrivalSession.id.desc())
             .first()
         )
         if arrival is not None and arrival.arrived_at is not None:
@@ -791,7 +801,8 @@ def reschedule_booking_atomically(
     booking_id: int,
     new_start: datetime,
     new_end: datetime,
-    actor_user_id: int,
+    actor_user_id: Optional[int] = None,
+    actor_type: str = "staff",
     notify_client: bool = False,
     provider_id: Optional[int] = None,
 ) -> Booking:
@@ -946,7 +957,7 @@ def reschedule_booking_atomically(
             db,
             case=case,
             event_type="rescheduled",
-            actor_type="staff",
+            actor_type=actor_type,
             actor_user_id=actor_user_id,
             idempotency_key=f"reschedule:{uuid.uuid4()}",
             meta={
@@ -964,7 +975,7 @@ def reschedule_booking_atomically(
                 booking=booking,
                 body=f"Your appointment has been updated to {formatted_time}.",
                 stage_key=f"reschedule_notify:{int(now_utc.timestamp())}",
-                author_type="staff",
+                author_type="system" if actor_user_id is None else "staff",
                 actor_user_id=actor_user_id,
             )
             if failure_code is not None or msg is None:
@@ -972,7 +983,7 @@ def reschedule_booking_atomically(
                     db,
                     case=case,
                     event_type="reschedule_notification_failed",
-                    actor_type="staff",
+                    actor_type=actor_type,
                     actor_user_id=actor_user_id,
                     idempotency_key=f"reschedule_notify_fail:{uuid.uuid4()}",
                     meta={"reason": failure_code or "sms_delivery_unavailable"},
@@ -982,7 +993,7 @@ def reschedule_booking_atomically(
                     db,
                     case=case,
                     event_type="reschedule_notification_sent",
-                    actor_type="staff",
+                    actor_type=actor_type,
                     actor_user_id=actor_user_id,
                     idempotency_key=f"reschedule_notify_sent:{msg.id}",
                     meta={"sms_message_id": msg.id},
@@ -1229,7 +1240,12 @@ def serialize_case_summary(
     booking = case.booking
     arrival = (
         db.query(SmsArrivalSession)
-        .filter(SmsArrivalSession.booking_id == case.booking_id)
+        .filter(
+            SmsArrivalSession.booking_id == case.booking_id,
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
+        )
+        .order_by(SmsArrivalSession.id.desc())
         .first()
     )
     return {

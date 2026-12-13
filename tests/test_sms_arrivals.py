@@ -111,8 +111,8 @@ def synthetic_arrival_data(db_session):
         client_id=client_a.id,
         provider_id=provider_a.id,
         service_id=service_a.id,
-        start_time=now + timedelta(hours=1),
-        end_time=now + timedelta(hours=1, minutes=30),
+        start_time=now + timedelta(minutes=10),
+        end_time=now + timedelta(minutes=40),
         status=BookingStatus.CONFIRMED,
         idempotency_key="synthetic-arrival-booking-a",
     )
@@ -121,8 +121,8 @@ def synthetic_arrival_data(db_session):
         client_id=client_b.id,
         provider_id=provider_b.id,
         service_id=service_b.id,
-        start_time=now + timedelta(hours=2),
-        end_time=now + timedelta(hours=2, minutes=30),
+        start_time=now + timedelta(minutes=15),
+        end_time=now + timedelta(minutes=45),
         status=BookingStatus.CONFIRMED,
         idempotency_key="synthetic-arrival-booking-b",
     )
@@ -201,7 +201,7 @@ def test_body_token_arrival_is_idempotent_and_minimal(
     assert first.json()["status"] == "arrived"
     assert second.status_code == 200
     assert second.json()["status"] == "already_arrived"
-    assert set(first.json()) == {"status", "arrived_at"}
+    assert set(first.json()) == {"status", "arrived_at", "deferred"}
 
     events = (
         db_session.query(SmsConversationEvent)
@@ -314,7 +314,7 @@ def test_acknowledge_requires_arrival_and_is_tenant_scoped(
         .all()
     )
     assert len(events) == 1
-    assert events[0].meta["closure"] is True
+    assert events[0].meta["arrival_session_id"] == arrival.id
 
 
 def test_staff_list_is_authenticated_tenant_scoped_and_contains_no_pii(
@@ -373,16 +373,22 @@ def test_checkin_fails_closed_when_conversation_loses_client_scope(
     assert response.status_code == 404
 
 
-def test_creation_rejects_duplicate_booking_capability(
+def test_creation_revokes_prior_session_on_reissue(
     db_session, synthetic_arrival_data
 ):
-    with pytest.raises(ArrivalStateError, match="already exists"):
-        create_arrival_session(
-            db_session,
-            tenant_id=synthetic_arrival_data["tenant_a"].id,
-            conversation_id=synthetic_arrival_data["conversation_a"].id,
-            booking_id=synthetic_arrival_data["booking_a"].id,
-        )
+    prior = synthetic_arrival_data["invitation_a"].session
+    reissued = create_arrival_session(
+        db_session,
+        tenant_id=synthetic_arrival_data["tenant_a"].id,
+        conversation_id=synthetic_arrival_data["conversation_a"].id,
+        booking_id=synthetic_arrival_data["booking_a"].id,
+    )
+    db_session.flush()
+    db_session.refresh(prior)
+    assert reissued.session.id != prior.id
+    assert prior.status == "closed"
+    assert prior.closed_at is not None
+    assert reissued.session.status == "invited"
 
 
 def test_repeated_alerts_use_durable_structural_deduplication(

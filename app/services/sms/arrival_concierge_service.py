@@ -1,4 +1,4 @@
-"""Fail-closed AI Waiting Concierge for Arrival v2 customer chat."""
+"""Fail-closed first-person sole-operator Waiting Concierge for Arrival v2 customer chat."""
 
 from __future__ import annotations
 
@@ -27,8 +27,7 @@ CONCIERGE_TIMEOUT_SECONDS = 20.0
 class ConciergeUnavailableError(RuntimeError):
     """Raised when the Waiting Concierge cannot generate a live LLM reply.
 
-    Callers MUST fail closed (HTTP 503) rather than substituting template or
-    heuristic prose.
+    Callers MUST fail closed rather than substituting template or heuristic prose.
     """
 
 
@@ -37,7 +36,9 @@ def _resolve_openai_api_key() -> str:
     if not api_key:
         api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
-        raise ConciergeUnavailableError("OpenAI API key is not configured for Waiting Concierge.")
+        raise ConciergeUnavailableError(
+            "OpenAI API key is not configured for Waiting Concierge."
+        )
     return api_key
 
 
@@ -68,19 +69,21 @@ def _build_concierge_system_prompt(db: Session, scoped: ScopedArrival) -> str:
         )
         location_name = loc[0] if loc else None
 
-    business_name = tenant[0] if tenant else "the venue"
-    service_name = service[0] if service else "their appointment"
-    provider_name = provider[0] if provider else "their specialist"
+    business_name = tenant[0] if tenant else "my studio"
+    service_name = service[0] if service else "your appointment"
+    provider_name = provider[0] if provider else "me"
     arrival_state = compute_arrival_state(scoped.session, scoped.booking)
 
     location_clause = f" Location: {location_name}." if location_name else ""
     return (
-        f"You are the friendly Waiting Concierge for {business_name}. "
-        f"The guest is here for {service_name} with {provider_name}.{location_clause} "
+        f"You are {provider_name} at {business_name}, a sole operator replying directly in first person "
+        f"('I', 'me', 'my') to a guest who has arrived for {service_name}.{location_clause} "
         f"Current check-in status: {arrival_state}. "
-        "Keep replies brief, warm, and helpful (1-3 sentences). "
-        "Never invent prices, medical advice, entry codes, or policies that are not provided. "
-        "If the guest needs direct staff action, confirm that the team can see their message in real time."
+        "Never refer to 'the team', 'our staff', or 'reception' — you work alone. "
+        "Keep replies warm, natural, calm, and very brief (1-2 short sentences). "
+        "Let the guest know you saw their message and will send room/entry details shortly. "
+        "NEVER invent apartment numbers, room numbers, door codes, buzzer codes, parking instructions, "
+        "prices, or medical advice that are not explicitly in the conversation."
     )
 
 
@@ -102,9 +105,31 @@ def _build_message_history(
         role = "user" if msg.sender_type == "customer" else "assistant"
         payload.append({"role": role, "content": msg.body})
 
-    if not recent_messages or recent_messages[-1].sender_type != "customer" or recent_messages[-1].body != customer_message:
+    if (
+        not recent_messages
+        or recent_messages[-1].sender_type != "customer"
+        or recent_messages[-1].body != customer_message
+    ):
         payload.append({"role": "user", "content": customer_message})
     return payload
+
+
+def _parse_openai_response(data: Any, fallback_model: str) -> tuple[str, dict[str, Any]]:
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not choices or not isinstance(choices, list):
+        raise ConciergeUnavailableError("Waiting concierge returned an empty response.")
+    message_obj = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = (message_obj.get("content") if isinstance(message_obj, dict) else "") or ""
+    reply_text = content.strip()
+    if not reply_text:
+        raise ConciergeUnavailableError("Waiting concierge returned blank content.")
+
+    metadata: dict[str, Any] = {
+        "model": data.get("model", fallback_model),
+        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else None,
+        "persona": "sole_operator_first_person",
+    }
+    return reply_text, metadata
 
 
 async def generate_concierge_reply(
@@ -113,7 +138,7 @@ async def generate_concierge_reply(
     scoped: ScopedArrival,
     customer_message: str,
 ) -> tuple[str, dict[str, Any]]:
-    """Generate a live OpenAI Waiting Concierge reply or fail closed."""
+    """Generate a live OpenAI first-person sole-operator Waiting Concierge reply or fail closed."""
 
     api_key = _resolve_openai_api_key()
     model = _resolve_concierge_model()
@@ -123,7 +148,7 @@ async def generate_concierge_reply(
     request_body = {
         "model": model,
         "messages": messages,
-        "max_tokens": 220,
+        "max_tokens": 180,
         "temperature": 0.4,
     }
     headers = {
@@ -146,19 +171,8 @@ async def generate_concierge_reply(
             scoped.session.id,
             type(exc).__name__,
         )
-        raise ConciergeUnavailableError("Waiting concierge model request failed.") from exc
+        raise ConciergeUnavailableError(
+            "Waiting concierge model request failed."
+        ) from exc
 
-    choices = data.get("choices") if isinstance(data, dict) else None
-    if not choices or not isinstance(choices, list):
-        raise ConciergeUnavailableError("Waiting concierge returned an empty response.")
-    message_obj = choices[0].get("message") if isinstance(choices[0], dict) else None
-    content = (message_obj.get("content") if isinstance(message_obj, dict) else "") or ""
-    reply_text = content.strip()
-    if not reply_text:
-        raise ConciergeUnavailableError("Waiting concierge returned blank content.")
-
-    metadata: dict[str, Any] = {
-        "model": data.get("model", model),
-        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else None,
-    }
-    return reply_text, metadata
+    return _parse_openai_response(data, model)

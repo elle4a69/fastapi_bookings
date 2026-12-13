@@ -246,7 +246,12 @@ def _ensure_arrival_short_link_for_booking(
     """Ensure an SmsArrivalSession + encrypted `/a/{code}` ShortLink exists and return its SMS URL."""
     existing_session = (
         db.query(SmsArrivalSession)
-        .filter(SmsArrivalSession.booking_id == booking.id)
+        .filter(
+            SmsArrivalSession.booking_id == booking.id,
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
+        )
+        .order_by(SmsArrivalSession.id.desc())
         .first()
     )
     if existing_session is not None:

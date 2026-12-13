@@ -21,6 +21,7 @@ app/core/
 ├── config.py                 # Global Settings & fail-closed production secret validators (SECRET_KEY, FLEXPRICE_*, CODEX_CONTROL_CENTRE_TOKEN, …)
 ├── operator_controls.py      # Voice assistant operator controls, settings schemas, and session concurrency limits
 ├── pagination.py             # Shared pagination helpers and response envelope utilities
+├── rate_limiter.py           # Shared SlowAPI Limiter instance (default 10/minute; per-route overrides via @limiter.limit)
 ├── redis.py                  # Sync & Async Redis connection pools, 'fb:' key formatting, ping healthcheck & fallback
 ├── security.py               # Passlib/Bcrypt hashing and HS256 JWT encode/decode with expected_purpose isolation
 ├── state_machine.py          # BookingStatus state machine (pending → confirmed → completed / cancelled)

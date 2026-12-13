@@ -257,3 +257,28 @@ def test_short_link_tenant_isolation_expiry_and_revocation(client, db_session):
 
     exp_resp = client.get(f"/s/{expired_link.code}", follow_redirects=False)
     assert exp_resp.status_code == 404
+
+
+def test_call_wake_short_link_redirects_to_call_fragment(client, db_session):
+    tenant, _admin, headers = _seed_tenant_admin(db_session, "callwake")
+    invitation = _seed_arrival_invitation(db_session, tenant)
+
+    created = client.post(
+        "/api/admin/short-links",
+        json={
+            "kind": "arrival",
+            "arrival_session_id": invitation.session.id,
+            "arrival_token": invitation.token,
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    code = created.json()["code"]
+
+    redir = client.get(f"/c/{code}", follow_redirects=False)
+    assert redir.status_code == 302
+    assert redir.headers["location"] == f"/call#{invitation.token}"
+    assert redir.headers["cache-control"] == "no-store"
+    assert redir.headers["referrer-policy"] == "no-referrer"
+    assert redir.headers["x-content-type-options"] == "nosniff"
+    assert redir.headers["x-robots-tag"] == "noindex, nofollow"

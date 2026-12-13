@@ -31,6 +31,8 @@ from ...services.sms.arrival_service import (
     ArrivalNotFoundError,
     ArrivalStateError,
     acknowledge_arrival as acknowledge_arrival_service,
+    acknowledge_booking_end_warning,
+    get_active_voice_guard,
 )
 from ...services.sms.operational_settings_service import (
     DEFAULT_ARRIVAL_SMS_KEYWORDS,
@@ -98,6 +100,8 @@ class MobileAppConfigResponse(BaseModel):
     voiceTriggerPhrase: str
     voiceTriggerMessage1: str
     voiceTriggerMessage2: str
+    voiceGuardActive: bool = False
+    voiceGuardUntil: Optional[str] = None
     defaultStartPath: str
     androidLatestVersionCode: int
     androidLatestVersionName: str
@@ -487,6 +491,9 @@ def _build_tenant_snapshot(db: Session, tenant_id: int) -> dict[str, Any]:
             Booking.tenant_id == tenant_id,
             SmsArrivalSession.arrived_at.isnot(None),
             SmsArrivalSession.acknowledged_at.is_(None),
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
+            SmsArrivalSession.deferred_loud_alert_at.is_(None),
         )
         .order_by(SmsArrivalSession.arrived_at.asc())
         .limit(50)
@@ -508,12 +515,45 @@ def _build_tenant_snapshot(db: Session, tenant_id: int) -> dict[str, Any]:
             )
         )
 
+    end_warning_rows = (
+        db.query(SmsArrivalSession, Booking)
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .filter(
+            Booking.tenant_id == tenant_id,
+            SmsArrivalSession.booking_end_alarm_active.is_(True),
+            SmsArrivalSession.booking_end_alarm_acked_at.is_(None),
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
+        )
+        .order_by(SmsArrivalSession.booking_end_alarm_at.asc())
+        .limit(50)
+        .all()
+    )
+    active_end_warnings: list[dict[str, Any]] = []
+    for sess, booking in end_warning_rows:
+        active_end_warnings.append(
+            build_declarative_alert_envelope(
+                "booking_end_warning",
+                {
+                    "arrival_session_id": sess.id,
+                    "booking_id": booking.id,
+                    "category": "booking_end_warning",
+                    "behavior": "continuous_until_ack",
+                    "targetAlertId": f"end_warning:{sess.id}",
+                    "ackEndpoint": f"/api/mobile/arrivals/{sess.id}/ack-end-warning",
+                    "maxDurationMs": 30_000,
+                    "title": "Appointment Ending Soon",
+                    "bodyLines": ["Appointment is ending soon."],
+                },
+            )
+        )
+
     return {
         "eventType": "snapshot",
         "configVersion": int(cfg.config_version),
         "frontendBuildId": _resolve_frontend_build_id(),
         "activeArrivals": active_arrivals,
-        "activeEndWarnings": [],
+        "activeEndWarnings": active_end_warnings,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -646,6 +686,8 @@ async def get_mobile_app_config(
         for item in normalize_quick_replies(cfg.arrival_quick_replies_json)
     ]
 
+    voice_guard_until = get_active_voice_guard(db, tenant.id)
+
     return MobileAppConfigResponse(
         configVersion=int(cfg.config_version),
         frontendBuildId=_resolve_frontend_build_id(),
@@ -665,6 +707,8 @@ async def get_mobile_app_config(
         voiceTriggerPhrase=cfg.voice_trigger_phrase,
         voiceTriggerMessage1=cfg.voice_trigger_message_1,
         voiceTriggerMessage2=cfg.voice_trigger_message_2,
+        voiceGuardActive=voice_guard_until is not None,
+        voiceGuardUntil=voice_guard_until.isoformat() if voice_guard_until else None,
         defaultStartPath="/admin/calendar",
         androidLatestVersionCode=1,
         androidLatestVersionName="1.0.0",
@@ -823,40 +867,28 @@ async def mobile_acknowledge_arrival(
 async def mobile_ack_end_warning(
     arrival_id: DatabaseId,
     tenant: Tenant = Depends(get_current_tenant),
-    _user: User = Depends(get_current_mobile_user),
+    user: User = Depends(get_current_mobile_user),
     db: Session = Depends(get_db),
 ) -> EndWarningAckResponse:
     """Acknowledge a booking-end warning alert for a tenant-owned arrival session and
     broadcast a ``silence`` event to all connected mobile/browser clients.
     """
-    row = (
-        db.query(SmsArrivalSession, Booking)
-        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
-        .filter(
-            SmsArrivalSession.id == arrival_id,
-            Booking.tenant_id == tenant.id,
+    try:
+        mutation = acknowledge_booking_end_warning(
+            db,
+            tenant_id=tenant.id,
+            arrival_id=arrival_id,
+            actor_user_id=user.id,
         )
-        .first()
-    )
-    if row is None:
+    except ArrivalNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Arrival session not found.",
-        )
+        ) from None
 
-    session_row, booking = row
-    now = datetime.now(timezone.utc)
-    arrival_event_broker.publish_tenant_event(
-        tenant.id,
-        "booking_end_warning_acked",
-        {
-            "arrival_session_id": session_row.id,
-            "booking_id": booking.id,
-            "targetAlertId": f"end_warning:{session_row.id}",
-        },
-    )
+    db.commit()
     return EndWarningAckResponse(
-        status="acknowledged",
-        arrival_id=session_row.id,
-        acknowledged_at=now,
+        status="acknowledged" if mutation.changed else "already_acknowledged",
+        arrival_id=mutation.scoped.session.id,
+        acknowledged_at=mutation.scoped.session.booking_end_alarm_acked_at,
     )

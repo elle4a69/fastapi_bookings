@@ -88,7 +88,12 @@ from .sms_message import SmsMessage
 from .sms_receipt import SmsInboundReceipt, SmsDeliveryReceipt
 from .sms_outbox import SmsOutboundJob, SmsAiJob, SmsConversationEvent, SmsNote
 from .sms_knowledge import SmsKnowledgeEntry, SmsPromptProfile
-from .sms_arrival import SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal
+from .sms_arrival import (
+    SmsArrivalSession,
+    SmsArrivalMessage,
+    SmsArrivalCallSignal,
+    SmsArrivalCallSession,
+)
 from .web_push import WebPushSubscription
 from .sms_quick_tool import SmsQuickTool
 from .sms_booking_proposal import SmsBookingProposal
@@ -234,6 +239,7 @@ __all__ = [
     "SmsArrivalSession",
     "SmsArrivalMessage",
     "SmsArrivalCallSignal",
+    "SmsArrivalCallSession",
     "WebPushSubscription",
     "SmsQuickTool",
     "SmsBookingProposal",

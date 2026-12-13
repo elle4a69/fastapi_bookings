@@ -21,12 +21,12 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from .core.config import settings
+from .core.rate_limiter import limiter
 from .db.database import Base, engine, get_db
 from .services.curation.pii_scrubber import scrub_pii
 
@@ -357,9 +357,6 @@ async def app_lifespan(app: FastAPI):
     from .core.telemetry import shutdown_telemetry
     shutdown_telemetry()
 
-
-
-limiter = Limiter(key_func=get_remote_address, default_limits=["10/minute"])
 
 
 class PublicRouteRateLimitMiddleware(SlowAPIMiddleware):
