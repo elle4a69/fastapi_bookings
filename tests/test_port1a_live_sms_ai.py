@@ -663,3 +663,91 @@ def test_soft_delete_and_catch_up_endpoints(client, db_session, port1a_env):
 
     listed = client.get("/api/admin/sms/conversations", headers=port1a_env["headers1"]).json()
     assert not any(c["id"] == conv1.id for c in listed)
+
+
+def test_suppress_recently_sent_links_time_window_dangling_colon_and_identity_bypass(port1a_env):
+    """Verify >24h link retention, dangling-colon retention, identity/bio bypass, and <24h suppression."""
+    from types import SimpleNamespace
+
+    conv = port1a_env["conv1"]
+    now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    old_out = SmsMessage(
+        tenant_id=conv.tenant_id,
+        provider_id=conv.provider_id,
+        sms_account_id=conv.sms_account_id,
+        conversation_id=conv.id,
+        body="See details at example.com/rates",
+        direction="outbound",
+        author_type="ai",
+        status="sent",
+        occurred_at=now - timedelta(hours=25),
+    )
+    recent_out = SmsMessage(
+        tenant_id=conv.tenant_id,
+        provider_id=conv.provider_id,
+        sms_account_id=conv.sms_account_id,
+        conversation_id=conv.id,
+        body="See details at example.com/rates",
+        direction="outbound",
+        author_type="ai",
+        status="sent",
+        occurred_at=now - timedelta(hours=2),
+    )
+    timeless_out = SimpleNamespace(
+        direction="outbound",
+        status="sent",
+        body="See details at example.com/rates",
+    )
+
+    # 1. >24h link retention: prior link older than 24h is NOT suppressed
+    retained_old = suppress_recently_sent_links(
+        "Sure! Visit example.com/rates for info.",
+        [old_out],
+        "Thanks!",
+        reference_time=now,
+    )
+    assert "example.com/rates" in retained_old
+
+    # 2. <24h duplicate suppression: recent link IS suppressed when unrequested and no dangling colon
+    suppressed_recent = suppress_recently_sent_links(
+        "Sure! Visit example.com/rates for info.",
+        [recent_out],
+        "Thanks!",
+        reference_time=now,
+    )
+    assert "example.com/rates" not in suppressed_recent
+
+    # Timestamp-less history messages are still treated as recent
+    suppressed_timeless = suppress_recently_sent_links(
+        "Sure! Visit example.com/rates for info.",
+        [timeless_out],
+        "Thanks!",
+        reference_time=now,
+    )
+    assert "example.com/rates" not in suppressed_timeless
+
+    # 3. Dangling-colon retention: never strip a URL if removal leaves a trailing colon
+    kept_colon = suppress_recently_sent_links(
+        "You can check my profile here: example.com/rates",
+        [recent_out],
+        "Sounds good",
+        reference_time=now,
+    )
+    assert kept_colon == "You can check my profile here: example.com/rates"
+
+    # 4. Identity / bio / profile request bypasses recent suppression
+    for prompt in (
+        "Sorry, who is this?",
+        "Who's this?",
+        "Sorry I can't remember",
+        "Can you send me your bio?",
+        "Profile please",
+    ):
+        kept_identity = suppress_recently_sent_links(
+            "Hi! It's Ava, see example.com/rates for my details.",
+            [recent_out],
+            prompt,
+            reference_time=now,
+        )
+        assert "example.com/rates" in kept_identity, f"Expected link retained for prompt: {prompt!r}"

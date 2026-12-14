@@ -1,6 +1,6 @@
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 from sqlalchemy.orm import Session
 
@@ -71,13 +71,31 @@ def _normalise_url_for_comparison(url: str) -> str:
     return cleaned.rstrip("/").lower()
 
 
+def _coerce_utc_datetime(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    return None
+
+
 def customer_explicitly_requests_link(message: str) -> bool:
-    """Allow repeating a link only when the customer explicitly asks for one."""
-    normalised = str(message or "").lower()
+    """Allow repeating a link when the customer asks for it or asks who is texting."""
+    normalised = str(message or "").lower().replace("’", "'")
     return bool(
         re.search(
-            r"\b(?:send|share|give|need|want|where(?:'s| is)|what(?:'s| is)).{0,40}\b(?:link|url|website|web\s*site|page)\b"
-            r"|\b(?:link|url|website|web\s*site|page).{0,40}\b(?:again|please)\b",
+            r"\b(?:send|share|give|need|want|where(?:'s| is)|what(?:'s| is)).{0,40}\b(?:link|url|website|web\s*site|page|bio|profile)\b"
+            r"|\b(?:link|url|website|web\s*site|page|bio|profile).{0,40}\b(?:again|please)\b"
+            r"|\b(?:who(?:'s| is)\s+this|can'?t\s+remember)\b",
             normalised,
         )
     )
@@ -118,15 +136,28 @@ def suppress_recently_sent_links(
     reply: str,
     history_messages: List[Any],
     customer_message: str,
+    *,
+    max_age_hours: float = 24.0,
+    reference_time: Optional[datetime] = None,
 ) -> str:
-    """Remove URLs already sent in this conversation unless customer explicitly requested them again."""
+    """Remove URLs sent within max_age_hours unless requested again or stripping leaves a dangling colon."""
     if customer_explicitly_requests_link(customer_message):
         return reply
+    ref_utc = _coerce_utc_datetime(reference_time) or datetime.now(timezone.utc)
+    cutoff = ref_utc - timedelta(hours=max_age_hours)
     prior_urls = set()
     for msg in history_messages[-100:]:
         direction = getattr(msg, "direction", None)
         status_val = getattr(msg, "status", None)
         if direction == "outbound" and status_val not in {"failed", "discarded", "cancelled"}:
+            raw_ts = (
+                getattr(msg, "occurred_at", None)
+                or getattr(msg, "created_at", None)
+                or getattr(msg, "at", None)
+            )
+            msg_ts = _coerce_utc_datetime(raw_ts)
+            if msg_ts is not None and msg_ts < cutoff:
+                continue
             body_text = str(getattr(msg, "body", "") or "")
             for url in OUTGOING_URL_RE.findall(body_text):
                 prior_urls.add(_normalise_url_for_comparison(url))
@@ -137,7 +168,12 @@ def suppress_recently_sent_links(
         if _normalise_url_for_comparison(url) in prior_urls
     }
     for url in repeated_urls:
-        reply = reply.replace(url, "")
+        candidate = reply.replace(url, "")
+        candidate = re.sub(r"[ \t]+\n", "\n", candidate)
+        candidate = re.sub(r"\n{3,}", "\n\n", candidate)
+        if re.search(r":\s*$", candidate.strip()):
+            continue
+        reply = candidate
     reply = re.sub(r"[ \t]+\n", "\n", reply)
     reply = re.sub(r"\n{3,}", "\n\n", reply)
     return reply.strip()
