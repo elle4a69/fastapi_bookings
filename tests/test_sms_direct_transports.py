@@ -427,11 +427,12 @@ def test_android_gateway_send_sms_mms_and_failed_state():
 
     assert sms_res.ok is True
     assert sms_res.provider_message_id == expected_uuid
+    assert sms_res.delivery_status == "pending"
     assert calls[0]["url"] == "https://gw.example.test/api/3rdparty/v1/message"
     assert calls[0]["auth"] == ("gw_user", "gw_password")
     assert calls[0]["json"] == {
         "id": expected_uuid,
-        "phoneNumbers": ["61411000004"],
+        "phoneNumbers": ["+61411000004"],
         "textMessage": {"text": "Hello from SIM 2"},
         "simNumber": 2,
     }
@@ -700,7 +701,10 @@ def test_outbox_worker_forwards_attachments_and_non_retryable_fail_closed(db_ses
     db_session.add(conv)
     db_session.flush()
 
-    attachments = [{"contentType": "image/png", "name": "map.png", "data": "iVBORw0KGgo="}]
+    valid_1x1_png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    attachments = [{"contentType": "image/png", "name": "map.png", "data": valid_1x1_png_b64}]
     msg = SmsMessage(
         tenant_id=tenant.id,
         provider_id=provider.id,
@@ -734,7 +738,7 @@ def test_outbox_worker_forwards_attachments_and_non_retryable_fail_closed(db_ses
     db_session.refresh(job)
     db_session.refresh(msg)
     assert job.status == "SUCCESS"
-    assert msg.status == "sent"
+    assert msg.status == "pending"
     assert msg.provider_message_id == "gw-mms-1"
     assert len(calls) == 1
     assert calls[0]["json"]["mmsMessage"]["attachments"] == attachments

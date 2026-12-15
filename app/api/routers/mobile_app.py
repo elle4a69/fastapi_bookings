@@ -320,7 +320,7 @@ def build_declarative_alert_envelope(
         "silence",
     ):
         behavior = "silence"
-    elif wire_event_type in ("arrival_message", "new_booking", "booking_created"):
+    elif wire_event_type in ("arrival_message", "new_booking", "booking_created", "sms_delivery_failed", "sms_delivery_stalled"):
         behavior = "burst"
     else:
         behavior = "burst"
@@ -340,6 +340,8 @@ def build_declarative_alert_envelope(
             "appointment_workflow_alert_acked",
         ):
             category = "appointment_workflow"
+        elif wire_event_type in ("sms_delivery_failed", "sms_delivery_stalled"):
+            category = "sms_delivery"
         elif wire_event_type in (
             "arrival_activated",
             "arrival_repeat",
@@ -362,6 +364,8 @@ def build_declarative_alert_envelope(
         target_alert_id = f"end_warning:{session_id_str}"
     elif category == "appointment_workflow" and case_id_str:
         target_alert_id = f"workflow:{case_id_str}"
+    elif category == "sms_delivery" and clean_data.get("messageId") is not None:
+        target_alert_id = f"sms_delivery:{clean_data['messageId']}"
     elif session_id_str:
         target_alert_id = f"arrival:{session_id_str}"
     else:
@@ -422,6 +426,11 @@ def build_declarative_alert_envelope(
         "incoming_call": "Incoming Customer Call",
         "booking_end_warning": "Booking Ending Soon",
         "appointment_workflow": "Appointment Assistant Alert",
+        "sms_delivery": (
+            "SMS Delivery Stalled"
+            if wire_event_type == "sms_delivery_stalled"
+            else "SMS Delivery Failed"
+        ),
     }
     raw_title = str(clean_data.get("title") or "").strip() or default_titles.get(
         category, "Operational Alert"
@@ -437,7 +446,12 @@ def build_declarative_alert_envelope(
                 body_lines.append(text)
     else:
         fallback_body = (
-            str(clean_data.get("body") or clean_data.get("message") or "").strip()
+            str(
+                clean_data.get("body")
+                or clean_data.get("message")
+                or clean_data.get("reason")
+                or ""
+            ).strip()
         )
         if fallback_body:
             body_lines.append(redact_phone_numbers(fallback_body))
@@ -449,6 +463,11 @@ def build_declarative_alert_envelope(
                 "incoming_call": "Incoming voice call on an active arrival session.",
                 "booking_end_warning": "Appointment is ending soon.",
                 "appointment_workflow": "An appointment workflow case requires your attention.",
+                "sms_delivery": (
+                    "An outbound SMS has stalled in the Android gateway and may need retry."
+                    if wire_event_type == "sms_delivery_stalled"
+                    else "An outbound SMS failed to deliver via the Android gateway."
+                ),
             }
             default_line = default_bodies.get(category)
             if default_line:
@@ -464,12 +483,16 @@ def build_declarative_alert_envelope(
 
     if clean_data.get("forceMaxAlarmVolume") is not None:
         force_max_volume = bool(clean_data["forceMaxAlarmVolume"])
+    elif category == "sms_delivery":
+        force_max_volume = False
     else:
         force_max_volume = behavior in ("continuous_until_ack", "burst")
 
     # deepLinkPath
     default_deep_link = (
-        "/admin/sms-assistant?tab=workflows"
+        "/admin/sms-assistant"
+        if category == "sms_delivery"
+        else "/admin/sms-assistant?tab=workflows"
         if category == "appointment_workflow"
         else f"/admin/sms-assistant?tab=arrivals&session={session_id_str}"
         if session_id_str

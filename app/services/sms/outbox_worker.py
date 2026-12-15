@@ -5,19 +5,172 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from sqlalchemy.orm import Session
 from ...db.database import SessionLocal
-from ...models.sms_outbox import SmsOutboundJob
+from ...models.sms_outbox import SmsConversationEvent, SmsOutboundJob
 from ...models.sms_account import SmsAccount
 from ...models.sms_message import SmsMessage
 from ...models.sms_conversation import SmsConversation
+from .operations_service import (
+    MMS_DELIVERY_MAX_BYTES,
+    MmsImageOptimizationError,
+    load_mms_image_bytes,
+    optimize_mms_image_attachment,
+)
 from .transports import get_transport_adapter
 from .transports.base import OutboundSmsCommand
 
 logger = logging.getLogger(__name__)
 
+_RETRY_BACKOFF_SECONDS = (15, 45, 120, 300)
+_DELIVERY_RECONCILE_POLL_INTERVAL_SECONDS = 30
+_ANDROID_GATEWAY_STALL_SECONDS = 120
+_last_delivery_reconcile_check_at: datetime | None = None
 _BOOKING_REMINDER_POLL_INTERVAL_SECONDS = 30
 _last_booking_reminder_check_at: datetime | None = None
 _APPOINTMENT_WORKFLOW_POLL_INTERVAL_SECONDS = 15
 _last_appointment_workflow_check_at: datetime | None = None
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+async def reconcile_pending_android_gateway_messages(
+    db: Session,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Poll android-sms-gateway for pending outbound messages and reconcile delivery states.
+
+    Network calls run strictly outside DB write transactions; DB commits occur before SSE broadcasts.
+    """
+    check_now = _as_utc(now) or datetime.now(timezone.utc)
+    rows = (
+        db.query(SmsMessage, SmsAccount)
+        .join(SmsAccount, SmsAccount.id == SmsMessage.sms_account_id)
+        .filter(
+            SmsMessage.direction == "outbound",
+            SmsMessage.status == "pending",
+            SmsMessage.provider_message_id.isnot(None),
+            SmsAccount.transport_type == "android_gateway",
+            SmsAccount.is_enabled.is_(True),
+        )
+        .order_by(SmsMessage.id.asc())
+        .limit(50)
+        .all()
+    )
+    if not rows:
+        return 0
+
+    snapshots = [
+        (
+            msg.id,
+            msg.tenant_id,
+            msg.conversation_id,
+            str(msg.provider_message_id),
+            _as_utc(msg.occurred_at or msg.received_at),
+            account,
+        )
+        for msg, account in rows
+    ]
+
+    adapter = get_transport_adapter("android_gateway")
+    poll_results: list[tuple[int, int, int, str, datetime | None, object]] = []
+    for msg_id, tenant_id, conv_id, provider_msg_id, occurred_at, account in snapshots:
+        update = None
+        if hasattr(adapter, "fetch_message_status"):
+            update = await adapter.fetch_message_status(account, provider_msg_id)
+        poll_results.append((msg_id, tenant_id, conv_id, provider_msg_id, occurred_at, update))
+
+    updated_count = 0
+    sse_notifications: list[tuple[int, str, dict]] = []
+    for msg_id, tenant_id, conv_id, provider_msg_id, occurred_at, update in poll_results:
+        msg = db.query(SmsMessage).filter(SmsMessage.id == msg_id).first()
+        if msg is None or msg.status != "pending":
+            continue
+
+        if update is not None and getattr(update, "status", None) in {"delivered", "sent"}:
+            msg.status = update.status
+            updated_count += 1
+        elif update is not None and getattr(update, "status", None) == "failed":
+            err_text = (
+                getattr(update, "error_message", None)
+                or "Android SMS Gateway reported delivery failure."
+            )
+            msg.status = "failed"
+            meta_copy = dict(msg.ai_metadata) if isinstance(msg.ai_metadata, dict) else {}
+            meta_copy["delivery_error"] = err_text
+            msg.ai_metadata = meta_copy
+            db.add(
+                SmsConversationEvent(
+                    tenant_id=tenant_id,
+                    conversation_id=conv_id,
+                    type="sms_delivery_failed",
+                    meta={
+                        "message_id": msg_id,
+                        "provider_message_id": provider_msg_id,
+                        "reason": err_text,
+                    },
+                )
+            )
+            sse_notifications.append(
+                (
+                    tenant_id,
+                    "sms_delivery_failed",
+                    {
+                        "messageId": msg_id,
+                        "conversationId": conv_id,
+                        "status": "failed",
+                        "reason": err_text,
+                    },
+                )
+            )
+            updated_count += 1
+        elif occurred_at is not None and (check_now - occurred_at).total_seconds() >= _ANDROID_GATEWAY_STALL_SECONDS:
+            stall_reason = (
+                f"Android SMS Gateway has not confirmed delivery after {_ANDROID_GATEWAY_STALL_SECONDS}s."
+            )
+            msg.status = "stalled"
+            meta_copy = dict(msg.ai_metadata) if isinstance(msg.ai_metadata, dict) else {}
+            meta_copy["delivery_error"] = stall_reason
+            msg.ai_metadata = meta_copy
+            db.add(
+                SmsConversationEvent(
+                    tenant_id=tenant_id,
+                    conversation_id=conv_id,
+                    type="sms_delivery_stalled",
+                    meta={
+                        "message_id": msg_id,
+                        "provider_message_id": provider_msg_id,
+                        "reason": stall_reason,
+                    },
+                )
+            )
+            sse_notifications.append(
+                (
+                    tenant_id,
+                    "sms_delivery_stalled",
+                    {
+                        "messageId": msg_id,
+                        "conversationId": conv_id,
+                        "status": "stalled",
+                        "reason": stall_reason,
+                    },
+                )
+            )
+            updated_count += 1
+
+    if updated_count > 0:
+        db.commit()
+
+    if sse_notifications:
+        from .arrival_event_broker import arrival_event_broker
+
+        for tenant_id, event_type, payload in sse_notifications:
+            arrival_event_broker.publish_tenant_event(tenant_id, event_type, payload)
+
+    return updated_count
 
 async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
     """Fetch and process enqueued SMS outbound jobs with lease locking."""
@@ -119,33 +272,6 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 db.commit()
                 continue
 
-            # Dispatch-time opt-out defense-in-depth re-check (except single statutory STOP confirmation)
-            is_opt_out_confirmation = bool(
-                message.author_type == "system"
-                and (message.ai_metadata or {}).get("opt_out_confirmation")
-            )
-            if not is_opt_out_confirmation:
-                from .bulk_campaign_service import is_phone_opted_out
-
-                if is_phone_opted_out(
-                    db,
-                    conversation.tenant_id,
-                    account.id,
-                    conversation.customer_address,
-                ):
-                    logger.info(
-                        "Skipping SmsOutboundJob %s: recipient opted out on account %s.",
-                        job.id,
-                        account.id,
-                    )
-                    job.status = "FAILED"
-                    job.lease_token = None
-                    job.lease_expires_at = None
-                    job.error_log = "Recipient opted out of SMS on this account."
-                    message.status = "cancelled"
-                    db.commit()
-                    continue
-
             # Check rate limits & quiet hours
             from .rate_limit_service import check_rate_limit_and_quiet_hours
             if not check_rate_limit_and_quiet_hours(db, account):
@@ -164,31 +290,72 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 if not clean_to:
                     raise ValueError(f"Invalid customer phone number: {conversation.customer_address}")
 
-                # Prepare command (including optional MMS attachments from ai_metadata)
+                # Prepare command (including optional MMS attachments compressed to <= 850 KB)
                 raw_attachments = (message.ai_metadata or {}).get("attachments") or []
                 attachments = []
-                if isinstance(raw_attachments, list):
-                    from .operations_service import load_mms_image_bytes
-
-                    for att in raw_attachments:
-                        if not isinstance(att, dict):
-                            continue
+                if isinstance(raw_attachments, list) and raw_attachments:
+                    valid_dicts = [att for att in raw_attachments if isinstance(att, dict)]
+                    per_attachment_budget = max(
+                        64 * 1024,
+                        MMS_DELIVERY_MAX_BYTES // max(1, len(valid_dicts)),
+                    )
+                    total_attachment_bytes = 0
+                    for att in valid_dicts:
+                        content_type = str(att.get("content_type") or att.get("contentType") or "image/jpeg")
+                        att_name = str(att.get("filename") or att.get("name") or att.get("media_rel_path") or "attachment.jpg")
                         if att.get("media_rel_path"):
                             raw_bytes = load_mms_image_bytes(str(att["media_rel_path"]))
+                            optimized = optimize_mms_image_attachment(
+                                raw_bytes,
+                                content_type=content_type,
+                                filename=att_name,
+                                max_bytes=per_attachment_budget,
+                            )
+                            total_attachment_bytes += optimized["size_bytes"]
                             attachments.append(
                                 {
-                                    "contentType": str(att.get("content_type") or att.get("contentType") or "image/jpeg"),
-                                    "name": str(att.get("filename") or att.get("name") or att["media_rel_path"]),
-                                    "data": base64.b64encode(raw_bytes).decode("ascii"),
+                                    "contentType": optimized["contentType"],
+                                    "name": optimized["name"],
+                                    "data": base64.b64encode(optimized["bytes"]).decode("ascii"),
                                 }
                             )
                         elif att.get("data"):
-                            attachments.append(att)
+                            if content_type.lower().startswith("image/"):
+                                try:
+                                    raw_bytes = base64.b64decode(str(att["data"]), validate=True)
+                                except Exception as b64_exc:
+                                    raise MmsImageOptimizationError("Invalid base64 MMS image attachment.") from b64_exc
+                                optimized = optimize_mms_image_attachment(
+                                    raw_bytes,
+                                    content_type=content_type,
+                                    filename=att_name,
+                                    max_bytes=per_attachment_budget,
+                                )
+                                total_attachment_bytes += optimized["size_bytes"]
+                                attachments.append(
+                                    {
+                                        "contentType": optimized["contentType"],
+                                        "name": optimized["name"],
+                                        "data": base64.b64encode(optimized["bytes"]).decode("ascii"),
+                                    }
+                                )
+                            else:
+                                attachments.append(att)
+                    if total_attachment_bytes > MMS_DELIVERY_MAX_BYTES:
+                        raise MmsImageOptimizationError(
+                            f"Total MMS attachments ({total_attachment_bytes} bytes) exceed {MMS_DELIVERY_MAX_BYTES} byte limit."
+                        )
+
+                retry_gen = int((message.ai_metadata or {}).get("retry_generation") or 0)
+                idempotency_key = (
+                    f"outbound-{message.id}-r{retry_gen}"
+                    if retry_gen > 0
+                    else f"outbound-{message.id}"
+                )
                 command = OutboundSmsCommand(
                     to=clean_to,
                     body=message.body,
-                    # Stable idempotency key across retries
-                    idempotency_key=f"outbound-{message.id}",
+                    idempotency_key=idempotency_key,
                     attachments=attachments,
                 )
 
@@ -203,15 +370,23 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                     job.processed_at = datetime.now(timezone.utc)
                     job.lease_token = None
                     job.lease_expires_at = None
-                    message.status = "sent"
+                    message.status = result.delivery_status or "sent"
                     message.provider_message_id = result.provider_message_id
-                    logger.info(f"Successfully sent outbound SMS (id={message.id}) via {account.transport_type}")
+                    logger.info(
+                        "Dispatched outbound SMS (id=%s, status=%s) via %s",
+                        message.id,
+                        message.status,
+                        account.transport_type,
+                    )
                 elif not result.retryable:
                     job.status = "FAILED"
                     job.lease_token = None
                     job.lease_expires_at = None
                     job.error_log = f"NonRetryableTransportError: {result.error_message} ({result.error_code})"[:200]
                     message.status = "failed"
+                    meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
+                    meta_copy["delivery_error"] = job.error_log
+                    message.ai_metadata = meta_copy
                     logger.error(
                         "Permanent non-retryable failure for SmsOutboundJob %s (%s): %s",
                         job.id,
@@ -220,6 +395,18 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                     )
                 else:
                     raise RuntimeError(f"Transport send failure: {result.error_message} ({result.error_code})")
+
+            except MmsImageOptimizationError as opt_ex:
+                db.rollback()
+                job.status = "FAILED"
+                job.lease_token = None
+                job.lease_expires_at = None
+                job.error_log = f"MmsImageOptimizationError: {str(opt_ex)[:180]}"
+                message.status = "failed"
+                meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
+                meta_copy["delivery_error"] = job.error_log
+                message.ai_metadata = meta_copy
+                logger.error("Non-retryable MMS image optimization failure for SmsOutboundJob %s: %s", job.id, opt_ex)
 
             except Exception as ex:
                 db.rollback()
@@ -231,15 +418,41 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                     job.status = "FAILED"
                     job.lease_expires_at = None
                     message.status = "failed"
+                    meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
+                    meta_copy["delivery_error"] = job.error_log
+                    message.ai_metadata = meta_copy
                     logger.error(f"Permanent failure for SmsOutboundJob {job.id} (retries exhausted): {ex}")
                 else:
-                    # Return to PENDING for retry
+                    # Return to PENDING with exponential backoff via lease_expires_at
+                    backoff_seconds = _RETRY_BACKOFF_SECONDS[
+                        min(job.retry_count - 1, len(_RETRY_BACKOFF_SECONDS) - 1)
+                    ]
                     job.status = "PENDING"
-                    job.lease_expires_at = None
+                    job.lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)
                     message.status = "queued"
-                    logger.warning(f"Temporary failure for SmsOutboundJob {job.id} (attempt {job.retry_count}): {ex}")
+                    logger.warning(
+                        "Temporary failure for SmsOutboundJob %s (attempt %s, backoff %ss): %s",
+                        job.id,
+                        job.retry_count,
+                        backoff_seconds,
+                        ex,
+                    )
 
             db.commit()
+
+        # Reconcile pending android-sms-gateway outbound messages (throttled to ~30s)
+        try:
+            global _last_delivery_reconcile_check_at
+            rec_now = datetime.now(timezone.utc)
+            if (
+                _last_delivery_reconcile_check_at is None
+                or (rec_now - _last_delivery_reconcile_check_at).total_seconds()
+                >= _DELIVERY_RECONCILE_POLL_INTERVAL_SECONDS
+            ):
+                _last_delivery_reconcile_check_at = rec_now
+                await reconcile_pending_android_gateway_messages(db, now=rec_now)
+        except Exception as rec_ex:
+            logger.error(f"Error in Android gateway delivery reconciliation: {rec_ex}")
 
         # Run AI jobs processing turn
         try:

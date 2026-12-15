@@ -23,7 +23,6 @@ from ...models.sms_arrival import SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
 from ...models.tenant import Tenant
 from .arrival_service import create_arrival_session
-from .bulk_campaign_service import is_phone_opted_out
 from .outbound_service import enqueue_outbound_message_transactional
 from .short_link_service import (
     create_arrival_short_link,
@@ -433,9 +432,6 @@ def enqueue_booking_confirmation_sms(
     if account is None:
         return {"enqueued": False, "reason": "no_enabled_sms_account"}
 
-    if is_phone_opted_out(db, booking.tenant_id, account.id, normalized_phone):
-        return {"enqueued": False, "reason": "recipient_opted_out"}
-
     tenant = db.query(Tenant).filter(Tenant.id == booking.tenant_id).first()
     template_obj, template_body = _resolve_rule_template(
         db,
@@ -632,10 +628,6 @@ def process_due_booking_reminders(
 
             normalized_phone = normalize_sms_destination(client.phone)
             if not normalized_phone:
-                summary["skipped"] += 1
-                continue
-
-            if is_phone_opted_out(db, booking.tenant_id, account.id, normalized_phone):
                 summary["skipped"] += 1
                 continue
 

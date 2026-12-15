@@ -84,6 +84,13 @@ class OperationalSettingsUpdateRequest(BaseModel):
     appointment_ignore_buffer_on_late_reschedule: Optional[bool] = None
     appointment_auto_reschedule_enabled: Optional[bool] = None
     appointment_escalate_on_conflict: Optional[bool] = None
+    global_ai_enabled: Optional[bool] = None
+    training_mode_enabled: Optional[bool] = None
+
+
+class AiTogglesUpdateRequest(BaseModel):
+    global_ai_enabled: Optional[bool] = None
+    training_mode_enabled: Optional[bool] = None
 
 
 class UnblockContactRequest(BaseModel):
@@ -127,6 +134,32 @@ async def put_operational_settings(
         ) from None
     db.commit()
     return serialize_operational_settings(row)
+
+
+@router.patch("/ai-toggles")
+async def patch_ai_toggles(
+    payload: AiTogglesUpdateRequest,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Toggle tenant-scoped Global AI and Training Mode flags and broadcast config_updated SSE."""
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        row = get_or_create_operational_settings(db, tenant.id)
+        db.commit()
+        return {
+            "global_ai_enabled": bool(row.global_ai_enabled),
+            "training_mode_enabled": bool(row.training_mode_enabled),
+            "config_version": int(row.config_version),
+        }
+    row = update_operational_settings(db, tenant.id, updates)
+    db.commit()
+    return {
+        "global_ai_enabled": bool(row.global_ai_enabled),
+        "training_mode_enabled": bool(row.training_mode_enabled),
+        "config_version": int(row.config_version),
+    }
 
 
 @router.post("/quick-replies/{slot}/image", status_code=status.HTTP_200_OK)

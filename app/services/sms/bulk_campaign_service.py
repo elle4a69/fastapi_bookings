@@ -260,13 +260,7 @@ def handle_inbound_opt_out_keyword(
             )
         db.flush()
 
-        # Cancel any pending AI jobs on this conversation
-        db.query(SmsAiJob).filter(
-            SmsAiJob.conversation_id == conversation.id,
-            SmsAiJob.status == "PENDING",
-        ).update({"status": "CANCELLED"}, synchronize_session=False)
-
-        # Skip pending bulk campaign recipients for this account + phone
+        # Skip pending bulk campaign recipients for this account + phone (STOP = bulk SMS only)
         skipped = _mark_pending_campaign_recipients_opted_out(
             db, tenant_id, account.id, phone, now
         )
@@ -275,15 +269,12 @@ def handle_inbound_opt_out_keyword(
             SmsConversationEvent(
                 conversation_id=conversation.id,
                 type="sms_opt_out",
-                meta={"keyword": keyword, "skipped_campaign_recipients": skipped},
+                meta={"keyword": keyword, "skipped_campaign_recipients": skipped, "scope": "bulk_only"},
             )
         )
 
-        # Enqueue 1 statutory confirmation reply (explicit bypass for this single reply)
-        confirmation_body = (
-            f"You have been unsubscribed from {account.display_name}. "
-            "Reply START to resubscribe."
-        )
+        # Enqueue 1 statutory confirmation reply
+        confirmation_body = "You've been opted out of bulk messages."
         enqueue_outbound_message_transactional(
             db=db,
             account=account,

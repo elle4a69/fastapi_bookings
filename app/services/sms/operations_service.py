@@ -8,6 +8,7 @@ tables, while events record who performed an action and which record changed.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import io
 import os
 from pathlib import Path
 from typing import Any, Iterable, Optional, Tuple
@@ -18,11 +19,15 @@ from sqlalchemy.orm import Session
 from ...models.sms_account import SmsAccount
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
-from ...models.sms_outbox import SmsAiJob, SmsConversationEvent, SmsNote
+from ...models.sms_outbox import SmsAiJob, SmsConversationEvent, SmsNote, SmsOutboundJob
 
 
 class SmsOperationConflict(ValueError):
     """Raised when an operation is valid syntactically but unsafe in state."""
+
+
+class MmsImageOptimizationError(ValueError):
+    """Raised when an outbound MMS image attachment is corrupt or cannot be compressed within carrier limits."""
 
 
 def get_scoped_conversation(
@@ -206,6 +211,19 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
         )
         .all()
     )
+    outbound_ids = [m.id for m in messages if m.direction == "outbound"]
+    latest_job_by_msg: dict[int, SmsOutboundJob] = {}
+    if outbound_ids:
+        jobs = (
+            db.query(SmsOutboundJob)
+            .filter(SmsOutboundJob.message_id.in_(outbound_ids))
+            .order_by(SmsOutboundJob.id.desc())
+            .all()
+        )
+        for job in jobs:
+            if job.message_id not in latest_job_by_msg:
+                latest_job_by_msg[job.message_id] = job
+
     for message in messages:
         raw_meta = message.ai_metadata if isinstance(message.ai_metadata, dict) else {}
         attachments_meta = []
@@ -221,6 +239,10 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
                             "media_url": f"/api/admin/sms/conversations/{conversation.id}/messages/{message.id}/media",
                         }
                     )
+        latest_job = latest_job_by_msg.get(message.id)
+        error_message = raw_meta.get("delivery_error")
+        if not error_message and latest_job and message.status in {"failed", "stalled"}:
+            error_message = latest_job.error_log
         items.append(
             {
                 "kind": "message",
@@ -230,6 +252,8 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
                 "direction": message.direction,
                 "author_type": message.author_type,
                 "status": message.status,
+                "error_message": error_message,
+                "outbound_job_id": latest_job.id if latest_job else None,
                 "attachments": attachments_meta if attachments_meta else None,
             }
         )
@@ -290,7 +314,8 @@ def timeline_items(db: Session, conversation: SmsConversation) -> list[dict[str,
 # Soft-Delete, Catch-Up & MMS Media Storage Helpers (Port 1A)
 # ===========================================================================
 
-MMS_MAX_BYTES = 5 * 1024 * 1024  # 5 MB hard limit
+MMS_MAX_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
+MMS_DELIVERY_MAX_BYTES = 850 * 1024  # 850 KB carrier delivery ceiling
 DEFAULT_CATCH_UP_LOOKBACK_DAYS = 30
 
 
@@ -457,3 +482,90 @@ def load_mms_image_bytes(media_rel_path: str) -> bytes:
     if not target_path.is_file():
         raise FileNotFoundError(f"MMS media file not found: {media_rel_path}")
     return target_path.read_bytes()
+
+
+def optimize_mms_image_attachment(
+    raw_bytes: bytes,
+    *,
+    content_type: str = "image/jpeg",
+    filename: str = "attachment.jpg",
+    max_bytes: int = MMS_DELIVERY_MAX_BYTES,
+) -> dict[str, Any]:
+    """Validate and compress an outbound MMS image to <= max_bytes (default 850 KB).
+
+    Fails closed with MmsImageOptimizationError if the image is corrupt or cannot fit
+    within max_bytes — never returns an oversized uncompressed payload.
+    """
+    if not raw_bytes:
+        raise MmsImageOptimizationError("MMS image attachment is empty.")
+
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            opened.load()
+            img = ImageOps.exif_transpose(opened)
+            img.load()
+    except Exception as exc:
+        raise MmsImageOptimizationError(
+            f"Invalid or corrupt MMS image attachment: {type(exc).__name__}"
+        ) from exc
+
+    stem = Path(filename or "attachment").stem or "attachment"
+
+    if len(raw_bytes) <= max_bytes:
+        return {
+            "contentType": content_type or "image/jpeg",
+            "name": filename or f"{stem}.jpg",
+            "bytes": raw_bytes,
+            "size_bytes": len(raw_bytes),
+        }
+
+    # Normalize to RGB (compositing alpha over white background for JPEG compatibility)
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        rgb_img = bg
+    elif img.mode != "RGB":
+        rgb_img = img.convert("RGB")
+    else:
+        rgb_img = img
+
+    # JPEG dimension + quality cascade
+    for max_dim in (1600, 1280, 1024, 800, 640, 480):
+        candidate = rgb_img.copy()
+        if max(candidate.size) > max_dim:
+            candidate.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        for quality in (82, 72, 62, 52, 42, 32):
+            buf = io.BytesIO()
+            candidate.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+            data = buf.getvalue()
+            if len(data) <= max_bytes:
+                return {
+                    "contentType": "image/jpeg",
+                    "name": f"{stem}.jpg",
+                    "bytes": data,
+                    "size_bytes": len(data),
+                }
+
+    # WebP fallback cascade for high-entropy images
+    for max_dim in (800, 640, 480, 360):
+        candidate = rgb_img.copy()
+        if max(candidate.size) > max_dim:
+            candidate.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        for quality in (70, 55, 40, 28):
+            buf = io.BytesIO()
+            candidate.save(buf, format="WEBP", quality=quality, method=4)
+            data = buf.getvalue()
+            if len(data) <= max_bytes:
+                return {
+                    "contentType": "image/webp",
+                    "name": f"{stem}.webp",
+                    "bytes": data,
+                    "size_bytes": len(data),
+                }
+
+    raise MmsImageOptimizationError(
+        f"Unable to compress MMS image within {max_bytes} bytes."
+    )

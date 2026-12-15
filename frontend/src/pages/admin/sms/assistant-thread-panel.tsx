@@ -14,6 +14,7 @@ import {
   ChevronUp,
   Flag,
   ImagePlus,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -42,10 +43,45 @@ export interface ThreadMessage {
   authorType: "customer" | "ai" | "staff";
   authorName?: string;
   body: string;
-  status?: "draft" | "queued" | "sent" | "delivered" | "received" | "discarded";
+  status?:
+    | "draft"
+    | "queued"
+    | "sending"
+    | "pending"
+    | "sent"
+    | "delivered"
+    | "stalled"
+    | "failed"
+    | "cancelled"
+    | "received"
+    | "discarded";
+  errorMessage?: string | null;
   occurredAt: string;
   meta?: Record<string, unknown>;
   attachments?: ThreadAttachment[];
+}
+
+function formatOutboundStatusLabel(status?: ThreadMessage["status"]): string {
+  switch (status) {
+    case "queued":
+      return "Queued";
+    case "sending":
+      return "Sending";
+    case "pending":
+      return "Pending";
+    case "sent":
+      return "Sent";
+    case "delivered":
+      return "Delivered";
+    case "stalled":
+      return "Stalled";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return status ? status.charAt(0).toUpperCase() + status.slice(1) : "Queued";
+  }
 }
 
 function AuthenticatedMmsImage({ mediaUrl, alt }: { mediaUrl: string; alt?: string }) {
@@ -124,6 +160,7 @@ export interface AssistantThreadPanelProps {
   onDismissInfoRequest?: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
   onSendMms?: (file: File, caption: string) => Promise<void>;
+  onRetryMessage?: (msgId: string | number) => Promise<void>;
   onDeleteThread?: () => Promise<void>;
   onToggleAi?: () => Promise<void>;
   onTogglePin?: () => Promise<void>;
@@ -166,6 +203,7 @@ export function AssistantThreadPanel({
   onDismissInfoRequest,
   onSendMessage,
   onSendMms,
+  onRetryMessage,
   onDeleteThread,
   onToggleAi,
   onTogglePin,
@@ -716,7 +754,15 @@ export function AssistantThreadPanel({
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 text-[10.5px] font-normal">
                         <span className="font-mono">{formatOccurredAt(msg.occurredAt)}</span>
-                        <span>· Sent</span>
+                        <span
+                          className={
+                            msg.status === "failed" || msg.status === "stalled"
+                              ? "font-semibold text-amber-200"
+                              : undefined
+                          }
+                        >
+                          · {formatOutboundStatusLabel(msg.status)}
+                        </span>
                         <button
                           type="button"
                           onClick={() => {
@@ -739,6 +785,27 @@ export function AssistantThreadPanel({
                         alt={att.filename || "MMS Photo"}
                       />
                     ))}
+                    {(msg.status === "failed" || msg.status === "stalled") && (
+                      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-black/20 px-2 py-1 text-[11px] text-amber-100">
+                        <span className="truncate">
+                          {msg.errorMessage ||
+                            (msg.status === "stalled"
+                              ? "Delivery stalled in Android gateway."
+                              : "Delivery failed.")}
+                        </span>
+                        {onRetryMessage && (
+                          <button
+                            type="button"
+                            disabled={actionInFlight}
+                            onClick={() => void onRetryMessage(msg.id)}
+                            className="inline-flex items-center gap-1 rounded bg-white/15 hover:bg-white/25 px-2 py-0.5 font-semibold text-white shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -754,7 +821,17 @@ export function AssistantThreadPanel({
                       <span className="font-semibold">{msg.authorName || "Staff"}</span>
                       <div className="flex items-center gap-1 shrink-0 font-mono">
                         <span>{formatOccurredAt(msg.occurredAt)}</span>
-                        <span>· {msg.status === "delivered" ? "Delivered" : "Sent"}</span>
+                        <span
+                          className={
+                            msg.status === "failed"
+                              ? "text-red-300 font-semibold"
+                              : msg.status === "stalled"
+                                ? "text-amber-300 font-semibold"
+                                : undefined
+                          }
+                        >
+                          · {formatOutboundStatusLabel(msg.status)}
+                        </span>
                       </div>
                     </div>
                     <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
@@ -765,6 +842,27 @@ export function AssistantThreadPanel({
                         alt={att.filename || "MMS Photo"}
                       />
                     ))}
+                    {(msg.status === "failed" || msg.status === "stalled") && (
+                      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-red-950/60 border border-red-400/30 px-2 py-1 text-[11px] text-red-100">
+                        <span className="truncate">
+                          {msg.errorMessage ||
+                            (msg.status === "stalled"
+                              ? "Delivery stalled in Android gateway."
+                              : "Delivery failed.")}
+                        </span>
+                        {onRetryMessage && (
+                          <button
+                            type="button"
+                            disabled={actionInFlight}
+                            onClick={() => void onRetryMessage(msg.id)}
+                            className="inline-flex items-center gap-1 rounded bg-white/15 hover:bg-white/25 px-2 py-0.5 font-semibold text-white shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               }

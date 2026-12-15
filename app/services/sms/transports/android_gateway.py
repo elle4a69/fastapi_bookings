@@ -1,7 +1,9 @@
+import base64
 import hashlib
 import hmac
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -31,9 +33,60 @@ _STATUS_MAP = {
     "sent": "sent",
     "sms:failed": "failed",
     "failed": "failed",
-    "pending": "queued",
-    "processed": "sent",
+    "pending": "pending",
+    "processed": "pending",
 }
+
+_ACCEPTED_INBOUND_EVENTS = frozenset({"sms:received", "mms:downloaded"})
+_TELSTRA_SUFFIX_RE = re.compile(r"\s*\*/=[A-Za-z0-9+/=_-]{4,16}\s*$")
+
+
+def _strip_telstra_suffix(text: str) -> str:
+    """Strip trailing Telstra carrier hash suffixes such as '*/=AbCd1234'."""
+    if not text:
+        return ""
+    return _TELSTRA_SUFFIX_RE.sub("", text)
+
+
+def _extract_mms_body(payload: Dict[str, Any]) -> str:
+    """Extract readable text from an android-sms-gateway mms:downloaded payload."""
+    segments: List[str] = []
+    subject = payload.get("subject")
+    if isinstance(subject, str) and subject.strip():
+        segments.append(subject.strip())
+
+    direct_msg = payload.get("message") if payload.get("message") is not None else payload.get("body")
+    if isinstance(direct_msg, str) and direct_msg.strip():
+        segments.append(direct_msg.strip())
+
+    raw_parts = payload.get("parts")
+    if not isinstance(raw_parts, list):
+        raw_parts = payload.get("attachments")
+    if isinstance(raw_parts, list):
+        for part in raw_parts:
+            if not isinstance(part, dict):
+                continue
+            ctype = str(part.get("contentType") or part.get("content_type") or part.get("mimeType") or "").strip().lower()
+            if not ctype.startswith("text/plain"):
+                continue
+            part_text = ""
+            if isinstance(part.get("text"), str) and part["text"].strip():
+                part_text = part["text"].strip()
+            elif isinstance(part.get("content"), str) and part["content"].strip():
+                part_text = part["content"].strip()
+            elif isinstance(part.get("data"), str) and part["data"].strip():
+                raw_data = part["data"].strip()
+                try:
+                    decoded = base64.b64decode(raw_data, validate=True).decode("utf-8", errors="replace").strip()
+                    part_text = decoded
+                except Exception:
+                    part_text = raw_data
+            if part_text and part_text not in segments:
+                segments.append(part_text)
+
+    if segments:
+        return "\n".join(segments)
+    return "[MMS attachment received]"
 
 
 def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
@@ -113,7 +166,7 @@ class AndroidSmsGatewayAdapter(SmsTransportAdapter):
         raise HTTPException(status_code=403, detail="Invalid webhook secret or signature.")
 
     async def parse_inbound(self, request: Request, account: SmsAccount) -> NormalizedInboundMessage:
-        """Parse an inbound Android SMS Gateway webhook, ignoring non-sms:received events."""
+        """Parse an inbound Android SMS Gateway webhook (sms:received or mms:downloaded)."""
         body_bytes = await request.body()
         try:
             data = json.loads(body_bytes.decode("utf-8"))
@@ -124,7 +177,8 @@ class AndroidSmsGatewayAdapter(SmsTransportAdapter):
             raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
 
         event = data.get("event")
-        if event is not None and str(event).strip().lower() != "sms:received":
+        event_lower = str(event).strip().lower() if event is not None else "sms:received"
+        if event is not None and event_lower not in _ACCEPTED_INBOUND_EVENTS:
             raise IgnoredWebhookEvent(event=str(event))
 
         payload = data.get("payload") if isinstance(data.get("payload"), dict) else data
@@ -142,7 +196,18 @@ class AndroidSmsGatewayAdapter(SmsTransportAdapter):
         raw_to = payload.get("to") or account.sender_address or ""
         normalized_to = self.normalise_address(str(raw_to)) or ""
 
-        raw_body = payload.get("message") if payload.get("message") is not None else payload.get("body", "")
+        if event_lower == "mms:downloaded":
+            raw_body = _extract_mms_body(payload)
+        else:
+            raw_body = payload.get("message") if payload.get("message") is not None else payload.get("body", "")
+
+        cleaned_body = _strip_telstra_suffix(str(raw_body))
+        if cleaned_body.strip().lower() == "doorbell":
+            raise IgnoredWebhookEvent(
+                event="doorbell_ack",
+                detail="Ignored Android gateway doorbell wake-up ping.",
+            )
+
         event_key = str(
             payload.get("messageId")
             or payload.get("id")
@@ -164,7 +229,7 @@ class AndroidSmsGatewayAdapter(SmsTransportAdapter):
             event_key=event_key,
             sender=sender,
             to=normalized_to,
-            body=str(raw_body),
+            body=cleaned_body,
             received_at=received_at,
             media_urls=media_urls,
             raw_payload=json.dumps(data),
@@ -230,7 +295,7 @@ class AndroidSmsGatewayAdapter(SmsTransportAdapter):
 
         payload: Dict[str, Any] = {
             "id": msg_uuid,
-            "phoneNumbers": [normalized_to],
+            "phoneNumbers": [f"+{normalized_to.lstrip('+')}"],
         }
         if command.attachments:
             payload["mmsMessage"] = {
@@ -321,11 +386,95 @@ class AndroidSmsGatewayAdapter(SmsTransportAdapter):
                     )
 
         provider_message_id = str(data.get("id") or msg_uuid)
+        if state in {"pending", "processed"}:
+            initial_delivery_status = "pending"
+        elif state == "delivered":
+            initial_delivery_status = "delivered"
+        else:
+            initial_delivery_status = "sent"
         return TransportSendResult(
             status="success",
             provider_message_id=provider_message_id,
+            delivery_status=initial_delivery_status,
             raw_response=raw_text,
             retryable=False,
+        )
+
+    async def fetch_message_status(
+        self,
+        account: SmsAccount,
+        provider_message_id: str,
+    ) -> Optional[DeliveryUpdate]:
+        """Poll GET /api/3rdparty/v1/message/{id} on android-sms-gateway for real delivery state."""
+        creds = account.credentials or {}
+        raw_base_url = str(creds.get("base_url") or creds.get("gateway_url") or "").strip()
+        username = str(creds.get("username") or "").strip()
+        password = str(creds.get("password") or "").strip()
+        if not raw_base_url or not username or not password:
+            return None
+
+        endpoint = _normalize_message_endpoint(raw_base_url)
+        if not endpoint:
+            return None
+
+        status_url = f"{endpoint}/{provider_message_id}"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(
+                    status_url,
+                    headers={"Accept": "application/json"},
+                    auth=(username, password),
+                )
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            logger.warning(
+                "Android SMS Gateway status poll network error for account_id=%s message=%s: %s",
+                account.id,
+                provider_message_id,
+                type(exc).__name__,
+            )
+            return None
+
+        if response.status_code >= 400:
+            logger.warning(
+                "Android SMS Gateway status poll returned HTTP %s for account_id=%s message=%s",
+                response.status_code,
+                account.id,
+                provider_message_id,
+            )
+            return None
+
+        try:
+            data = response.json()
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        raw_state = str(data.get("state") or "").strip().lower()
+        error_message = data.get("error")
+        recipients = data.get("recipients")
+        if isinstance(recipients, list):
+            for rec in recipients:
+                if not isinstance(rec, dict):
+                    continue
+                rec_state = str(rec.get("state") or "").strip().lower()
+                if rec_state == "failed":
+                    raw_state = "failed"
+                    error_message = rec.get("error") or error_message
+                    break
+                if rec_state in {"delivered", "sent"} and raw_state in {"", "pending", "processed"}:
+                    raw_state = rec_state
+
+        if not raw_state:
+            return None
+
+        normalized_status = _STATUS_MAP.get(raw_state, raw_state)
+        return DeliveryUpdate(
+            provider_message_id=str(data.get("id") or provider_message_id),
+            status=normalized_status,
+            error_code=data.get("errorCode") or data.get("error_code"),
+            error_message=str(error_message) if error_message else None,
+            raw_payload=response.text[:1000],
         )
 
     async def parse_delivery_receipt(self, request: Request, account: SmsAccount) -> DeliveryUpdate:

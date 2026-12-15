@@ -286,18 +286,6 @@ def enqueue_outbound_message_transactional(
     ):
         raise ValueError("Outbound delivery is disabled for this conversation.")
 
-    # Per-account opt-out gate (fail closed unless explicit statutory STOP confirmation)
-    if status == "queued" and account is not None and not allow_opted_out_confirmation:
-        from .bulk_campaign_service import is_phone_opted_out
-
-        if is_phone_opted_out(
-            db,
-            conversation.tenant_id,
-            account.id,
-            conversation.customer_address,
-        ):
-            raise ValueError("Recipient has opted out of SMS on this account.")
-
     # 0. Entitlement and Quota Check (WP3)
     if status == "queued":
         from app.services.platform_billing.entitlement_guard import (

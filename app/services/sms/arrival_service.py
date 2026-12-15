@@ -1730,14 +1730,6 @@ def create_staff_arrival_message(
         raise ArrivalDeliveryError(
             "SMS account is disabled; cannot dispatch arrival reply SMS."
         )
-    from .bulk_campaign_service import is_phone_opted_out
-
-    if is_phone_opted_out(
-        db, tenant_id, scoped.account.id, scoped.conversation.customer_address
-    ):
-        raise ArrivalDeliveryError(
-            "Customer has opted out of SMS on this account; cannot dispatch arrival reply SMS."
-        )
     try:
         enqueue_outbound_message_transactional(
             db=db,
@@ -2109,18 +2101,8 @@ def create_call_offer(
             raise ArrivalDeliveryError(
                 "SMS account is disabled; cannot send call wake-up SMS."
             )
-        from .bulk_campaign_service import is_phone_opted_out
         from .short_link_service import _resolve_public_base_url, get_active_arrival_short_link
 
-        if is_phone_opted_out(
-            db,
-            scoped.booking.tenant_id,
-            scoped.account.id,
-            scoped.conversation.customer_address,
-        ):
-            raise ArrivalDeliveryError(
-                "Customer has opted out of SMS; cannot send call wake-up SMS."
-            )
         short_link = get_active_arrival_short_link(
             db,
             tenant_id=scoped.booking.tenant_id,

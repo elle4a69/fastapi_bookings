@@ -72,7 +72,6 @@ from ...services.sms.arrival_service import (
     serialize_arrival_message,
     serialize_call_session,
 )
-from ...services.sms.bulk_campaign_service import is_phone_opted_out
 from ...services.sms.operational_settings_service import (
     get_or_create_operational_settings,
     normalize_quick_replies,
@@ -581,13 +580,8 @@ async def post_public_arrival_reschedule(
     scoped.session.last_activity_at = now
     db.flush()
 
-    # Confirmation SMS (fail-closed if account is enabled and customer has not opted out)
-    if scoped.account.is_enabled and not is_phone_opted_out(
-        db,
-        scoped.booking.tenant_id,
-        scoped.account.id,
-        scoped.conversation.customer_address,
-    ):
+    # Confirmation SMS (fail-closed if account is enabled and conversation is not blocked)
+    if scoped.account.is_enabled and not getattr(scoped.conversation, "is_blocked", False):
         formatted_time = new_start_utc.strftime("%a %d %b at %H:%M UTC")
         try:
             enqueue_outbound_message_transactional(

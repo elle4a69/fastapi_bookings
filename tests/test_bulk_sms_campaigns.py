@@ -204,9 +204,9 @@ def test_inbound_stop_keywords_opt_out_suppress_ai_and_send_statutory_confirmati
     assert res["ai_job_enqueued"] is False
     assert is_phone_opted_out(db_session, tenant.id, account.id, phone) is True
 
-    # Pending AI job was cancelled
+    # Pending 1:1 AI job is NOT cancelled because STOP is bulk-SMS-only
     db_session.refresh(pending_ai)
-    assert pending_ai.status == "CANCELLED"
+    assert pending_ai.status == "PENDING"
 
     # Pending bulk recipient was marked skipped_opt_out
     rcpt = (
@@ -219,7 +219,7 @@ def test_inbound_stop_keywords_opt_out_suppress_ai_and_send_statutory_confirmati
     db_session.refresh(camp)
     assert camp.skipped_opt_out_count == 1
 
-    # Exactly 1 statutory confirmation reply was enqueued with opt_out_confirmation metadata
+    # Exactly 1 statutory bulk opt-out confirmation reply was enqueued
     confirm_msg = (
         db_session.query(SmsMessage)
         .filter(
@@ -230,7 +230,7 @@ def test_inbound_stop_keywords_opt_out_suppress_ai_and_send_statutory_confirmati
         .first()
     )
     assert confirm_msg is not None
-    assert "unsubscribed" in confirm_msg.body.lower()
+    assert "opted out of bulk messages" in confirm_msg.body.lower()
     assert (confirm_msg.ai_metadata or {}).get("opt_out_confirmation") is True
 
     # Outbox worker MUST deliver the statutory confirmation even though opted_out=True
@@ -321,7 +321,7 @@ def test_unstop_resubscribes_only_target_account_and_per_account_isolation(db_se
     )
     assert msg_b.status == "queued"
 
-    # Sending on Account A is BLOCKED (fail closed)
+    # 1:1 manual sending on Account A is STILL allowed (STOP is bulk-SMS-only)
     conv_a = (
         db_session.query(SmsConversation)
         .filter(
@@ -330,12 +330,12 @@ def test_unstop_resubscribes_only_target_account_and_per_account_isolation(db_se
         )
         .first()
     )
-    with pytest.raises(ValueError, match="opted out"):
-        enqueue_outbound_message_transactional(
-            db_session, account_a, conv_a, "Hello from Line A", author_type="staff"
-        )
+    msg_a_1to1 = enqueue_outbound_message_transactional(
+        db_session, account_a, conv_a, "Hello 1:1 from Line A", author_type="staff"
+    )
+    assert msg_a_1to1.status == "queued"
 
-    # Reply UNSTOP on Account A -> resubscribes Account A
+    # Reply UNSTOP on Account A -> resubscribes Account A for bulk SMS
     res_unstop = asyncio.run(
         process_inbound_webhook(
             db_session,
@@ -360,6 +360,7 @@ def test_unstop_resubscribes_only_target_account_and_per_account_isolation(db_se
 
 
 def test_outbox_worker_cancels_midflight_opted_out_message(db_session):
+    """Bulk-only STOP does not cancel 1:1 staff SMS; only conversation.is_blocked blocks 1:1."""
     tenant, _, _, account = _seed_tenant_bundle(db_session, "defense")
     phone = "61444555666"
     conv = SmsConversation(
@@ -372,13 +373,12 @@ def test_outbox_worker_cancels_midflight_opted_out_message(db_session):
     db_session.add(conv)
     db_session.flush()
 
-    # Enqueue while NOT opted out
     msg = enqueue_outbound_message_transactional(
-        db_session, account, conv, "Mid-flight test", author_type="staff"
+        db_session, account, conv, "Mid-flight 1:1 test", author_type="staff"
     )
     db_session.commit()
 
-    # Customer opts out before worker dispatches the job
+    # Customer opts out of bulk SMS before worker dispatches the 1:1 job
     db_session.add(
         SmsOptOut(
             tenant_id=tenant.id,
@@ -399,12 +399,11 @@ def test_outbox_worker_cancels_midflight_opted_out_message(db_session):
     ):
         asyncio.run(process_pending_sms_outbound_jobs(db_session))
 
-    assert len(fake_adapter.sent) == 0
+    assert len(fake_adapter.sent) == 1
     db_session.refresh(msg)
-    assert msg.status == "cancelled"
+    assert msg.status == "sent"
     job = db_session.query(SmsOutboundJob).filter(SmsOutboundJob.message_id == msg.id).first()
-    assert job.status == "FAILED"
-    assert "opted out" in (job.error_log or "").lower()
+    assert job.status == "SUCCESS"
 
 
 # ---------------------------------------------------------------------------
@@ -746,15 +745,14 @@ def test_opted_out_sender_non_keyword_inbound_persists_cleanly_without_autorespo
     )
     db_session.commit()
 
-    # Non-keyword inbound SMS from opted-out sender must NOT raise ValueError
+    # Non-keyword inbound SMS from bulk-opted-out sender proceeds normally for 1:1 conversation
     req = _build_simulator_request(sender=phone, body="Quick question about my invoice")
     res = asyncio.run(
         process_inbound_webhook(db_session, "simulator", account.public_id, req)
     )
 
     assert res["status"] == "success"
-    assert res["autoresponder_sent"] is False
-    assert res["ai_job_enqueued"] is False
+    assert res["autoresponder_sent"] is True or res["ai_job_enqueued"] is True
     saved_msg = (
         db_session.query(SmsMessage)
         .filter(

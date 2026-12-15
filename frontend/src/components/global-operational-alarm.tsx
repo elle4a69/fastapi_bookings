@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { BellRing, Check, ExternalLink, VolumeX } from "lucide-react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/auth-context";
@@ -58,9 +59,11 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
     : [];
   const rawDeepLink = typeof obj.deepLinkPath === "string" ? obj.deepLinkPath.trim() : "";
   const defaultDeepLink =
-    category === "appointment_workflow"
-      ? "/admin/sms-assistant?tab=workflows"
-      : "/admin/sms-assistant?tab=arrivals";
+    category === "sms_delivery"
+      ? "/admin/sms-assistant"
+      : category === "appointment_workflow"
+        ? "/admin/sms-assistant?tab=workflows"
+        : "/admin/sms-assistant?tab=arrivals";
   const deepLinkPath = rawDeepLink.startsWith("/") ? rawDeepLink : defaultDeepLink;
   const rawAck = typeof obj.ackEndpoint === "string" ? obj.ackEndpoint.trim() : "";
   const ackEndpoint =
@@ -179,6 +182,17 @@ export function GlobalOperationalAlarm() {
         }
 
         if (
+          eventType === "sms_delivery_failed" ||
+          eventType === "sms_delivery_stalled"
+        ) {
+          window.dispatchEvent(
+            new CustomEvent("fb:sms-delivery-event", {
+              detail: { eventType, ...payload },
+            }),
+          );
+        }
+
+        if (
           eventType === "appointment_workflow_alert" ||
           eventType === "appointment_workflow_alert_acked" ||
           eventType === "calendar_refresh"
@@ -222,9 +236,20 @@ export function GlobalOperationalAlarm() {
 
         triggerAudioForAlert(parsed);
         if (
+          parsed.category === "sms_delivery" ||
+          eventType === "sms_delivery_failed" ||
+          eventType === "sms_delivery_stalled"
+        ) {
+          const detailLine = parsed.bodyLines[0] || parsed.title;
+          toast.error(`${parsed.title}: ${detailLine}`);
+        }
+        if (
           parsed.behavior === "continuous_until_ack" ||
           parsed.category === "appointment_workflow" ||
-          eventType === "appointment_workflow_alert"
+          parsed.category === "sms_delivery" ||
+          eventType === "appointment_workflow_alert" ||
+          eventType === "sms_delivery_failed" ||
+          eventType === "sms_delivery_stalled"
         ) {
           setAlerts((prev) => {
             const exists = prev.some((item) => item.alertId === parsed.alertId);

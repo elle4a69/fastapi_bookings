@@ -41,6 +41,7 @@ class SmsAiJob(Base):
     
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     run_at = Column(DateTime(timezone=True), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
 
     # Relationships
     tenant = relationship("Tenant")

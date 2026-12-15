@@ -16,6 +16,7 @@ from ...models.sms_knowledge import SmsKnowledgeEntry, SmsPromptProfile
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.sms_bootcamp import SmsBootcampSettings
+from ...models.operational_settings import TenantOperationalSettings
 from ...models.tenant import Tenant
 from .prompt_builder import UnifiedPromptBuilder
 from .outbound_service import (
@@ -37,6 +38,23 @@ from ..booking.conversational_booking_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+AI_JOB_LEASE_SECONDS = 90
+
+
+def _get_tenant_ai_toggles(db: Session, tenant_id: int) -> Tuple[bool, bool]:
+    """Return (global_ai_enabled, training_mode_enabled) for a tenant."""
+    row = (
+        db.query(
+            TenantOperationalSettings.global_ai_enabled,
+            TenantOperationalSettings.training_mode_enabled,
+        )
+        .filter(TenantOperationalSettings.tenant_id == tenant_id)
+        .first()
+    )
+    if row is None:
+        return True, False
+    return bool(row[0]), bool(row[1])
 
 
 def _tenant_timezone(db: Session, tenant_id: int) -> Tuple[ZoneInfo, str]:
@@ -170,11 +188,6 @@ async def _process_first_contact_autoresponder_job(
     if not account.autoresponder_enabled or not account.autoresponder_text:
         return True
 
-    from .bulk_campaign_service import is_phone_opted_out
-
-    if is_phone_opted_out(db, conversation.tenant_id, account.id, conversation.customer_address):
-        return True
-
     hard_stop = _has_active_arrival_or_workflow(db, conversation)
     if hard_stop:
         db.add(
@@ -239,12 +252,15 @@ async def _process_first_contact_autoresponder_job(
 
 
 async def process_pending_sms_ai_jobs(db: Session) -> None:
-    """Fetch, claim to PROCESSING, and process enqueued AI & delayed autoresponder jobs."""
+    """Fetch, claim/reclaim to PROCESSING with a 90s lease, and process AI & delayed autoresponder jobs."""
     now = datetime.now(timezone.utc)
-    query = db.query(SmsAiJob).filter(
-        SmsAiJob.status == "PENDING",
-        (SmsAiJob.run_at.is_(None)) | (SmsAiJob.run_at <= now),
-    ).order_by(SmsAiJob.id.asc()).limit(50)
+    eligible_filter = or_(
+        (SmsAiJob.status == "PENDING")
+        & ((SmsAiJob.run_at.is_(None)) | (SmsAiJob.run_at <= now)),
+        (SmsAiJob.status == "PROCESSING")
+        & ((SmsAiJob.lease_expires_at.is_(None)) | (SmsAiJob.lease_expires_at <= now)),
+    )
+    query = db.query(SmsAiJob).filter(eligible_filter).order_by(SmsAiJob.id.asc()).limit(50)
 
     is_pg = (db.get_bind().dialect.name == "postgresql") if db.get_bind() else False
     if is_pg:
@@ -254,13 +270,17 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
     if not candidate_jobs:
         return
 
-    # Claim jobs to PROCESSING and commit BEFORE running LLM calls so inner commits never drop row locks
+    # Claim jobs to PROCESSING with lease and commit BEFORE running LLM calls so inner commits never drop row locks
+    lease_until = now + timedelta(seconds=AI_JOB_LEASE_SECONDS)
     claimed_job_ids: List[int] = []
     for job in candidate_jobs:
         rows = (
             db.query(SmsAiJob)
-            .filter(SmsAiJob.id == job.id, SmsAiJob.status == "PENDING")
-            .update({"status": "PROCESSING"}, synchronize_session=False)
+            .filter(SmsAiJob.id == job.id, eligible_filter)
+            .update(
+                {"status": "PROCESSING", "lease_expires_at": lease_until},
+                synchronize_session=False,
+            )
         )
         if rows > 0:
             claimed_job_ids.append(job.id)
@@ -281,12 +301,14 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
             ):
                 job.status = "PROCESSED"
                 job.run_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
                 db.commit()
                 continue
 
             if conversation.sms_account_id is None:
                 job.status = "PROCESSED"
                 job.run_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
                 db.commit()
                 continue
 
@@ -299,6 +321,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
             if not account:
                 job.status = "PROCESSED"
                 job.run_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
                 db.commit()
                 continue
 
@@ -307,16 +330,40 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 succeeded = await _process_first_contact_autoresponder_job(db, account, conversation, job)
                 job.status = "PROCESSED" if succeeded else "FAILED"
                 job.run_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
+                db.commit()
+                continue
+
+            global_ai_enabled, training_mode_enabled = _get_tenant_ai_toggles(
+                db, conversation.tenant_id
+            )
+            if not global_ai_enabled:
+                db.add(
+                    SmsConversationEvent(
+                        tenant_id=conversation.tenant_id,
+                        conversation_id=conversation.id,
+                        type="ai-reply-skipped",
+                        meta={
+                            "reason": "global-ai-off",
+                            "job_id": job.id,
+                            "turn_ref": job.customer_turn_ref,
+                        },
+                    )
+                )
+                job.status = "PROCESSED"
+                job.run_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
                 db.commit()
                 continue
 
             if not account.ai_enabled or account.ai_mode not in {"draft", "autopilot"}:
                 job.status = "PROCESSED"
                 job.run_at = datetime.now(timezone.utc)
+                job.lease_expires_at = None
                 db.commit()
                 continue
 
-            ai_mode = account.ai_mode
+            ai_mode = "draft" if training_mode_enabled else account.ai_mode
             succeeded = await run_ai_orchestration(
                 db,
                 account,
@@ -328,6 +375,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
             )
             job.status = "PROCESSED" if succeeded else "FAILED"
             job.run_at = datetime.now(timezone.utc)
+            job.lease_expires_at = None
             db.commit()
 
         except Exception:
@@ -338,6 +386,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 if failed_job is not None:
                     failed_job.status = "FAILED"
                     failed_job.run_at = datetime.now(timezone.utc)
+                    failed_job.lease_expires_at = None
                     db.commit()
             except Exception:
                 logger.exception("Failed to persist FAILED status for SMS AI job %s.", job_id)
@@ -388,7 +437,21 @@ async def run_ai_orchestration(
     burst_received_at = _ensure_utc(
         burst_msgs[0].occurred_at or burst_msgs[0].received_at or datetime.now(timezone.utc)
     )
-    effective_ai_mode = account.ai_mode if account else ai_mode
+    global_ai_enabled, training_mode_enabled = _get_tenant_ai_toggles(
+        db, conversation.tenant_id
+    )
+    if not global_ai_enabled:
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="ai-reply-skipped",
+                meta={"reason": "global-ai-off", "turn_ref": turn_ref},
+            )
+        )
+        db.commit()
+        return True
+    effective_ai_mode = "draft" if training_mode_enabled else (account.ai_mode if account else ai_mode)
     conversation_state: Dict[str, Any] = {}
 
     # 1a. Pre-LLM Guards: latest customer turn, human_replied_after, arrival & workflow hard-stop

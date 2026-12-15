@@ -59,7 +59,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── message_style_example.py  # MessageStyleExample (approved few-shot dialogue exemplars)
 ├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog (with unique tenant-prefixed dedupe_key), DeviceToken, NotificationPreference
 ├── onboarding.py             # OnboardingPlan, OnboardingStep, OnboardingAuditLog (voice-first onboarding)
-├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, 8 Late-Client Appointment Monitor settings, config_version)
+├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, 8 Late-Client Appointment Monitor settings, global_ai_enabled, training_mode_enabled, config_version)
 ├── outbox.py                 # OutboxEvent, BookingEventType, BookingEvent (generic transactional outbox)
 ├── package.py                # ServicePackage, PackageStep (multi-step service bundles)
 ├── payment.py                # Payment (recorded payment transactions)
@@ -79,7 +79,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── sms_conversation.py       # SmsConversation (SMS thread state, takeover, controls, deleted_at soft-delete)
 ├── sms_knowledge.py          # SmsKnowledgeEntry, SmsPromptProfile (SMS knowledge base and prompt profiles)
 ├── sms_message.py            # SmsMessage (individual inbound/outbound/draft SMS records)
-├── sms_outbox.py             # SmsOutboundJob, SmsAiJob (job_type, source_message_id), SmsConversationEvent, SmsNote
+├── sms_outbox.py             # SmsOutboundJob, SmsAiJob (job_type, source_message_id, lease_expires_at), SmsConversationEvent, SmsNote
 ├── sms_quick_tool.py         # SmsQuickTool (5-slot tenant/user quick-response macro configurations)
 ├── sms_receipt.py            # SmsInboundReceipt, SmsDeliveryReceipt (idempotent carrier/webhook receipts)
 ├── support_ticket.py         # SupportTicket, SupportTicketMessage, SupportTicketAuditEvent (UUID PKs)
@@ -116,7 +116,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `d4a1e7b8f902` (`d4a1e7b8f902_port4_knowledge_files_and_audit_issues.py`, chained off `c5f9a1b3d076`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `e1b2c3d4f501` (`e1b2c3d4f501_batch_a_sms_p0_toggles_and_ai_lease.py`, chained off `d4a1e7b8f902`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

@@ -49,6 +49,8 @@ interface TimelineItem {
   direction?: string;
   author_type?: string;
   status?: string;
+  error_message?: string | null;
+  outbound_job_id?: number | null;
   occurred_at: string;
   event_type?: string;
   author_id?: number;
@@ -78,9 +80,10 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Global Header Toggles
+  // Global Header Toggles (hydrated from GET /api/admin/operational-settings)
   const [globalAiActive, setGlobalAiActive] = useState(true);
   const [globalTrainActive, setGlobalTrainActive] = useState(false);
+  const [aiTogglesSaving, setAiTogglesSaving] = useState(false);
 
   // Action in-flight state
   const [actionInFlight, setActionInFlight] = useState(false);
@@ -129,15 +132,84 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
     }
   }, []);
 
+  // Hydrate Global AI & Training Mode toggles from authoritative tenant operational settings
+  const loadAiToggles = useCallback(async () => {
+    try {
+      const cfg = await apiClient.get<{
+        global_ai_enabled?: boolean;
+        training_mode_enabled?: boolean;
+      }>("/api/admin/operational-settings");
+      if (typeof cfg.global_ai_enabled === "boolean") {
+        setGlobalAiActive(cfg.global_ai_enabled);
+      }
+      if (typeof cfg.training_mode_enabled === "boolean") {
+        setGlobalTrainActive(cfg.training_mode_enabled);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to load AI toggle settings.");
+    }
+  }, []);
+
+  const handleToggleGlobalAi = async () => {
+    if (aiTogglesSaving) return;
+    const next = !globalAiActive;
+    setAiTogglesSaving(true);
+    try {
+      const updated = await apiClient.patch<{
+        global_ai_enabled: boolean;
+        training_mode_enabled: boolean;
+      }>("/api/admin/operational-settings/ai-toggles", {
+        global_ai_enabled: next,
+      });
+      setGlobalAiActive(Boolean(updated.global_ai_enabled));
+      setGlobalTrainActive(Boolean(updated.training_mode_enabled));
+      toast.success(
+        updated.global_ai_enabled
+          ? "Global AI responses active."
+          : "Global AI responses paused."
+      );
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update Global AI setting.");
+    } finally {
+      setAiTogglesSaving(false);
+    }
+  };
+
+  const handleToggleTrainingMode = async () => {
+    if (aiTogglesSaving) return;
+    const next = !globalTrainActive;
+    setAiTogglesSaving(true);
+    try {
+      const updated = await apiClient.patch<{
+        global_ai_enabled: boolean;
+        training_mode_enabled: boolean;
+      }>("/api/admin/operational-settings/ai-toggles", {
+        training_mode_enabled: next,
+      });
+      setGlobalAiActive(Boolean(updated.global_ai_enabled));
+      setGlobalTrainActive(Boolean(updated.training_mode_enabled));
+      toast.success(
+        updated.training_mode_enabled
+          ? "Training mode enabled (AI replies held as drafts)."
+          : "Training mode disabled."
+      );
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update Training Mode setting.");
+    } finally {
+      setAiTogglesSaving(false);
+    }
+  };
+
   useEffect(() => {
     loadConversations();
     loadProposals();
+    loadAiToggles();
     const interval = setInterval(() => {
       loadConversations();
       loadProposals();
     }, 10000);
     return () => clearInterval(interval);
-  }, [loadConversations, loadProposals]);
+  }, [loadConversations, loadProposals, loadAiToggles]);
 
   // Load messages for selected conversation
   const loadMessages = useCallback(async (convId: number) => {
@@ -187,6 +259,37 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
     setActiveConv(null);
     if (convId) {
       loadMessages(convId);
+    }
+  };
+
+  // Refresh active thread and inbox when SSE reports an SMS delivery failure or stall
+  useEffect(() => {
+    const onDeliveryEvent = () => {
+      void loadConversations();
+      if (selectedConvIdRef.current) {
+        void loadMessages(selectedConvIdRef.current);
+      }
+    };
+    window.addEventListener("fb:sms-delivery-event", onDeliveryEvent);
+    return () => window.removeEventListener("fb:sms-delivery-event", onDeliveryEvent);
+  }, [loadConversations, loadMessages]);
+
+  // Retry failed or stalled outbound SMS/MMS message
+  const handleRetryMessage = async (msgId: string | number) => {
+    if (!selectedConversationId || actionInFlight) return;
+    setActionInFlight(true);
+    try {
+      await apiClient.post(
+        `/api/admin/sms/conversations/${selectedConversationId}/messages/${msgId}/retry`,
+        {}
+      );
+      toast.success("Message queued for retry.");
+      await loadMessages(selectedConversationId);
+      await loadConversations();
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to retry message.");
+    } finally {
+      setActionInFlight(false);
     }
   };
 
@@ -526,6 +629,7 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
         authorType,
         body: m.body || "",
         status: m.status as any,
+        errorMessage: m.error_message ?? null,
         occurredAt: m.occurred_at,
         meta: m.meta,
         attachments: m.attachments || undefined,
@@ -588,12 +692,9 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
                 {/* Global AI Toggle Pill */}
                 <button
                   type="button"
-                  onClick={() => {
-                    const next = !globalAiActive;
-                    setGlobalAiActive(next);
-                    toast.success(next ? "Global AI responses active." : "Global AI responses paused.");
-                  }}
-                  className={`flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-bold transition-all shrink-0 cursor-pointer border ${
+                  disabled={aiTogglesSaving}
+                  onClick={() => void handleToggleGlobalAi()}
+                  className={`flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-bold transition-all shrink-0 cursor-pointer border disabled:opacity-60 ${
                     globalAiActive
                       ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
                       : "bg-muted text-muted-foreground border-border"
@@ -608,12 +709,9 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
                 {/* Global Train Toggle Pill */}
                 <button
                   type="button"
-                  onClick={() => {
-                    const next = !globalTrainActive;
-                    setGlobalTrainActive(next);
-                    toast.success(next ? "Interactive training mode enabled." : "Training mode disabled.");
-                  }}
-                  className={`flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-bold transition-all shrink-0 cursor-pointer border ${
+                  disabled={aiTogglesSaving}
+                  onClick={() => void handleToggleTrainingMode()}
+                  className={`flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-bold transition-all shrink-0 cursor-pointer border disabled:opacity-60 ${
                     globalTrainActive
                       ? "bg-violet-500/10 text-violet-600 dark:text-violet-400 border-violet-500/30"
                       : "bg-muted text-muted-foreground border-border"
@@ -730,6 +828,7 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
             onDismissInfoRequest={handleRemoveInfoRequest}
             onSendMessage={handleSend}
             onSendMms={handleSendMms}
+            onRetryMessage={handleRetryMessage}
             onDeleteThread={handleDeleteThread}
             onToggleAi={handleToggleAi}
             onTogglePin={handleTogglePin}

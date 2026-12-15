@@ -161,6 +161,20 @@ async def catch_up_missed_messages(
     db: Session = Depends(get_db),
 ):
     """Run one safe AI catch-up turn for the oldest unanswered recent conversation."""
+    from ...services.sms.ai_orchestrator import _get_tenant_ai_toggles
+
+    global_ai_enabled, training_mode_enabled = _get_tenant_ai_toggles(db, tenant.id)
+    if not global_ai_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Global AI is currently off. Turn AI on before catching up missed messages.",
+        )
+    if training_mode_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Turn Training Mode off before running Catch-up.",
+        )
+
     target_account_id = payload.sms_account_id if payload else None
     account_query = db.query(SmsAccount).filter(
         SmsAccount.tenant_id == tenant.id,
@@ -317,22 +331,125 @@ async def retry_outbound_job(
 
     if not job:
         raise HTTPException(status_code=404, detail="Outbound job not found.")
-    if job.status != "FAILED":
-        raise HTTPException(status_code=409, detail="Only failed outbound jobs can be retried.")
+    message = db.query(SmsMessage).filter(SmsMessage.id == job.message_id).first()
+    msg_retryable = bool(message and message.status in {"failed", "stalled"})
+    if job.status != "FAILED" and not msg_retryable:
+        raise HTTPException(
+            status_code=409,
+            detail="Only failed or stalled outbound messages can be retried.",
+        )
     if job.message.conversation.is_blocked:
         raise HTTPException(status_code=409, detail="Blocked conversations cannot retry delivery.")
 
     job.status = "PENDING"
     job.retry_count = 0
     job.error_log = None
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.processed_at = None
 
-    # Also reset the message status to queued
-    message = db.query(SmsMessage).filter(SmsMessage.id == job.message_id).first()
+    retry_generation = 1
     if message:
         message.status = "queued"
+        message.provider_message_id = None
+        meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
+        retry_generation = int(meta_copy.get("retry_generation") or 0) + 1
+        meta_copy["retry_generation"] = retry_generation
+        meta_copy.pop("delivery_error", None)
+        message.ai_metadata = meta_copy
 
     db.commit()
-    return {"status": "success", "detail": "Job marked for retry."}
+    return {
+        "status": "success",
+        "detail": "Job marked for retry.",
+        "retry_generation": retry_generation,
+    }
+
+
+@router.post(
+    "/{conversation_id}/messages/{message_id}/retry",
+    status_code=status.HTTP_200_OK,
+)
+async def retry_conversation_message(
+    conversation_id: DatabaseId,
+    message_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Retry a failed or stalled outbound SMS/MMS message with a fresh idempotency generation."""
+    conversation = get_scoped_conversation(
+        db,
+        tenant_id=tenant.id,
+        conversation_id=conversation_id,
+    )
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    if conversation.is_blocked:
+        raise HTTPException(status_code=409, detail="Blocked conversations cannot retry delivery.")
+
+    account = get_scoped_account(db, conversation=conversation, require_enabled=True)
+    if not account:
+        raise HTTPException(status_code=409, detail="SMS line is disabled or unavailable.")
+
+    message = (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.id == message_id,
+            SmsMessage.conversation_id == conversation.id,
+            SmsMessage.tenant_id == tenant.id,
+            SmsMessage.direction == "outbound",
+        )
+        .first()
+    )
+    if not message:
+        raise HTTPException(status_code=404, detail="Outbound message not found.")
+    if message.status not in {"failed", "stalled"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Only failed or stalled outbound messages can be retried.",
+        )
+
+    job = (
+        db.query(SmsOutboundJob)
+        .filter(SmsOutboundJob.message_id == message.id)
+        .order_by(SmsOutboundJob.id.desc())
+        .first()
+    )
+    if job is None:
+        job = SmsOutboundJob(
+            tenant_id=tenant.id,
+            message_id=message.id,
+            sms_account_id=account.id,
+            status="PENDING",
+            retry_count=0,
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(job)
+        db.flush()
+    else:
+        job.status = "PENDING"
+        job.retry_count = 0
+        job.error_log = None
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.processed_at = None
+
+    message.status = "queued"
+    message.provider_message_id = None
+    meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
+    retry_generation = int(meta_copy.get("retry_generation") or 0) + 1
+    meta_copy["retry_generation"] = retry_generation
+    meta_copy.pop("delivery_error", None)
+    message.ai_metadata = meta_copy
+
+    db.commit()
+    return {
+        "status": "success",
+        "message_id": message.id,
+        "job_id": job.id,
+        "retry_generation": retry_generation,
+    }
 
 
 # --- Draft Messages Review Queue ---

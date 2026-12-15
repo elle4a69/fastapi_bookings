@@ -494,23 +494,26 @@ def test_due_booking_reminders_lead_time_idempotency_reschedule_quiet_hours_and_
         created_at=base_now - timedelta(minutes=30),
     )
 
-    # 3. Booking for opted-out client -> SKIPPED by STOP opt-out
-    c_opted_out = Client(tenant_id=port1b_env["t1"].id, name="OptedOut", phone="0411555666", active=True)
-    db_session.add(c_opted_out)
+    # 3. Booking for blocked conversation -> SKIPPED (bulk-only STOP does not block transactional reminders)
+    c_blocked = Client(tenant_id=port1b_env["t1"].id, name="BlockedClient", phone="0411555666", active=True)
+    db_session.add(c_blocked)
     db_session.flush()
     db_session.add(
-        SmsOptOut(
+        SmsConversation(
             tenant_id=port1b_env["t1"].id,
+            provider_id=port1b_env["p1"].id,
             sms_account_id=port1b_env["acc1"].id,
-            phone_e164="61411555666",
-            opted_out=True,
+            client_id=c_blocked.id,
+            customer_address="61411555666",
+            state="paused",
+            is_blocked=True,
         )
     )
     db_session.commit()
     _create_booking(
         db_session,
         tenant=port1b_env["t1"],
-        client=c_opted_out,
+        client=c_blocked,
         provider=port1b_env["p1"],
         service=port1b_env["s1"],
         start_time=base_now + timedelta(minutes=40),

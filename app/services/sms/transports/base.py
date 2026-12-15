@@ -54,6 +54,10 @@ class OutboundSmsCommand(BaseModel):
 class TransportSendResult(BaseModel):
     status: str = Field(description="'success', 'error', 'skipped', 'exception'")
     provider_message_id: Optional[str] = Field(None, description="Message ID returned by provider")
+    delivery_status: Optional[str] = Field(
+        default=None,
+        description="Initial provider delivery status (e.g. 'pending', 'sent', 'delivered')",
+    )
     error_code: Optional[str] = Field(None, description="Error code if send failed")
     error_message: Optional[str] = Field(None, description="Error message description")
     raw_response: Optional[str] = Field(None, description="Raw provider response body")

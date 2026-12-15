@@ -24,6 +24,13 @@ from .outbound_service import enqueue_outbound_message_transactional
 logger = logging.getLogger(__name__)
 
 OUTBOUND_ECHO_WINDOW_SECONDS = 300
+INBOUND_CONTENT_DEDUP_WINDOW_SECONDS = 15
+
+
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def is_allowed_au_mobile_sender(raw_sender: str) -> bool:
@@ -248,6 +255,37 @@ async def process_inbound_webhook(
             "reason": "outbound_echo",
         }
 
+    # 5a-ii. 15-second content+sender sliding-window dedup (dual-webhook / carrier retry protection)
+    if conversation is not None:
+        incoming_normalized = norm_msg.body.strip().lower()
+        recent_same_body = (
+            db.query(SmsMessage)
+            .filter(
+                SmsMessage.conversation_id == conversation.id,
+                SmsMessage.tenant_id == account.tenant_id,
+                SmsMessage.direction == "inbound",
+                SmsMessage.normalized_body == incoming_normalized,
+            )
+            .order_by(SmsMessage.id.desc())
+            .limit(5)
+            .all()
+        )
+        for existing_msg in recent_same_body:
+            existing_ts = _as_utc(existing_msg.received_at or existing_msg.occurred_at)
+            if existing_ts is not None and (now_utc - existing_ts).total_seconds() <= INBOUND_CONTENT_DEDUP_WINDOW_SECONDS:
+                db.commit()
+                logger.info(
+                    "Duplicate inbound SMS suppressed by %ss content window for conversation_id=%s.",
+                    INBOUND_CONTENT_DEDUP_WINDOW_SECONDS,
+                    conversation.id,
+                )
+                return {
+                    "status": "success",
+                    "duplicate": True,
+                    "dedup_reason": "content_window",
+                    "conversation_id": conversation.id,
+                }
+
     # 5b. Re-open soft-deleted conversation when customer sends a new inbound SMS
     if conversation is not None and getattr(conversation, "deleted_at", None) is not None:
         conversation.deleted_at = None
@@ -346,11 +384,10 @@ async def process_inbound_webhook(
     conversation.last_activity_at = datetime.now(timezone.utc)
     db.flush()
 
-    # 6a. Per-account STOP / UNSTOP keyword intercept (before workflow, autoresponder, and AI)
+    # 6a. Per-account STOP / UNSTOP keyword intercept (bulk SMS opt-out only; does not block 1:1)
     from .bulk_campaign_service import (
         handle_inbound_opt_out_keyword,
         has_recent_bulk_sms_sent_to_phone,
-        is_phone_opted_out,
     )
 
     opt_out_result = handle_inbound_opt_out_keyword(
@@ -371,10 +408,6 @@ async def process_inbound_webhook(
             "opt_out_action": opt_out_result["action"],
             "opt_out_keyword": opt_out_result["keyword"],
         }
-
-    sender_opted_out = is_phone_opted_out(
-        db, account.tenant_id, account.id, norm_msg.sender
-    )
 
     # 6b-i. Inbound SMS -> Arrival v2 tunnel (keyword check-in + live chat mirror)
     # Runs before the workflow LLM classifier so arrival keywords immediately resolve any
@@ -460,7 +493,6 @@ async def process_inbound_webhook(
         and account.autoresponder_text
         and conversation.state == "auto-reply"
         and not getattr(conversation, "is_blocked", False)
-        and not sender_opted_out
     ):
         cooldown_days = max(0, int(getattr(account, "autoresponder_cooldown_days", 30) or 0))
         cooldown_cutoff = now_utc - timedelta(days=cooldown_days)
@@ -543,7 +575,6 @@ async def process_inbound_webhook(
         and not getattr(conversation, "is_blocked", False)
         and not autoresponder_sent
         and not autoresponder_scheduled
-        and not sender_opted_out
     ):
         # Cancel any pending AI reply jobs for this conversation (burst debounce)
         db.query(SmsAiJob).filter(

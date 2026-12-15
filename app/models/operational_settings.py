@@ -161,6 +161,14 @@ class TenantOperationalSettings(Base):
         Boolean, nullable=False, default=True, server_default=text("true")
     )
 
+    # Global SMS AI / Training Mode toggles (Batch A P0-1)
+    global_ai_enabled = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    training_mode_enabled = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+
     # Monotonic config version for SSE config_updated invalidation
     config_version = Column(
         Integer, nullable=False, default=1, server_default=text("1")

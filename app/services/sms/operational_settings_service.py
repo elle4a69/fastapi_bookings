@@ -469,6 +469,8 @@ def serialize_operational_settings(row: TenantOperationalSettings) -> dict[str, 
         ),
         "appointment_auto_reschedule_enabled": bool(row.appointment_auto_reschedule_enabled),
         "appointment_escalate_on_conflict": bool(row.appointment_escalate_on_conflict),
+        "global_ai_enabled": bool(row.global_ai_enabled),
+        "training_mode_enabled": bool(row.training_mode_enabled),
         "config_version": int(row.config_version),
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -481,6 +483,8 @@ def _emit_config_updated(row: TenantOperationalSettings) -> None:
         {
             "configVersion": int(row.config_version),
             "voiceTriggerEnabled": bool(row.voice_trigger_enabled),
+            "globalAiEnabled": bool(row.global_ai_enabled),
+            "trainingModeEnabled": bool(row.training_mode_enabled),
         },
     )
 
@@ -667,6 +671,16 @@ def update_operational_settings(
         row.appointment_escalate_on_conflict = bool(
             updates["appointment_escalate_on_conflict"]
         )
+    if (
+        "global_ai_enabled" in updates
+        and updates["global_ai_enabled"] is not None
+    ):
+        row.global_ai_enabled = bool(updates["global_ai_enabled"])
+    if (
+        "training_mode_enabled" in updates
+        and updates["training_mode_enabled"] is not None
+    ):
+        row.training_mode_enabled = bool(updates["training_mode_enabled"])
 
     row.config_version = int(row.config_version or 1) + 1
     row.updated_at = datetime.now(timezone.utc)
