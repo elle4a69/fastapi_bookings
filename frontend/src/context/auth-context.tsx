@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useMemo, useCallback } from 'react'
 import { getAdminAccessToken, apiClient } from '@/lib/api'
+import { onWebLogout } from '@/lib/android-bridge'
 
 export type UserRole = 'owner' | 'manager' | 'provider' | 'admin' | 'platform_owner'
 
@@ -63,6 +64,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const handleSessionEnded = () => {
       setUser(null)
+      onWebLogout()
     }
     window.addEventListener('fb:admin-session-ended', handleSessionEnded)
     return () => {

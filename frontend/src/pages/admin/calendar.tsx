@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, fetchAllPaginated } from "@/lib/api";
+import { isAndroidApp } from "@/lib/android-bridge";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -433,7 +434,11 @@ export default function CalendarPage() {
   const [, setLoading] = useState(true);
 
   const [currentDate, setCurrentDate] = useState(new Date());
-  const [viewType, setViewType] = useState<"month" | "workweek" | "week" | "day">("month");
+  const [viewType, setViewType] = useState<"month" | "workweek" | "week" | "day">(() =>
+    typeof window !== "undefined" && (window.innerWidth < 768 || isAndroidApp())
+      ? "day"
+      : "month",
+  );
   const [filterProvider, setFilterProvider] = useState("all");
   const [filterLocation, setFilterLocation] = useState("all");
 
@@ -467,11 +472,7 @@ export default function CalendarPage() {
   const [noteProviderId, setNoteProviderId] = useState<string>("all");
   const [noteDate, setNoteDate] = useState<string>("");
 
-  useEffect(() => {
-    loadAllData();
-  }, []);
-
-  const loadAllData = async () => {
+  const loadAllData = useCallback(async () => {
     setLoading(true);
     try {
       const [bRes, sRes, pRes, lRes, cRes, nRes] = await Promise.all([
@@ -536,7 +537,30 @@ export default function CalendarPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    void loadAllData();
+  }, [loadAllData]);
+
+  useEffect(() => {
+    const handleCalendarRefresh = (event: Event) => {
+      const detail = (event as CustomEvent<{ eventType?: string }>).detail;
+      const eventType = detail?.eventType;
+      if (
+        !eventType ||
+        eventType === "calendar_refresh" ||
+        eventType === "new_booking" ||
+        eventType === "appointment_workflow_alert"
+      ) {
+        void loadAllData();
+      }
+    };
+    window.addEventListener("fb:appointment-workflow-event", handleCalendarRefresh);
+    return () => {
+      window.removeEventListener("fb:appointment-workflow-event", handleCalendarRefresh);
+    };
+  }, [loadAllData]);
 
   const handleOpenCreateBooking = (d?: Date, serviceId?: string, clientId?: string) => {
     const targetDate = d || new Date();

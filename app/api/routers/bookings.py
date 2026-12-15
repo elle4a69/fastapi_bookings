@@ -17,6 +17,7 @@ from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...models.booking import Booking as BookingModel
 from ...models import Service, Provider, Client, Location, BlockedTime, ReservedTime
 from ...services.outbox_service import create_outbox_event
+from ...services.sms.arrival_event_broker import arrival_event_broker
 from ...schemas.booking import (
     Booking,
     BookingCreate,
@@ -296,6 +297,21 @@ def create_booking(
     if booking.status == BookingStatus.CONFIRMED:
         from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
         enqueue_booking_confirmation_sms(db, booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "new_booking",
+        {
+            "booking_id": booking.id,
+            "title": "New Booking Confirmed" if booking.status == BookingStatus.CONFIRMED else "New Booking Created",
+            "bodyLines": [f"Booking #{booking.id} has been scheduled."],
+            "deepLinkPath": "/admin/calendar",
+        },
+    )
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     return {"ok": True, "data": booking}
 
 
@@ -465,6 +481,11 @@ def update_booking(
     if orig_status != BookingStatus.CONFIRMED and booking.status == BookingStatus.CONFIRMED:
         from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
         enqueue_booking_confirmation_sms(db, booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     return {"ok": True, "data": booking}
 
 
@@ -502,6 +523,11 @@ def confirm_booking(
     db.refresh(booking)
     from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
     enqueue_booking_confirmation_sms(db, booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     return {"ok": True, "data": booking}
 
 
@@ -573,6 +599,11 @@ def cancel_booking(
     create_outbox_event(db, "booking.cancelled", payload, tenant_id=booking.tenant_id)
     db.commit()
     db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     return {"ok": True, "data": booking}
 
 
@@ -728,4 +759,9 @@ def reschedule_booking(
         raise
 
     db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     return {"ok": True, "data": booking}

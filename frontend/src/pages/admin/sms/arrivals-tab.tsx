@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, type FormEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   Bell,
@@ -24,6 +25,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, getAuthenticatedAdminHeaders } from "@/lib/api";
+import {
+  enterCallAudioMode,
+  exitCallAudioMode,
+  refreshVoiceTrigger,
+} from "@/lib/android-bridge";
 import { connectHeaderSse, type ArrivalCallState } from "@/lib/arrival-webrtc";
 import {
   getExistingPushSubscription,
@@ -116,6 +122,7 @@ export interface ArrivalDetailItem extends ArrivalSessionItem {
 }
 
 export function SmsArrivalsTab() {
+  const [searchParams] = useSearchParams();
   const [arrivals, setArrivals] = useState<ArrivalSessionItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -145,6 +152,17 @@ export function SmsArrivalsTab() {
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const appliedCandidatesCountRef = useRef<number>(0);
+  const lastVoiceGuardUntilRef = useRef<string | null | undefined>(undefined);
+  const inCallAudioModeRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const rawSession = searchParams.get("session");
+    if (!rawSession) return;
+    const parsed = Number.parseInt(rawSession, 10);
+    if (Number.isInteger(parsed) && parsed > 0 && parsed !== selectedArrivalIdRef.current) {
+      setSelectedArrivalId(parsed);
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     selectedArrivalIdRef.current = selectedArrivalId;
@@ -185,6 +203,10 @@ export function SmsArrivalsTab() {
     }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
+    }
+    if (inCallAudioModeRef.current) {
+      inCallAudioModeRef.current = false;
+      exitCallAudioMode();
     }
     appliedCandidatesCountRef.current = 0;
     setCallMuted(false);
@@ -234,6 +256,10 @@ export function SmsArrivalsTab() {
       peer.onconnectionstatechange = () => {
         if (peer.connectionState === "connected") {
           setCallState("connected");
+          if (!inCallAudioModeRef.current) {
+            inCallAudioModeRef.current = true;
+            enterCallAudioMode();
+          }
         } else if (peer.connectionState === "connecting") {
           setCallState("connecting");
         } else if (
@@ -327,6 +353,14 @@ export function SmsArrivalsTab() {
         );
         setSelectedDetail(detail);
         setDetailError(null);
+        const nextGuard = detail.voice_guard_until ?? null;
+        if (
+          lastVoiceGuardUntilRef.current !== undefined &&
+          lastVoiceGuardUntilRef.current !== nextGuard
+        ) {
+          refreshVoiceTrigger(nextGuard);
+        }
+        lastVoiceGuardUntilRef.current = nextGuard;
         await syncCallSessionState(detail);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Failed to load arrival details";
@@ -501,6 +535,8 @@ export function SmsArrivalsTab() {
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       localStreamRef.current = stream;
+      inCallAudioModeRef.current = true;
+      enterCallAudioMode();
       const peer = createPeerConnection(
         detail.id,
         detail.webrtc_ice_servers,
@@ -547,6 +583,8 @@ export function SmsArrivalsTab() {
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       localStreamRef.current = stream;
+      inCallAudioModeRef.current = true;
+      enterCallAudioMode();
       const peer = createPeerConnection(
         detail.id,
         incoming.ice_servers?.length ? incoming.ice_servers : detail.webrtc_ice_servers,
@@ -684,6 +722,10 @@ export function SmsArrivalsTab() {
       );
       if (payload.body) {
         setReplyDraft("");
+      }
+      if (res.room_details_triggered || res.voice_guard_until) {
+        lastVoiceGuardUntilRef.current = res.voice_guard_until ?? null;
+        refreshVoiceTrigger(res.voice_guard_until);
       }
       if (res.room_details_triggered) {
         toast.success("Room details sent! Voice guard & booking-end warning armed.");

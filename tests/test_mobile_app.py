@@ -271,6 +271,7 @@ def test_mobile_acknowledge_arrival_end_warning_and_declarative_envelope(client,
     snapshot = _build_tenant_snapshot(db_session, tenant.id)
     assert snapshot["eventType"] == "snapshot"
     assert len(snapshot["activeArrivals"]) == 1
+    assert snapshot["activeCalls"] == []
     snap_alert = snapshot["activeArrivals"][0]
     assert snap_alert["behavior"] == "continuous_until_ack"
     assert snap_alert["eventType"] == "arrival_activated"

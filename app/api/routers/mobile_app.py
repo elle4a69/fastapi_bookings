@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import itertools
+import logging
 import os
+import threading
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response, status
@@ -15,10 +18,11 @@ from sqlalchemy.orm import Session
 
 from ..deps import DatabaseId, get_current_tenant, get_db
 from ...core.config import settings
+from ...core.redis import format_key, get_async_redis_client
 from ...core.security import create_access_token, decode_access_token, verify_password
 from ...models.booking import Booking
 from ...models.sms_account import SmsAccount
-from ...models.sms_arrival import SmsArrivalSession
+from ...models.sms_arrival import SmsArrivalCallSession, SmsArrivalSession
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...schemas.sms_arrival import ArrivalAcknowledgeResponse
@@ -45,9 +49,36 @@ from ...services.sms.operational_settings_service import (
 )
 
 router = APIRouter(tags=["mobile-app"])
+logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "assistant_ui_admin_session"
 _SSE_KEEPALIVE_SECONDS = 15.0
+
+_local_sse_seq_lock = threading.Lock()
+_local_sse_seq_counters: dict[int, itertools.count[int]] = {}
+
+
+async def _next_sse_event_id(tenant_id: int) -> int:
+    """Return a strictly monotonic integer SSE event ID for ``tenant_id``.
+
+    Uses Redis atomic ``INCR`` on ``format_key("mobile_sse_seq", tenant_id=tenant_id)``
+    whenever ``settings.REDIS_URL`` is configured (fail-closed if Redis is configured
+    and unreachable). Uses a process-local monotonic ``itertools.count(1)`` counter
+    only when ``settings.REDIS_URL`` is unset/empty (isolated unit tests).
+    """
+    redis_url = (getattr(settings, "REDIS_URL", None) or "").strip()
+    if redis_url:
+        client = get_async_redis_client()
+        key = format_key("mobile_sse_seq", tenant_id=tenant_id)
+        seq = await client.incr(key)
+        return int(seq)
+
+    with _local_sse_seq_lock:
+        counter = _local_sse_seq_counters.get(tenant_id)
+        if counter is None:
+            counter = itertools.count(1)
+            _local_sse_seq_counters[tenant_id] = counter
+        return next(counter)
 
 
 class MobileLoginRequest(BaseModel):
@@ -598,12 +629,50 @@ def _build_tenant_snapshot(db: Session, tenant_id: int) -> dict[str, Any]:
             )
         )
 
+    ringing_call_rows = (
+        db.query(SmsArrivalCallSession, SmsArrivalSession, Booking)
+        .join(
+            SmsArrivalSession,
+            SmsArrivalSession.id == SmsArrivalCallSession.arrival_session_id,
+        )
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .filter(
+            SmsArrivalCallSession.tenant_id == tenant_id,
+            Booking.tenant_id == tenant_id,
+            SmsArrivalCallSession.status == "ringing",
+            SmsArrivalCallSession.ended_at.is_(None),
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
+        )
+        .order_by(SmsArrivalCallSession.created_at.asc())
+        .limit(20)
+        .all()
+    )
+    active_calls: list[dict[str, Any]] = []
+    for call, sess, booking in ringing_call_rows:
+        active_calls.append(
+            build_declarative_alert_envelope(
+                "incoming_call",
+                {
+                    "callId": str(call.id),
+                    "arrival_session_id": sess.id,
+                    "booking_id": booking.id,
+                    "caller": call.caller,
+                    "status": call.status,
+                    "targetAlertId": f"call:{call.id}",
+                    "title": "Incoming Customer Call",
+                    "bodyLines": ["Guest is calling on their arrival link."],
+                },
+            )
+        )
+
     return {
         "eventType": "snapshot",
         "configVersion": int(cfg.config_version),
         "frontendBuildId": _resolve_frontend_build_id(),
         "activeArrivals": active_arrivals,
         "activeEndWarnings": active_end_warnings,
+        "activeCalls": active_calls,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -840,9 +909,41 @@ async def stream_mobile_events(
     snapshot_payload = _build_tenant_snapshot(db, tenant_id)
     db.commit()
 
+    try:
+        snapshot_seq = await _next_sse_event_id(tenant_id)
+    except Exception as exc:
+        logger.error(
+            "Failed to allocate mobile SSE sequence ID from Redis for tenant %s: %s",
+            tenant_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Mobile event stream sequence store is unavailable.",
+        ) from None
+
+    replay_envelopes: list[dict[str, Any]] = [
+        *list(snapshot_payload.get("activeArrivals") or []),
+        *list(snapshot_payload.get("activeEndWarnings") or []),
+        *list(snapshot_payload.get("activeCalls") or []),
+    ]
+
     async def event_generator():
-        yield format_sse_event("snapshot", snapshot_payload)
         async with arrival_event_broker.subscribe_tenant(tenant_id) as queue:
+            yield format_sse_event(
+                "snapshot",
+                snapshot_payload,
+                event_id=str(snapshot_seq),
+            )
+            for replay_envelope in replay_envelopes:
+                replay_event = replay_envelope.get("eventType") or "alert"
+                replay_seq = await _next_sse_event_id(tenant_id)
+                yield format_sse_event(
+                    replay_event,
+                    replay_envelope,
+                    event_id=str(replay_seq),
+                )
+
             while True:
                 if await request.is_disconnected():
                     break
@@ -856,10 +957,11 @@ async def stream_mobile_events(
 
                 envelope = build_declarative_alert_envelope(event_type, data)
                 wire_event = envelope.get("eventType") or event_type
+                seq = await _next_sse_event_id(tenant_id)
                 yield format_sse_event(
                     wire_event,
                     envelope,
-                    event_id=envelope.get("alertId"),
+                    event_id=str(seq),
                 )
 
     return StreamingResponse(

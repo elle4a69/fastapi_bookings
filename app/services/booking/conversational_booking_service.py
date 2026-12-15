@@ -46,6 +46,7 @@ from ...models import (
 from .. import scheduling_service, slot_allocation_service
 from ..scheduling_utils import resolve_effective_buffers
 from ..outbox_service import create_outbox_event
+from ..sms.arrival_event_broker import arrival_event_broker
 from .itinerary_service import recalculate_provider_itinerary
 
 logger = logging.getLogger(__name__)
@@ -927,6 +928,21 @@ def confirm_sms_booking_proposal(
         raise
 
     db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(
+        tenant_id,
+        "new_booking",
+        {
+            "booking_id": booking.id,
+            "title": "New SMS Booking Confirmed",
+            "bodyLines": [f"Booking #{booking.id} was confirmed via SMS."],
+            "deepLinkPath": "/admin/calendar",
+        },
+    )
+    arrival_event_broker.publish_tenant_event(
+        tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     from ..sms.booking_notification_service import enqueue_booking_confirmation_sms
 
     confirmation_sms_result = enqueue_booking_confirmation_sms(db, booking)

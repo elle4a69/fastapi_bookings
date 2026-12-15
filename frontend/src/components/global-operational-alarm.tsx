@@ -10,6 +10,7 @@ import {
   getAdminAccessToken,
   getAuthenticatedAdminHeaders,
 } from "@/lib/api";
+import { isAndroidApp } from "@/lib/android-bridge";
 import { connectHeaderSse } from "@/lib/arrival-webrtc";
 import {
   getIncomingAlarmSettings,
@@ -104,8 +105,9 @@ export function GlobalOperationalAlarm() {
   const [alerts, setAlerts] = useState<ActiveOperationalAlert[]>([]);
   const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
 
-  // Unlock Web Audio on first user interaction
+  // Unlock Web Audio on first user interaction (skipped inside Android WebView where native ForegroundService plays hardware audio)
   useEffect(() => {
+    if (isAndroidApp()) return;
     const unlock = () => unlockVoiceRingtoneAudio();
     window.addEventListener("pointerdown", unlock, { once: true, passive: true });
     window.addEventListener("keydown", unlock, { once: true, passive: true });
@@ -116,6 +118,7 @@ export function GlobalOperationalAlarm() {
   }, []);
 
   const triggerAudioForAlert = useCallback((alert: ActiveOperationalAlert) => {
+    if (isAndroidApp()) return;
     const prefs = getIncomingAlarmSettings();
     if (!prefs.enabled) return;
 
@@ -195,7 +198,8 @@ export function GlobalOperationalAlarm() {
         if (
           eventType === "appointment_workflow_alert" ||
           eventType === "appointment_workflow_alert_acked" ||
-          eventType === "calendar_refresh"
+          eventType === "calendar_refresh" ||
+          eventType === "new_booking"
         ) {
           window.dispatchEvent(
             new CustomEvent("fb:appointment-workflow-event", {

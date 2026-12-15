@@ -22,6 +22,7 @@ from ...services import scheduling_service, slot_allocation_service
 from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...services.outbox_service import create_outbox_event
+from ...services.sms.arrival_event_broker import arrival_event_broker
 
 logger = logging.getLogger(__name__)
 
@@ -329,5 +330,20 @@ def create_public_booking(
     if booking.status == BookingStatus.CONFIRMED:
         from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
         enqueue_booking_confirmation_sms(db, booking)
+    arrival_event_broker.publish_tenant_event(
+        tenant.id,
+        "new_booking",
+        {
+            "booking_id": booking.id,
+            "title": "New Public Booking",
+            "bodyLines": [f"Booking #{booking.id} has been scheduled."],
+            "deepLinkPath": "/admin/calendar",
+        },
+    )
+    arrival_event_broker.publish_tenant_event(
+        tenant.id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     return {"ok": True, "data": booking}
 
