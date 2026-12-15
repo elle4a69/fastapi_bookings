@@ -3,7 +3,7 @@
 ## Purpose & Scope
 The `frontend/src/pages/admin/` directory implements the staff and administrative console for **FastAPI Bookings**. It serves business owners, operators, dispatchers, and practitioners. Key responsibilities include:
 
-- The isolated `/admin/gpt-live` Business Assistant voice page owns its browser WebRTC transport and timestamp-based captions; its full contract is documented in `gpt-live/README.md`.
+- The `/admin/business-assistant` workspace is the single global Business Assistant surface (legacy `/admin/gpt-live` redirects to `/admin/business-assistant`, and duplicate `ui-agent` `AgentSidebar`/`GhostCursor` overlays are unmounted from `AdminLayout`).
 - Operational scheduling, calendar visualizer, and booking lifecycle control.
 - Tenant configuration, modular app store, and tier entitlements.
 - AI orchestration via the SMS Assistant and Resident Agent.
@@ -54,7 +54,7 @@ frontend/src/pages/admin/
 │   ├── modules.tsx              # Modular App Store & tier quota management
 │   ├── plugins.tsx              # Third-party extensions
 │   └── webhooks.tsx             # Outbound webhook registrations
-├── sms/                         # SMS Assistant suite (inbox, triage, arrivals, simulator)
+├── sms/                         # SMS Assistant suite (consolidated messages with context & notes, arrivals, triage, bootcamp, settings)
 ├── audit.tsx                    # System audit trail viewer
 ├── booking-form-editor.tsx      # Split-canvas studio with live device viewport preview, layout mode switch & strict tenant module suppression
 ├── booking-forms.tsx            # Modern card/table booking forms manager with search/filter, templates, direct links & embed generator
@@ -85,7 +85,7 @@ frontend/src/pages/admin/
 - **Relationship Suite & Module-Aware Matrix ([`frontend/src/pages/admin/relationships-matrix.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships-matrix.tsx), [`relationships.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships.tsx), [`relationships-tree.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships-tree.tsx))**: Anchored under Operations in the main navigation. Fully functional in both single-provider and multi-provider modes. Automatically adapts to active tenant modules via `useTenantModules()`—cleanly hiding columns and tabs for disabled modules (such as Add-ons or Products) while keeping Services, Categories, and Locations completely operational, with an on-demand toggle to inspect inactive columns.
 - **Tenant Modules Context ([`frontend/src/context/tenant-modules-context.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/context/tenant-modules-context.tsx))**: Exposes `modulesData`, `enabledModules`, and API actions `toggleModule()` and `updateTier()`. Manages the optimistic UI updates and validation guards.
 - **Modular App Store ([`frontend/src/pages/admin/settings/modules.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/settings/modules.tsx))**: Visual marketplace allowing tenant admins to enable or disable add-on capabilities (e.g., Resident Agent, Advanced Finance, Cal.com Scheduling). Enforces tier limits with an upgrade modal when add-on quotas are exceeded.
-- **Responsive Layout Shell ([`frontend/src/layouts/admin-layout.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/layouts/admin-layout.tsx))**: Houses the collapsible `AppSidebar`, mobile topbar, tenant switch indicator, user profile dropdown, and child page routing outlet.
+- **Responsive Layout Shell ([`frontend/src/layouts/admin-layout.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/layouts/admin-layout.tsx))**: Houses the collapsible `AppSidebar`, mobile topbar, tenant switch indicator, user profile dropdown, `<BusinessAssistantProvider>` + `<FieldPointerOverlay />` (single global assistant without duplicate `AgentSidebar`/`GhostCursor`), `<GlobalOperationalAlarm />`, and child page routing outlet.
 
 ---
 

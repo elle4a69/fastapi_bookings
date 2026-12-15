@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from urllib.parse import quote_plus, urlparse
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -197,17 +198,52 @@ def _resolve_current_time(context: RuntimeContext, db: Optional[Session]) -> str
     return now_dt.strftime("%I:%M %p %Z").strip()
 
 
+def _validate_http_base_url(raw_url: Optional[str]) -> str:
+    """Validate an http(s) base URL with non-empty netloc and no internal whitespace."""
+    if not raw_url:
+        return ""
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return cleaned.rstrip("/")
+
+
 def _resolve_booking_link(context: RuntimeContext, db: Optional[Session]) -> str:
-    """Resolve tenant booking URL safely."""
-    subdomain = "book"
+    """Resolve tenant booking URL from PUBLIC_BASE_URL/FRONTEND_ORIGINS or validated tenant.website.
+
+    Fails closed to an empty string when no real public base URL or validated tenant website
+    is configured; never fabricates a placeholder domain.
+    """
+    from ..sms.short_link_service import _resolve_public_base_url
+
+    tenant = None
     if db is not None:
         from ...models.tenant import Tenant
         tenant = db.query(Tenant).filter(Tenant.id == context.tenant_id).first()
-        if tenant and tenant.subdomain:
-            subdomain = tenant.subdomain
-    link = f"https://{subdomain}.fastapibookings.com/book"
+
+    base_url = _validate_http_base_url(_resolve_public_base_url())
+    if not base_url and tenant is not None:
+        base_url = _validate_http_base_url(getattr(tenant, "website", None))
+
+    if not base_url:
+        logger.warning(
+            "Unable to resolve booking_link for tenant_id=%s: neither PUBLIC_BASE_URL/FRONTEND_ORIGINS nor a valid tenant.website is configured.",
+            context.tenant_id,
+        )
+        return ""
+
+    params: List[str] = []
+    if tenant is not None and tenant.subdomain and tenant.subdomain.strip():
+        params.append(f"tenant={quote_plus(tenant.subdomain.strip())}")
     if context.provider_id:
-        link += f"?provider_id={context.provider_id}"
+        params.append(f"provider_id={context.provider_id}")
+
+    link = f"{base_url}/book"
+    if params:
+        link = f"{link}?{'&'.join(params)}"
     return link
 
 
@@ -219,8 +255,27 @@ def _resolve_service_area(context: RuntimeContext, db: Optional[Session]) -> str
 
 
 def _resolve_cancellation_window(context: RuntimeContext, db: Optional[Session]) -> str:
-    """Resolve standard cancellation window."""
-    return "24 hours"
+    """Resolve tenant cancellation window from TenantOperationalSettings.client_manage_cutoff_minutes.
+
+    Fails closed to an empty string if unset or <= 0; never fabricates a hardcoded window.
+    """
+    if db is None:
+        return ""
+    from ...models.operational_settings import TenantOperationalSettings
+
+    op_settings = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == context.tenant_id)
+        .first()
+    )
+    cutoff_minutes = getattr(op_settings, "client_manage_cutoff_minutes", None) if op_settings else None
+    if not isinstance(cutoff_minutes, int) or cutoff_minutes <= 0:
+        return ""
+    if cutoff_minutes == 60:
+        return "1 hour"
+    if cutoff_minutes % 60 == 0 and cutoff_minutes >= 120:
+        return f"{cutoff_minutes // 60} hours"
+    return f"{cutoff_minutes} minutes"
 
 
 def create_default_variable_registry() -> VariableRegistry:

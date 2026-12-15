@@ -11,8 +11,8 @@ The Assistant Studio owns:
 - **Database Persistence**: State mutations persist directly to `Tenant`, `SmsBootcampSettings`, `SmsPromptProfile`, `MessageStyleExample`, `CuratedMemory`, and `KnowledgeProposal` database tables.
 - **Unified 8-Section Control Center**:
   1. *Overview*: Real-time tenant operational statistics (total channel accounts, active conversations, approved curated facts in `CuratedMemory`, approved style examples in `MessageStyleExample`, message volume, and readiness score).
-  2. *Prompt Composer*: Visual multi-layer editor backed by `GET` and `PUT` `/api/admin/assistant-studio/policy` persisting `tenant_policy` directly to `Tenant.assistant_policy`, provider overlay to `SmsPromptProfile`, and training notes / Style Lab priors to `SmsBootcampSettings`.
-  3. *Simulator Sandbox*: Conversational simulation turns backed by `POST /api/admin/assistant-studio/simulate`, executing `RuntimeContext`, `PromptPolicyAssembler`, and `AssistantToolEngine` against live database tables.
+  2. *Prompt Composer*: Visual multi-layer editor backed by `GET` and `PUT` `/api/admin/assistant-studio/policy` persisting `tenant_policy` directly to `Tenant.assistant_policy`, provider overlay to `SmsPromptProfile`, and training notes / all 8 Style Lab priors (`warmth`, `directness`, `wit`, `sarcasm`, `patience`, `flirtiness`, `cheerfulness`, `chattiness`) to `SmsBootcampSettings`.
+  3. *Simulator Sandbox*: Conversational simulation turns backed by `POST /api/admin/assistant-studio/simulate`, executing `RuntimeContext`, `PromptPolicyAssembler`, and `AssistantToolEngine` against live database tables with full 8-trait `StyleLabPriors` telemetry.
   4. *Example Library*: Live CRUD operations on `MessageStyleExample` via `GET`, `POST`, `PUT`, `DELETE` `/api/admin/assistant-studio/examples`. Platform seeds (`tenant_id === null`) are locked system-wide with read-only badges and disabled mutation controls. Tenant-owned examples support full edit, active toggle, and deletion.
   5. *Knowledge Review & Curator*: Human-in-the-loop review queue, real OpenAI 1536-dim embedding status & backfill, inline proposal editing & AI redraft, bulk approval, historical SMS pair mining modal, 11-check Knowledge Integrity Audit with 409 stale-revision protection, and tenant-scoped Knowledge Files (CRUD, search, line purge, 2 MiB cap).
   6. *Import Centre*: Dataset import via `POST /api/admin/assistant-studio/import` calling `import_approved_style_examples` with cryptographic SHA-256 validation.
@@ -35,8 +35,8 @@ This module deliberately avoids direct SQL execution by LLM models, exposure of 
     ├── README.md                        # Living module architecture documentation
     └── tabs/
         ├── overview-tab.tsx             # Tab 1: Live database stats & channel orchestration
-        ├── prompt-composer-tab.tsx      # Tab 2: 10-tier hierarchy editor, Style Lab sliders, persistent Tenant Policy
-        ├── simulator-tab.tsx            # Tab 3: Interactive chat simulator with live tool execution & prompt assembly
+        ├── prompt-composer-tab.tsx      # Tab 2: 10-tier hierarchy editor, 8-trait Style Lab sliders, persistent Tenant Policy
+        ├── simulator-tab.tsx            # Tab 3: Interactive chat simulator with live tool execution, 8-trait priors & prompt assembly
         ├── example-library-tab.tsx      # Tab 4: MessageStyleExample CRUD, platform seed read-only lockdown, edit modal
         ├── knowledge-curator-tab.tsx    # Tab 5: Truthful KnowledgeProposal curation (canonical badges, destination routing)
         ├── import-centre-tab.tsx        # Tab 6: Cryptographic SHA-256 verified dataset importer

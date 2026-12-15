@@ -6,10 +6,29 @@ import {
   X,
   MessageSquare,
   BrainCircuit,
+  NotebookPen,
+  CalendarDays,
+  UserRound,
+  ChevronRight,
+  Flag,
+  Clock3,
+  Plus,
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, authenticatedAdminFetch } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
 import { AssistantThreadPanel, type ThreadMessage } from "./assistant-thread-panel";
+import { conversationStatePresentation } from "./operations-state";
 
 interface SmsConversation {
   id: number;
@@ -71,7 +90,7 @@ interface AssistantMessagesPageProps {
   onNavigate?: (tabId: string) => void;
 }
 
-export default function AssistantMessagesPage({ onNavigate: _onNavigate }: AssistantMessagesPageProps = {}) {
+export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesPageProps = {}) {
   const [conversations, setConversations] = useState<SmsConversation[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<number | null>(null);
   const [messages, setMessages] = useState<TimelineItem[]>([]);
@@ -79,6 +98,11 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+
+  // Client Context & Internal Notes drawer state
+  const [notesDrawerOpen, setNotesDrawerOpen] = useState(false);
+  const [noteText, setNoteText] = useState("");
+  const [submittingNote, setSubmittingNote] = useState(false);
 
   // Global Header Toggles (hydrated from GET /api/admin/operational-settings)
   const [globalAiActive, setGlobalAiActive] = useState(true);
@@ -257,8 +281,30 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
     selectedConvIdRef.current = convId;
     setMessages([]);
     setActiveConv(null);
+    setNotesDrawerOpen(false);
+    setNoteText("");
     if (convId) {
       loadMessages(convId);
+    }
+  };
+
+  // Submit internal staff note
+  const handleSubmitNote = async () => {
+    if (!selectedConversationId || !noteText.trim() || submittingNote) return;
+    const convId = selectedConversationId;
+    setSubmittingNote(true);
+    try {
+      await apiClient.post(`/api/admin/sms/conversations/${convId}/notes`, {
+        text: noteText.trim(),
+      });
+      setNoteText("");
+      toast.success("Internal note added.");
+      await loadMessages(convId);
+      loadConversations();
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to add internal note.");
+    } finally {
+      setSubmittingNote(false);
     }
   };
 
@@ -637,6 +683,16 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
     });
   }, [messages]);
 
+  const internalNotes = useMemo(
+    () => messages.filter((m) => m.kind === "internal_note"),
+    [messages]
+  );
+
+  const activeStatePresentation = useMemo(
+    () => (activeConv ? conversationStatePresentation(activeConv) : null),
+    [activeConv]
+  );
+
   const bookingUrl = activeConv
     ? activeConv.booking_id
       ? `/admin/bookings?booking_id=${activeConv.booking_id}`
@@ -810,38 +866,264 @@ export default function AssistantMessagesPage({ onNavigate: _onNavigate }: Assis
             </div>
           </>
         ) : (
-          /* Active Thread Workspace */
-          <AssistantThreadPanel
-            mode="live"
-            conversationId={selectedConversationId}
-            title={activeConv?.client_name || activeConv?.customer_address || "Conversation"}
-            subtitle="SMS · Active Chat"
-            isPinned={activeConv?.is_pinned}
-            isBlocked={activeConv?.is_blocked}
-            aiActive={isAiActive}
-            messages={threadMessages}
-            infoRequest={{
-              hasRequest: hasInfoRequest,
-              prompt: infoRequestPrompt,
-            }}
-            onSubmitInfoAnswer={handleSubmitInfoAnswer}
-            onDismissInfoRequest={handleRemoveInfoRequest}
-            onSendMessage={handleSend}
-            onSendMms={handleSendMms}
-            onRetryMessage={handleRetryMessage}
-            onDeleteThread={handleDeleteThread}
-            onToggleAi={handleToggleAi}
-            onTogglePin={handleTogglePin}
-            onToggleBlock={handleToggleBlock}
-            onBack={() => selectConversation(null)}
-            onApproveDraft={handleApproveDraft}
-            onDiscardDraft={handleDiscardDraft}
-            onEditAndSendDraft={handleSendEditedDraft}
-            onSubmitCorrection={handleSubmitCorrection}
-            bookingUrl={bookingUrl}
-            customerName={activeConv?.client_name}
-            actionInFlight={actionInFlight}
-          />
+          /* Active Thread Workspace + Client Context & Internal Notes Drawer */
+          <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+            {activeConv && (
+              <div className="flex items-center justify-between gap-2 border-b border-border/80 bg-muted/30 px-3 py-1.5 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                  <span className="text-[11px] font-mono text-muted-foreground truncate">
+                    {activeConv.customer_address}
+                  </span>
+                  {activeStatePresentation && (
+                    <Badge variant="outline" className="text-[9.5px] px-1.5 py-0 h-4">
+                      {activeStatePresentation.label}
+                    </Badge>
+                  )}
+                  {activeConv.booking_id && (
+                    <Badge variant="outline" className="text-[9.5px] px-1.5 py-0 h-4 border-blue-500/30 text-blue-700 dark:text-blue-400 bg-blue-500/5">
+                      Booking #{activeConv.booking_id}
+                    </Badge>
+                  )}
+                  {activeConv.arrival_id && (
+                    <Badge variant="outline" className="text-[9.5px] px-1.5 py-0 h-4 border-emerald-500/30 text-emerald-700 dark:text-emerald-400 bg-emerald-500/5">
+                      Arrival #{activeConv.arrival_id}
+                    </Badge>
+                  )}
+                </div>
+
+                <Sheet open={notesDrawerOpen} onOpenChange={setNotesDrawerOpen}>
+                  <SheetTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="client-context-notes-trigger"
+                      className="h-7 px-2.5 text-[11px] gap-1.5 shrink-0"
+                    >
+                      <NotebookPen className="h-3.5 w-3.5 text-primary" />
+                      <span>Context & Notes</span>
+                      <Badge variant="secondary" className="text-[9.5px] px-1.5 py-0 h-4 font-mono">
+                        {internalNotes.length}
+                      </Badge>
+                    </Button>
+                  </SheetTrigger>
+                  <SheetContent side="right" className="w-full sm:max-w-md p-0 flex flex-col">
+                    <SheetHeader className="p-3 border-b bg-card shrink-0">
+                      <SheetTitle className="flex items-center justify-between gap-2 text-xs font-semibold pr-6">
+                        <span className="flex items-center gap-1.5">
+                          <NotebookPen className="h-3.5 w-3.5 text-muted-foreground" />
+                          Client Context & Internal Notes
+                        </span>
+                        <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-medium">
+                          {internalNotes.length} note{internalNotes.length === 1 ? "" : "s"}
+                        </Badge>
+                      </SheetTitle>
+                    </SheetHeader>
+
+                    <ScrollArea className="flex-1 p-3 bg-muted/10">
+                      <div className="space-y-3">
+                        {/* 1. Client Profile Card */}
+                        <div className="rounded-lg border bg-card p-3 shadow-2xs space-y-2.5">
+                          <div className="flex items-start justify-between gap-1">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+                                Client Profile
+                              </div>
+                              <div className="font-bold text-xs text-foreground truncate mt-0.5">
+                                {activeConv.client_name || "Unlinked Client"}
+                              </div>
+                              <div className="text-[11px] font-mono text-muted-foreground mt-0.5">
+                                {activeConv.customer_address}
+                              </div>
+                            </div>
+                            {activeConv.client_id && (
+                              <Button size="xs" variant="ghost" className="h-6 px-1.5 text-[10px] text-primary" asChild>
+                                <a href={`/admin/clients?client_id=${activeConv.client_id}`}>
+                                  Profile <ChevronRight className="w-3 h-3 ml-0.5" />
+                                </a>
+                              </Button>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap gap-1 pt-1.5 border-t border-border/50">
+                            <Badge variant="secondary" className="text-[9px] px-1.5 py-0">
+                              Provider #{activeConv.provider_id}
+                            </Badge>
+                            <Badge variant="outline" className="text-[9px] px-1.5 py-0">
+                              Line #{activeConv.sms_account_id}
+                            </Badge>
+                            {activeConv.client_id && (
+                              <Badge variant="outline" className="text-[9px] px-1.5 py-0">
+                                Client #{activeConv.client_id}
+                              </Badge>
+                            )}
+                            {activeStatePresentation && (
+                              <Badge variant="outline" className="text-[9px] px-1.5 py-0 text-muted-foreground">
+                                {activeStatePresentation.label}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 2. Active Booking / Arrival Context */}
+                        {(activeConv.booking_id || activeConv.arrival_id || activeConv.priority || activeConv.sla_due_at) && (
+                          <div className="rounded-lg border bg-card p-3 shadow-2xs space-y-2">
+                            <div className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+                              Operations Context
+                            </div>
+
+                            {activeConv.booking_id && (
+                              <div className="flex items-center justify-between text-xs p-2 rounded-md bg-blue-500/5 border border-blue-500/20">
+                                <div className="flex items-center gap-1.5 text-blue-700 dark:text-blue-400">
+                                  <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="font-semibold text-xs">Booking #{activeConv.booking_id}</span>
+                                </div>
+                                <Button size="xs" variant="ghost" className="h-5 px-1.5 text-[10px] text-blue-700 dark:text-blue-400 hover:text-blue-800" asChild>
+                                  <a href={`/admin/bookings?booking_id=${activeConv.booking_id}`}>
+                                    View <ChevronRight className="w-3 h-3 ml-0.5" />
+                                  </a>
+                                </Button>
+                              </div>
+                            )}
+
+                            {activeConv.arrival_id && (
+                              <div className="flex items-center justify-between text-xs p-2 rounded-md bg-emerald-500/5 border border-emerald-500/20">
+                                <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+                                  <UserRound className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="font-semibold text-xs">Arrival #{activeConv.arrival_id}</span>
+                                </div>
+                                {onNavigate && (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    className="h-5 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-400 hover:text-emerald-800"
+                                    onClick={() => {
+                                      setNotesDrawerOpen(false);
+                                      onNavigate("arrivals");
+                                    }}
+                                  >
+                                    Lobby <ChevronRight className="w-3 h-3 ml-0.5" />
+                                  </Button>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {activeConv.priority && activeConv.priority !== "normal" && (
+                                <Badge variant="outline" className="text-[9px] px-1.5 py-0 border-orange-500/30 text-orange-700 bg-orange-500/10 gap-0.5">
+                                  <Flag className="size-2.5" /> Priority: {activeConv.priority}
+                                </Badge>
+                              )}
+                              {activeConv.sla_due_at && (
+                                <Badge variant="outline" className="text-[9px] px-1.5 py-0 gap-0.5">
+                                  <Clock3 className="size-2.5" /> Due {new Date(activeConv.sla_due_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                </Badge>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* 3. Internal Notes Stream */}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+                              Internal Notes Stream
+                            </span>
+                            <span className="text-[10px] text-muted-foreground font-mono">{internalNotes.length} total</span>
+                          </div>
+
+                          {internalNotes.length === 0 ? (
+                            <div className="text-center py-6 px-3 rounded-lg border border-dashed text-xs text-muted-foreground bg-muted/20">
+                              No internal notes yet. Keep track of customer triage details here.
+                            </div>
+                          ) : (
+                            <div className="space-y-2">
+                              {internalNotes.map((note) => (
+                                <div key={note.id} className="bg-card p-2.5 rounded-lg border shadow-2xs space-y-1">
+                                  <div className="flex justify-between items-center text-[10px] text-muted-foreground">
+                                    <span className="font-semibold text-foreground">
+                                      {note.author_id ? `Staff #${note.author_id}` : (note.author_type || "Staff")}
+                                    </span>
+                                    <time className="text-[10px] text-muted-foreground">
+                                      {new Date(note.occurred_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                    </time>
+                                  </div>
+                                  <p className="text-xs text-foreground whitespace-pre-wrap leading-relaxed">{note.body}</p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </ScrollArea>
+
+                    {/* 4. Inline Note Composer */}
+                    <div className="p-3 border-t bg-card space-y-2 shrink-0">
+                      <Textarea
+                        value={noteText}
+                        onChange={(e) => setNoteText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSubmitNote();
+                          }
+                        }}
+                        placeholder="Add internal agent note... (Ctrl+Enter to save)"
+                        rows={2}
+                        maxLength={4000}
+                        className="min-h-[52px] text-xs resize-none bg-background text-foreground"
+                        disabled={submittingNote}
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={!noteText.trim() || submittingNote}
+                        onClick={() => void handleSubmitNote()}
+                        className="w-full h-7 text-xs font-semibold gap-1 bg-slate-800 hover:bg-slate-900 text-white dark:bg-slate-700 dark:hover:bg-slate-600 transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {submittingNote ? "Adding Note..." : "Add Note"}
+                      </Button>
+                    </div>
+                  </SheetContent>
+                </Sheet>
+              </div>
+            )}
+
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <AssistantThreadPanel
+                mode="live"
+                conversationId={selectedConversationId}
+                title={activeConv?.client_name || activeConv?.customer_address || "Conversation"}
+                subtitle="SMS · Active Chat"
+                isPinned={activeConv?.is_pinned}
+                isBlocked={activeConv?.is_blocked}
+                aiActive={isAiActive}
+                messages={threadMessages}
+                infoRequest={{
+                  hasRequest: hasInfoRequest,
+                  prompt: infoRequestPrompt,
+                }}
+                onSubmitInfoAnswer={handleSubmitInfoAnswer}
+                onDismissInfoRequest={handleRemoveInfoRequest}
+                onSendMessage={handleSend}
+                onSendMms={handleSendMms}
+                onRetryMessage={handleRetryMessage}
+                onDeleteThread={handleDeleteThread}
+                onToggleAi={handleToggleAi}
+                onTogglePin={handleTogglePin}
+                onToggleBlock={handleToggleBlock}
+                onBack={() => selectConversation(null)}
+                onApproveDraft={handleApproveDraft}
+                onDiscardDraft={handleDiscardDraft}
+                onEditAndSendDraft={handleSendEditedDraft}
+                onSubmitCorrection={handleSubmitCorrection}
+                bookingUrl={bookingUrl}
+                customerName={activeConv?.client_name}
+                actionInFlight={actionInFlight}
+              />
+            </div>
+          </div>
         )}
       </div>
     </div>

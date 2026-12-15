@@ -105,10 +105,12 @@ test('drawer enforces accessibility, focus trapping/restoration, and keyboard na
   assert.doesNotMatch(drawerSource, /className="[^"]*\bz-50\b/)
 })
 
-test('admin layout shell persistently provides business assistant across route changes', () => {
+test('admin layout shell persistently provides business assistant across route changes without duplicate ui-agent', () => {
   assert.match(layoutSource, /<BusinessAssistantProvider>/)
-  assert.match(layoutSource, /<AgentSidebar/)
+  assert.match(layoutSource, /<FieldPointerOverlay \/>/)
   assert.match(layoutSource, /<SupportButton \/>/)
+  assert.doesNotMatch(layoutSource, /<AgentSidebar/)
+  assert.doesNotMatch(layoutSource, /<GhostCursor/)
 
   // Floating support button toggles assistant drawer / popup
   assert.match(supportButtonSource, /useBusinessAssistant\(\)/)

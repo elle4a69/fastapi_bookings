@@ -353,6 +353,46 @@ def get_public_website(
     )
 
 
+def _resolve_public_website_static_faq(
+    db: Session,
+    conversation: Any,
+    message_body: str,
+) -> str:
+    """Answer static approved FAQ knowledge for public web chat; fail closed on errors.
+
+    Propagates retrieval/DB exceptions directly so the caller escalates to
+    ``needs-review`` and returns HTTP 503 rather than silently swallowing failures.
+    """
+    from ...services.sms.ai_orchestrator import _requires_verified_dynamic_data
+    from ...services.knowledge.gateway import knowledge_gateway
+    from ...services.knowledge.types import RetrievalQuery
+
+    if _requires_verified_dynamic_data(message_body):
+        return "[[HANDOFF: live data verification required]]"
+
+    normalized = message_body.strip().lower()
+    res = knowledge_gateway.retrieve(
+        RetrievalQuery(
+            tenant_id=conversation.tenant_id,
+            provider_id=conversation.provider_id,
+            query=message_body,
+        ),
+        db=db,
+    )
+    if res and res.facts:
+        for fact in res.facts:
+            fact_text = fact.text if hasattr(fact, "text") else str(fact)
+            keywords = [word.lower() for word in fact_text.split() if len(word) > 2]
+            if (
+                any(word in normalized for word in keywords)
+                or fact_text.lower() in normalized
+                or normalized in fact_text.lower()
+            ):
+                return fact_text
+
+    return "[[HANDOFF: inquiry requires staff assistance]]"
+
+
 @router.post("/api/public/website/chat", response_model=WebsiteChatResponse)
 async def public_website_chat(
     payload: WebsiteChatRequest,
@@ -545,10 +585,9 @@ async def public_website_chat(
     elif any(w in clean_text for w in ["location", "where", "address", "find you", "directions"]):
         reply_text = f"We are located at {biz_address or 'our main studio'}. We look forward to seeing you!"
     else:
-        # Check deterministic booking/slot engine
-        from ...services.sms.ai_orchestrator import run_local_rules_engine
+        # Check approved static FAQ knowledge (propagates DB/retrieval errors to fail-closed 503)
         try:
-            rule_reply = run_local_rules_engine(db, sms_account, conversation, payload.message)
+            rule_reply = _resolve_public_website_static_faq(db, conversation, payload.message)
         except Exception as ex:
             logger.exception("Web chat rules engine failed for conversation %s", conversation.id)
             conversation.state = "needs-review"

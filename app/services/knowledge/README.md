@@ -13,7 +13,7 @@ The **Knowledge Subsystem** provides a multi-tenant, provider-isolated semantic 
 - **Typed procedural-variable boundary (`classifier.py`)**: New learning content may reference only `{business_name}`, `{provider_name}`, `{location_name}`, `{location_address}`, `{service_name}`, `{service_area}`, and `{booking_link}`. Dates, times, availability, prices, booking IDs, and customer/contact/address values are never normalised into memory; they must come from a tenant/provider-scoped live tool at response time. Style retrieval derives a conservative intent and applies provider -> tenant -> platform precedence; it does not inject unrelated recent examples.
 - **Security and prompt-injection guardrails (`is_system_safety_violation`)**: Quarantining safety breaches into review queues (`QUARANTINE`).
 - **Bounded Multi-Channel Retrieval (`retrieval.py`)**: 3 bounded retrieval channels separating factual knowledge (`retrieve_facts`), behavioural rules (`retrieve_behaviour`), and style examples (`retrieve_examples`) with strictly bounded context windows (Specs 47, 48, 96).
-- **PostgreSQL `pgvector` Primary Retrieval (Spec 66)**: Queries active `CuratedMemory` and approved `SmsKnowledgeEntry` directly in PostgreSQL using native `pgvector` cosine distance (`CuratedMemory.embedding.cosine_distance(query_vector)`) accelerated by the HNSW index `ix_curated_memories_embedding_hnsw`, with keyword token matching on SQLite test engines or when query embeddings are absent.
+- **PostgreSQL `pgvector` Primary Retrieval (Spec 66)**: Queries active `CuratedMemory`, approved `SmsKnowledgeEntry`, and tenant/provider-scoped `KnowledgeFile` documents (bounded 800-char chunks, max 200 scanned chunks per file, max 2 matched chunks per file, dynamic-data and safety-violation filtered) directly in PostgreSQL using native `pgvector` cosine distance (`CuratedMemory.embedding.cosine_distance(query_vector)`) accelerated by the HNSW index `ix_curated_memories_embedding_hnsw`, with keyword token matching on SQLite test engines or when query embeddings are absent.
 - **Master Spec 54 Prompt Precedence Convergence**: Exact 10-layer hierarchical instruction precedence ensuring live operational truth wins (Spec 53), safety rules are immutable, and knowledge context is cleanly segmented.
 - **Redis Retrieval Caching & Epoch Invalidation (`cache.py`)**: Cache keys `fb:tenant:{tenant_id}:provider:{provider_id}:knowledge:{epoch}:{query_hash}` using composite epochs `f"{tenant_epoch}:{provider_epoch}"` for instant O(1) cache busting upon curation (Specs 49, 50, 97).
 - **Configuration Caching (Spec 52)**: Epoch-invalidated caching for provider profile configurations (`fb:tenant:{tenant_id}:provider:{provider_id}:profile:{epoch}`).
@@ -185,8 +185,8 @@ python -m pytest tests/test_knowledge_phase2_curator.py -v
 # Phase 3: Curator Background Worker & Leasing
 python -m pytest tests/test_knowledge_phase3_worker.py -v
 
-# Phase 7 & 8: Bounded Retrieval & Redis Dual-Epoch Cache
-python -m pytest tests/test_knowledge_phase7_phase8_retrieval.py -v
+# Phase 7 & 8: Bounded Retrieval, KnowledgeFile Ingestion & Redis Dual-Epoch Cache
+python -m pytest tests/test_knowledge_phase7_phase8_retrieval.py tests/test_batch_c_p0.py -v
 
 # Phase 11-14: Live Retrieval Cutover
 python -m pytest tests/test_knowledge_phase11_phase14_cutover.py -v

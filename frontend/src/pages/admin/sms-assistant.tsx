@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { 
   ChevronLeft,
   ChevronRight,
@@ -9,9 +9,7 @@ import {
   Bot,
   Settings, 
   UserSquare2, 
-  PlayCircle, 
   Activity, 
-  Inbox, 
   BellRing,
   CalendarClock,
   Megaphone,
@@ -21,47 +19,49 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 // Component imports
 import AssistantMessagesPage from "./sms/assistant-messages-page";
-import SmsInboxTab from "./sms/inbox";
 import SmsArrivalsTab from "./sms/arrivals-tab";
 import AppointmentWorkflowsTab from "./sms/appointment-workflows-tab";
 import CampaignsTab from "./sms/campaigns-tab";
 import SmsTriageTab from "./sms/triage-tab";
 import AssistantBootcampPage from "./sms/assistant-bootcamp-page";
-import BootcampSettingsTab from "./sms/bootcamp-settings-tab";
-import SmsAgentConsoleTab from "./sms/agent-console-tab";
 import SmsAccountsTab from "./sms/accounts";
 import SmsSettingsTab from "./sms/settings";
-import SmsSimulatorTab from "./sms/simulator";
 import SmsDiagnosticsTab from "./sms/diagnostics";
 
 const TABS_CONFIG = [
   { id: "messages", label: "Messages", icon: MessagesSquare, color: "text-indigo-500" },
-  { id: "inbox", label: "Inbox", icon: Inbox, color: "text-foreground" },
   { id: "arrivals", label: "Arrivals", icon: BellRing, color: "text-amber-500" },
   { id: "workflows", label: "Workflows", icon: CalendarClock, color: "text-amber-500" },
   { id: "campaigns", label: "Campaigns", icon: Megaphone, color: "text-emerald-500" },
   { id: "triage", label: "Draft Triage", icon: Sparkles, color: "text-indigo-500" },
   { id: "accounts", label: "SMS Lines", icon: UserSquare2, color: "text-foreground" },
   { id: "diagnostics", label: "Diagnostics", icon: Activity, color: "text-foreground" },
-  { id: "simulator", label: "Simulator", icon: PlayCircle, color: "text-foreground" },
   { id: "bootcamp", label: "Bootcamp", icon: Bot, color: "text-purple-500" },
-  { id: "settings", label: "Assistant Studio", icon: Bot, color: "text-purple-500" },
+  { id: "settings", label: "SMS & Arrival Settings", icon: Settings, color: "text-purple-500" },
 ];
+
+const VALID_TAB_IDS = new Set(TABS_CONFIG.map((t) => t.id));
+
+function normalizeTabParam(raw: string | null): string {
+  if (!raw || raw === "inbox" || raw === "console") return "messages";
+  if (raw === "bootcamp-settings") return "bootcamp";
+  return VALID_TAB_IDS.has(raw) ? raw : "messages";
+}
 
 const BOTTOM_TABS = [
   { id: "messages", label: "Messages", icon: MessagesSquare },
-  { id: "inbox", label: "Inbox", icon: Inbox },
   { id: "arrivals", label: "Arrivals", icon: DoorOpen },
   { id: "triage", label: "Triage", icon: Sparkles },
   { id: "accounts", label: "Lines", icon: Smartphone },
-  { id: "simulator", label: "SMS Sim", icon: PlayCircle },
-  { id: "settings", label: "Studio", icon: Settings },
+  { id: "bootcamp", label: "Bootcamp", icon: Bot },
+  { id: "settings", label: "Settings", icon: Settings },
 ];
 
 export default function SmsAssistantPage() {
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const tabFromUrl = searchParams.get("tab");
-  const [activeTab, setActiveTab] = useState(tabFromUrl || "messages");
+  const [activeTab, setActiveTab] = useState(() => normalizeTabParam(tabFromUrl));
   const tabsScrollRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -82,19 +82,38 @@ export default function SmsAssistantPage() {
   }, []);
 
   const handleTabChange = useCallback((tabId: string) => {
-    setActiveTab(tabId);
+    if (tabId === "simulator") {
+      navigate("/admin/assistant-studio/simulator", { replace: true });
+      return;
+    }
+    const normalized = normalizeTabParam(tabId);
+    setActiveTab(normalized);
     setSearchParams((prev) => {
       const p = new URLSearchParams(prev);
-      p.set("tab", tabId);
+      p.set("tab", normalized);
       return p;
     }, { replace: true });
-  }, [setSearchParams]);
+  }, [navigate, setSearchParams]);
 
   useEffect(() => {
-    if (tabFromUrl && tabFromUrl !== activeTab) {
-      setActiveTab(tabFromUrl);
+    if (tabFromUrl === "simulator") {
+      navigate("/admin/assistant-studio/simulator", { replace: true });
+      return;
     }
-  }, [tabFromUrl, activeTab]);
+    if (tabFromUrl) {
+      const normalized = normalizeTabParam(tabFromUrl);
+      if (normalized !== activeTab) {
+        setActiveTab(normalized);
+      }
+      if (normalized !== tabFromUrl) {
+        setSearchParams((prev) => {
+          const p = new URLSearchParams(prev);
+          p.set("tab", normalized);
+          return p;
+        }, { replace: true });
+      }
+    }
+  }, [tabFromUrl, activeTab, navigate, setSearchParams]);
 
   useEffect(() => {
     const handleNav = (e: any) => {
@@ -215,10 +234,7 @@ export default function SmsAssistantPage() {
           </div>
 
           <TabsContent value="messages" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
-            <AssistantMessagesPage onNavigate={setActiveTab} />
-          </TabsContent>
-          <TabsContent value="inbox" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
-            <SmsInboxTab onNavigate={setActiveTab} />
+            <AssistantMessagesPage onNavigate={handleTabChange} />
           </TabsContent>
           <TabsContent value="arrivals" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
             <div tabIndex={0} role="region" aria-label="Arrivals panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
@@ -243,16 +259,6 @@ export default function SmsAssistantPage() {
           <TabsContent value="bootcamp" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
             <AssistantBootcampPage onNavigate={handleTabChange} />
           </TabsContent>
-          <TabsContent value="bootcamp-settings" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
-            <div tabIndex={0} role="region" aria-label="Bootcamp settings panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
-              <BootcampSettingsTab onBackToBootcamp={() => handleTabChange("bootcamp")} />
-            </div>
-          </TabsContent>
-          <TabsContent value="console" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
-            <div tabIndex={0} role="region" aria-label="Agent console panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
-              <SmsAgentConsoleTab />
-            </div>
-          </TabsContent>
           <TabsContent value="accounts" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
             <div tabIndex={0} role="region" aria-label="Accounts panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
               <SmsAccountsTab />
@@ -261,11 +267,6 @@ export default function SmsAssistantPage() {
           <TabsContent value="settings" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
             <div tabIndex={0} role="region" aria-label="SMS settings panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
               <SmsSettingsTab />
-            </div>
-          </TabsContent>
-          <TabsContent value="simulator" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">
-            <div tabIndex={0} role="region" aria-label="Simulator panel" className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 focus:outline-none">
-              <SmsSimulatorTab onNavigate={setActiveTab} />
             </div>
           </TabsContent>
           <TabsContent value="diagnostics" className="mt-0 flex-1 min-h-0 overflow-hidden flex flex-col">

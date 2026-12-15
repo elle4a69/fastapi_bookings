@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.database import SessionLocal
 from app.models.curated_memory import CuratedMemory
+from app.models.knowledge_curator_assets import KnowledgeFile
 from app.models.sms_knowledge import SmsKnowledgeEntry
 from app.services.knowledge.types import (
     Authority,
@@ -55,6 +56,41 @@ EXAMPLE_KINDS: Set[KnowledgeKind] = {
     KnowledgeKind.style_example,
     KnowledgeKind.response_guidance,
 }
+
+MAX_KNOWLEDGE_FILE_CHUNK_CHARS = 800
+MAX_KNOWLEDGE_FILE_SCAN_CHUNKS = 200
+MAX_KNOWLEDGE_FILE_MATCHED_CHUNKS = 2
+
+
+def _chunk_knowledge_file_content(
+    content: str,
+    *,
+    max_chars: int = MAX_KNOWLEDGE_FILE_CHUNK_CHARS,
+    max_chunks: int = MAX_KNOWLEDGE_FILE_SCAN_CHUNKS,
+) -> List[str]:
+    """Split a KnowledgeFile's text into bounded paragraph chunks capped at max_chunks."""
+    if not content:
+        return []
+    chunks: List[str] = []
+    for raw_para in re.split(r"\n\s*\n", content):
+        para = raw_para.strip()
+        if not para:
+            continue
+        if len(para) <= max_chars:
+            chunks.append(para)
+            if len(chunks) >= max_chunks:
+                break
+        else:
+            start = 0
+            para_len = len(para)
+            while start < para_len and len(chunks) < max_chunks:
+                piece = para[start : start + max_chars].strip()
+                if piece:
+                    chunks.append(piece)
+                start += max_chars
+            if len(chunks) >= max_chunks:
+                break
+    return chunks
 
 
 def _normalize_query(
@@ -450,6 +486,66 @@ class BoundedKnowledgeRetriever:
                 created_at=getattr(entry, "created_at", now) or now,
             )
             candidates.append((score, item))
+
+        # -----------------------------------------------------------------
+        # 2b. Query PostgreSQL KnowledgeFile (factual channel only)
+        # -----------------------------------------------------------------
+        if FACT_KINDS & target_kinds:
+            kf_query = session.query(KnowledgeFile).filter(
+                KnowledgeFile.tenant_id == query.tenant_id,
+            )
+            if query.provider_id is not None:
+                kf_query = kf_query.filter(
+                    or_(
+                        KnowledgeFile.provider_id == query.provider_id,
+                        KnowledgeFile.provider_id.is_(None),
+                    )
+                )
+            else:
+                kf_query = kf_query.filter(KnowledgeFile.provider_id.is_(None))
+
+            knowledge_files = kf_query.order_by(
+                desc(KnowledgeFile.updated_at),
+                desc(KnowledgeFile.id),
+            ).all()
+
+            for kf in knowledge_files:
+                raw_content = (kf.content or "").strip()
+                if not raw_content:
+                    continue
+                is_prov = (kf.provider_id is not None and kf.provider_id == query.provider_id)
+                min_token_score = 2 if is_prov else 0
+                file_chunks = _chunk_knowledge_file_content(raw_content)
+                matched_chunks: List[Tuple[int, int, str]] = []
+
+                for idx, chunk in enumerate(file_chunks):
+                    if is_dynamic_operational_data(chunk) or is_system_safety_violation(chunk):
+                        continue
+                    score = _compute_relevance_score(f"{kf.filename} {chunk}", query_tokens, is_prov)
+                    if query_tokens and score <= min_token_score:
+                        continue
+                    matched_chunks.append((score, idx, chunk))
+
+                matched_chunks.sort(key=lambda entry: (-entry[0], entry[1]))
+                for score, idx, chunk in matched_chunks[:MAX_KNOWLEDGE_FILE_MATCHED_CHUNKS]:
+                    item = KnowledgeItem(
+                        id=f"kf_{kf.id}_{idx}",
+                        scope=KnowledgeScope(
+                            tenant_id=kf.tenant_id,
+                            provider_id=kf.provider_id,
+                            is_tenant_shared=(kf.provider_id is None),
+                        ),
+                        kind=KnowledgeKind.durable_fact,
+                        text=f"[{kf.filename}] {chunk}",
+                        authority=Authority.explicit_provider_instruction,
+                        metadata={
+                            "source": "knowledge_file",
+                            "id": kf.id,
+                            "filename": kf.filename,
+                        },
+                        created_at=kf.updated_at or kf.created_at or now,
+                    )
+                    candidates.append((score, item))
 
         # -----------------------------------------------------------------
         # 3. Sort by relevance score descending, then recency

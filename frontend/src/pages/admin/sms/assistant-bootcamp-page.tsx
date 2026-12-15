@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Bot,
   Play,
@@ -110,7 +111,8 @@ interface AssistantBootcampPageProps {
   onNavigate?: (tabId: string) => void;
 }
 
-export default function AssistantBootcampPage({ onNavigate }: AssistantBootcampPageProps) {
+export default function AssistantBootcampPage({ onNavigate: _onNavigate }: AssistantBootcampPageProps) {
+  const navigate = useNavigate();
   // Run & Catalog State (populated strictly from live backend APIs)
   const [personas, setPersonas] = useState<PersonaDefinition[]>([]);
   const [runStatus, setRunStatus] = useState<RunStatus>("idle");
@@ -1143,17 +1145,15 @@ export default function AssistantBootcampPage({ onNavigate }: AssistantBootcampP
             </SheetContent>
           </Sheet>
 
-          {onNavigate && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onNavigate("bootcamp-settings")}
-              className="h-8 text-[11px] text-muted-foreground hover:text-primary hidden md:inline-flex"
-            >
-              Full Tab View
-            </Button>
-          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => navigate("/admin/assistant-studio/prompt-composer")}
+            className="h-8 text-[11px] text-muted-foreground hover:text-primary hidden md:inline-flex"
+          >
+            Open in Studio
+          </Button>
         </div>
       </header>
 

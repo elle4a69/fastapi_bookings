@@ -91,7 +91,7 @@ export default function SmsSettingsTab() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {/* Tile 1: Prompt Composer */}
           <Card
-            onClick={() => navigate("/admin/assistant-studio?tab=prompts")}
+            onClick={() => navigate("/admin/assistant-studio/prompt-composer")}
             className="hover:border-primary/50 hover:shadow-xs transition-all cursor-pointer group border-border/80 bg-card"
           >
             <CardHeader className="p-4 pb-2">
@@ -116,7 +116,7 @@ export default function SmsSettingsTab() {
 
           {/* Tile 2: Knowledge Review & Curator */}
           <Card
-            onClick={() => navigate("/admin/assistant-studio?tab=curator")}
+            onClick={() => navigate("/admin/assistant-studio/knowledge-curator")}
             className="hover:border-primary/50 hover:shadow-xs transition-all cursor-pointer group border-border/80 bg-card"
           >
             <CardHeader className="p-4 pb-2">
@@ -141,7 +141,7 @@ export default function SmsSettingsTab() {
 
           {/* Tile 3: Simulator Sandbox */}
           <Card
-            onClick={() => navigate("/admin/assistant-studio?tab=simulator")}
+            onClick={() => navigate("/admin/assistant-studio/simulator")}
             className="hover:border-primary/50 hover:shadow-xs transition-all cursor-pointer group border-border/80 bg-card"
           >
             <CardHeader className="p-4 pb-2">
@@ -166,7 +166,7 @@ export default function SmsSettingsTab() {
 
           {/* Tile 4: Example Library */}
           <Card
-            onClick={() => navigate("/admin/assistant-studio?tab=examples")}
+            onClick={() => navigate("/admin/assistant-studio/example-library")}
             className="hover:border-primary/50 hover:shadow-xs transition-all cursor-pointer group border-border/80 bg-card"
           >
             <CardHeader className="p-4 pb-2">
@@ -191,7 +191,7 @@ export default function SmsSettingsTab() {
 
           {/* Tile 5: Variables & Tools */}
           <Card
-            onClick={() => navigate("/admin/assistant-studio?tab=variables")}
+            onClick={() => navigate("/admin/assistant-studio/variables-tools")}
             className="hover:border-primary/50 hover:shadow-xs transition-all cursor-pointer group border-border/80 bg-card"
           >
             <CardHeader className="p-4 pb-2">
@@ -216,7 +216,7 @@ export default function SmsSettingsTab() {
 
           {/* Tile 6: Evaluation & Safety */}
           <Card
-            onClick={() => navigate("/admin/assistant-studio?tab=evaluation")}
+            onClick={() => navigate("/admin/assistant-studio/evaluation-safety")}
             className="hover:border-primary/50 hover:shadow-xs transition-all cursor-pointer group border-border/80 bg-card"
           >
             <CardHeader className="p-4 pb-2">

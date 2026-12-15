@@ -187,8 +187,12 @@ def test_runtime_context_initialization_and_helpers():
 # 2. Variable Registry & Tenant-Scoped Interpolation Tests
 # ===========================================================================
 
-def test_variable_registry_standard_variables(seeded_db):
+def test_variable_registry_standard_variables(seeded_db, monkeypatch):
     """Verify standard variables resolve correctly from RuntimeContext and database."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PUBLIC_BASE_URL", "https://book.radiantskin.example", raising=False)
+
     context = RuntimeContext(
         tenant_id=1,
         provider_id=101,
@@ -209,7 +213,8 @@ def test_variable_registry_standard_variables(seeded_db):
     assert "Sydney CBD Clinic" in interpolated
     assert "100 George St, Sydney NSW 2000" in interpolated
     assert "sms" in interpolated
-    assert "https://radiantskin.fastapibookings.com/book?provider_id=101" in interpolated
+    assert "https://book.radiantskin.example/book?tenant=radiantskin&provider_id=101" in interpolated
+    assert "fastapibookings.com" not in interpolated
     assert "{{business_name}}" not in interpolated
     assert "{{provider_name}}" not in interpolated
 

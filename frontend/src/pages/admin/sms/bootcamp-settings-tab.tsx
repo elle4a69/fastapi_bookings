@@ -64,12 +64,8 @@ Your behavioral traits are: {traits}.
 
 Always remain welcoming, helpful, and concise. Prioritize booking appointments and answering customer questions accurately.
 If an operational fact is unknown, escalate to staff immediately with an information request rather than guessing.`,
-  training_notes: `Standard operating hours: Mon-Fri 9:00 AM - 5:00 PM, Sat 10:00 AM - 2:00 PM.
-Deposit required for first-time bookings: $25.
-Cancellations accepted with at least 24 hours notice.`,
-  learned_facts: `• Parking is located behind the building off Elm Street (spaces 12-18).
-• Wheelchair ramp entrance is available via the side courtyard.
-• Wi-Fi network 'GuestNet' (no password required).`,
+  training_notes: "",
+  learned_facts: "",
   active_profile: { ...DEFAULT_STYLE_PROFILE },
   previous_profile: {
     flirtiness: 0,

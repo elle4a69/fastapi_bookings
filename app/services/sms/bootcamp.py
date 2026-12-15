@@ -1206,12 +1206,25 @@ class BootcampRunner:
             from ...db.database import SessionLocal
             session_maker = SessionLocal
 
+        thread_key = f"{run_id}:{conv_id}"
+        existing_conv_thread = self._threads.get(thread_key)
+        existing_run_thread = self._threads.get(run_id)
+        if (existing_conv_thread is not None and existing_conv_thread.is_alive()) or (
+            existing_run_thread is not None and existing_run_thread.is_alive()
+        ):
+            logger.info(
+                "Skipping duplicate resume_conversation for run=%s conv=%s; worker thread already alive.",
+                run_id,
+                conv_id,
+            )
+            return
+
         thread = threading.Thread(
             target=self._resume_conversation_async,
             args=(session_maker, tenant_id, run_id, conv_id),
             daemon=True,
         )
-        self._threads[f"{run_id}:{conv_id}"] = thread
+        self._threads[thread_key] = thread
         thread.start()
 
     def _resume_conversation_async(

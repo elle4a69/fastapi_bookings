@@ -32,6 +32,7 @@ app/core/
 
 ## Setup, Configuration & Dependencies
 Key environment variables in `.env`:
+- `PUBLIC_BASE_URL`: Canonical public base URL for customer-facing booking and arrival links (optional; falls back to `FRONTEND_ORIGINS` or validated `Tenant.website`, failing closed to `""` when unset).
 - `DATABASE_URL`: PostgreSQL connection string (cut over to dedicated instance on port 5433).
 - `REDIS_URL`: Redis connection URL (default: `redis://127.0.0.1:6380/0`).
 - `SECRET_KEY`: High-entropy key for JWT signature validation.

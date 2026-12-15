@@ -158,6 +158,10 @@ class Settings(BaseSettings):
 
 
     # Frontend
+    PUBLIC_BASE_URL: Optional[str] = Field(
+        None,
+        description="Canonical public base URL for customer-facing booking and arrival links",
+    )
     FRONTEND_ORIGINS: str = Field(
         "",
         description="Comma separated list of allowed origins for CORS",

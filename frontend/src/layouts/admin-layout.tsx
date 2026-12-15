@@ -10,7 +10,6 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { TenantModulesProvider } from "@/context/tenant-modules-context"
 import { BusinessAssistantProvider } from "@/pages/admin/business-assistant/business-assistant-context"
 import { FieldPointerOverlay } from "@/pages/admin/business-assistant/components"
-import { AgentProvider, VoiceProvider, AgentSidebar, GhostCursor } from "@/components/ui-agent"
 
 export function AdminLayout() {
   const location = useLocation()
@@ -23,9 +22,7 @@ export function AdminLayout() {
   return (
     <TenantModulesProvider>
       <BusinessAssistantProvider>
-        <AgentProvider>
-          <VoiceProvider>
-            <TooltipProvider>
+        <TooltipProvider>
           <SidebarProvider
             style={
               {
@@ -41,7 +38,7 @@ export function AdminLayout() {
               Skip to content
             </a>
             <AppSidebar />
-            <SidebarInset className="h-svh min-w-0 overflow-hidden pr-0 lg:pr-[var(--agent-w,0px)] transition-[padding] duration-200">
+            <SidebarInset className="h-svh min-w-0 overflow-hidden pr-0 transition-[padding] duration-200">
               <AppHeader />
               <div
                 id="main-content"
@@ -58,12 +55,8 @@ export function AdminLayout() {
             <SupportButton />
             <GlobalOperationalAlarm />
             <FieldPointerOverlay />
-            <AgentSidebar />
-            <GhostCursor />
           </SidebarProvider>
         </TooltipProvider>
-          </VoiceProvider>
-        </AgentProvider>
       </BusinessAssistantProvider>
     </TenantModulesProvider>
   )

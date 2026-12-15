@@ -24,6 +24,8 @@ export interface StyleLabPriors {
   directness: number; // 0-5
   chattiness: number; // 0-5
   patience: number; // 0-5
+  flirtiness: number; // 0-5
+  cheerfulness: number; // 0-5
 }
 
 export interface PromptHierarchyTier {

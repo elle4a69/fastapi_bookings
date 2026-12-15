@@ -24,6 +24,17 @@ interface PromptComposerTabProps {
   selectedProvider: ProviderItem | null;
 }
 
+const DEFAULT_STYLE_PRIORS: StyleLabPriors = {
+  warmth: 4,
+  wit: 2,
+  sarcasm: 1,
+  directness: 4,
+  chattiness: 2,
+  patience: 5,
+  flirtiness: 1,
+  cheerfulness: 4,
+};
+
 export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedProvider }) => {
   const [expandedTiers, setExpandedTiers] = useState<Record<number, boolean>>({
     1: true,
@@ -42,15 +53,8 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
   const [customNotes, setCustomNotes] = useState<string>('');
   const [systemPromptTemplate, setSystemPromptTemplate] = useState<string>('');
 
-  // Style Lab Trait Priors
-  const [stylePriors, setStylePriors] = useState<StyleLabPriors>({
-    warmth: 4,
-    wit: 2,
-    sarcasm: 1,
-    directness: 4,
-    chattiness: 2,
-    patience: 5,
-  });
+  // Style Lab Trait Priors (all 8 backend-supported traits)
+  const [stylePriors, setStylePriors] = useState<StyleLabPriors>({ ...DEFAULT_STYLE_PRIORS });
 
   // Load real policy from backend
   const loadPolicy = () => {
@@ -65,7 +69,7 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
           setCustomNotes(data.custom_training_notes || '');
           setSystemPromptTemplate(data.system_prompt_template || '');
           if (data.style_profile) {
-            setStylePriors(data.style_profile);
+            setStylePriors({ ...DEFAULT_STYLE_PRIORS, ...data.style_profile });
           }
         }
       })
@@ -88,14 +92,7 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
   };
 
   const resetPriors = () => {
-    setStylePriors({
-      warmth: 4,
-      wit: 2,
-      sarcasm: 1,
-      directness: 4,
-      chattiness: 2,
-      patience: 5,
-    });
+    setStylePriors({ ...DEFAULT_STYLE_PRIORS });
     toast.info('Style Lab priors reset to recommended baseline.');
   };
 
@@ -118,7 +115,7 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
         setCustomNotes(updated.custom_training_notes || '');
         setSystemPromptTemplate(updated.system_prompt_template || '');
         if (updated.style_profile) {
-          setStylePriors(updated.style_profile);
+          setStylePriors({ ...DEFAULT_STYLE_PRIORS, ...updated.style_profile });
         }
       }
       toast.success('Prompt hierarchy & Style Lab configuration saved to database!');
@@ -364,10 +361,13 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
               {(
                 [
                   { key: 'warmth' as const, label: 'Warmth & Empathy', min: 0, max: 5, warning: false },
+                  { key: 'directness' as const, label: 'Directness & Conciseness', min: 0, max: 5, warning: false },
                   { key: 'wit' as const, label: 'Wit & Humor', min: 0, max: 5, warning: false },
                   { key: 'sarcasm' as const, label: 'Sarcasm / Banter', min: 0, max: 5, warning: true },
-                  { key: 'directness' as const, label: 'Directness & Conciseness', min: 0, max: 5, warning: false },
                   { key: 'patience' as const, label: 'Patience & Reassurance', min: 0, max: 5, warning: false },
+                  { key: 'flirtiness' as const, label: 'Flirtiness / Playfulness', min: 0, max: 5, warning: true },
+                  { key: 'cheerfulness' as const, label: 'Cheerfulness & Energy', min: 0, max: 5, warning: false },
+                  { key: 'chattiness' as const, label: 'Chattiness & Elaboration', min: 0, max: 5, warning: false },
                 ]
               ).map(({ key, label, min, max, warning }) => {
                 const val = stylePriors[key] ?? 3;
@@ -377,7 +377,7 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
                       <span className="font-medium flex items-center gap-1">
                         {label}
                         {warning && val > 2 && (
-                          <span title="High sarcasm suppressed during customer complaints">
+                          <span title="Suppressed automatically during customer complaints or distress">
                             <AlertTriangle className="h-3 w-3 text-amber-500" />
                           </span>
                         )}

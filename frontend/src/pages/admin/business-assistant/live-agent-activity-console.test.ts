@@ -133,12 +133,10 @@ test('TelemetryPage embeds LiveAgentActivityConsole for live real-time observati
   assert.match(telemetrySource, /Live Agent Activity & WebRTC Console/)
 })
 
-test('AdminLayout mounts AgentSidebar globally across admin routes without exclusion', () => {
-  assert.match(layoutSource, /<AgentSidebar/)
-  assert.doesNotMatch(
-    layoutSource,
-    /!location\.pathname\.startsWith\(['"]\/admin\/business-assistant['"]\) && \(\s*<AgentSidebar/,
-  )
+test('AdminLayout mounts single BusinessAssistantProvider globally without duplicate ui-agent sidebar', () => {
+  assert.match(layoutSource, /<BusinessAssistantProvider>/)
+  assert.doesNotMatch(layoutSource, /<AgentSidebar/)
+  assert.doesNotMatch(layoutSource, /<GhostCursor/)
 })
 
 test('useGPTLive captures realtime events and emits structured activity logs with clean stop and response.create', () => {

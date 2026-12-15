@@ -429,7 +429,7 @@ def test_public_website_chat_handoff_and_error_fail_closed(
     def _boom(*args, **kwargs):
         raise RuntimeError("Rules engine DB failure")
 
-    monkeypatch.setattr("app.services.sms.ai_orchestrator.run_local_rules_engine", _boom)
+    monkeypatch.setattr("app.api.routers.website._resolve_public_website_static_faq", _boom)
 
     err_payload = {
         "visitor_name": "Jordan Lee",

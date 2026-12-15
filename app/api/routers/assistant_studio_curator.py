@@ -1957,6 +1957,7 @@ def create_knowledge_file(
     db.add(kf)
     db.commit()
     db.refresh(kf)
+    knowledge_gateway.invalidate(tenant.id, kf.provider_id)
     return _serialize_knowledge_file(kf, include_content=True)
 
 
@@ -2025,6 +2026,7 @@ def update_knowledge_file(
     kf.updated_at = _utc_now()
     db.commit()
     db.refresh(kf)
+    knowledge_gateway.invalidate(tenant.id, kf.provider_id)
     return _serialize_knowledge_file(kf, include_content=True)
 
 
@@ -2043,8 +2045,10 @@ def delete_knowledge_file(
     )
     if not kf:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge file not found")
+    provider_id = kf.provider_id
     db.delete(kf)
     db.commit()
+    knowledge_gateway.invalidate(tenant.id, provider_id)
     return {"ok": True, "deleted_id": id}
 
 
@@ -2132,6 +2136,7 @@ def purge_knowledge_file_lines(
     kf.updated_at = _utc_now()
     db.commit()
     db.refresh(kf)
+    knowledge_gateway.invalidate(tenant.id, kf.provider_id)
 
     return {
         "ok": True,

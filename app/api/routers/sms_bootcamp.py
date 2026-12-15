@@ -6,9 +6,10 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from ..deps import get_current_admin, get_current_tenant, get_db
@@ -753,6 +754,97 @@ def respond_to_bootcamp_information_request(
         "conversation": _format_conversation(conv),
         "knowledgeSource": knowledge_source,
         "knowledgeSummary": generated["knowledge_summary"],
+    }
+
+
+class BootcampManualMessageCreate(BaseModel):
+    body: str = Field(..., min_length=1, max_length=2000)
+    author_type: Literal["staff", "persona"] = "staff"
+
+    @field_validator("body")
+    @classmethod
+    def _strip_and_require_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Message body cannot be empty.")
+        return cleaned
+
+
+@router.post("/conversations/{conversation_id}/messages")
+def send_bootcamp_manual_message(
+    conversation_id: str,
+    payload: BootcampManualMessageCreate,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Persist a manual staff or persona message inside a tenant-scoped Boot Camp conversation."""
+    conv = (
+        db.query(SmsBootcampConversation)
+        .filter(
+            SmsBootcampConversation.id == conversation_id,
+            SmsBootcampConversation.tenant_id == tenant.id,
+        )
+        .first()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Boot Camp conversation not found.")
+
+    was_halted = bool(conv.needs_handoff or conv.status in {"handoff", "waiting_approval"})
+    run = (
+        db.query(SmsBootcampRun)
+        .filter(
+            SmsBootcampRun.id == conv.run_id,
+            SmsBootcampRun.tenant_id == tenant.id,
+        )
+        .first()
+    )
+
+    now = datetime.now(timezone.utc)
+    msg = SmsBootcampMessage(
+        id=str(uuid.uuid4()),
+        conversation_id=conv.id,
+        tenant_id=tenant.id,
+        role="tori" if payload.author_type == "staff" else "persona",
+        text=payload.body,
+        meta={
+            "source": "staff_manual" if payload.author_type == "staff" else "persona_manual",
+            "author_type": payload.author_type,
+            "author_user_id": admin.id,
+            "status": "sent",
+        },
+        created_at=now,
+    )
+    db.add(msg)
+
+    if payload.author_type == "staff":
+        conv.needs_handoff = False
+        conv.handoff_reason = None
+
+    should_resume = bool(
+        was_halted
+        and payload.author_type == "staff"
+        and run is not None
+        and run.status != "stopped"
+        and (conv.current_turn or 0) < run.max_turns
+    )
+    if should_resume and run is not None:
+        conv.status = "running"
+        run.status = "running"
+        run.updated_at = now
+
+    conv.updated_at = now
+    db.commit()
+    db.refresh(conv)
+    db.refresh(msg)
+
+    if should_resume and run is not None:
+        BOOTCAMP_RUNNER.resume_conversation(tenant.id, run.id, conv.id, sync=False)
+
+    return {
+        "status": "success",
+        "message": _format_message(msg),
+        "conversation": _format_conversation(conv),
     }
 
 

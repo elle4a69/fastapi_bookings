@@ -52,8 +52,13 @@ test('AgentPopup connects to BusinessAssistantContext lifecycle and supports typ
   assert.match(popupSource, /placeholder="Type something\.\.\."/)
 })
 
-test('AdminLayout mounts AgentSidebar cleanly and removes messy drawer and legacy controller', () => {
-  assert.match(adminLayoutSource, /<AgentSidebar/)
+test('AdminLayout mounts BusinessAssistantProvider cleanly without duplicate ui-agent sidebar or legacy drawer', () => {
+  assert.match(adminLayoutSource, /<BusinessAssistantProvider>/)
+  assert.match(adminLayoutSource, /<FieldPointerOverlay \/>/)
+  assert.doesNotMatch(adminLayoutSource, /<AgentSidebar/)
+  assert.doesNotMatch(adminLayoutSource, /<GhostCursor/)
+  assert.doesNotMatch(adminLayoutSource, /<AgentProvider/)
+  assert.doesNotMatch(adminLayoutSource, /<VoiceProvider/)
   assert.doesNotMatch(adminLayoutSource, /BusinessAssistantDrawer/)
   assert.doesNotMatch(adminLayoutSource, /MinimizedVoiceController/)
   assert.doesNotMatch(adminLayoutSource, /<OnboardingStatusDock/)

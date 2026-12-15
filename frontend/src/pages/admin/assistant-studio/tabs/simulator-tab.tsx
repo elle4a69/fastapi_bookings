@@ -37,7 +37,7 @@ export const SimulatorTab: React.FC<SimulatorTabProps> = ({ selectedProvider, ac
   const [inspectorTab, setInspectorTab] = useState<'prompt' | 'tools' | 'variables' | 'style'>('tools');
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
-  // Active priors
+  // Active priors (all 8 backend-supported traits)
   const [currentPriors, setCurrentPriors] = useState<StyleLabPriors>({
     warmth: 4,
     wit: 2,
@@ -45,6 +45,8 @@ export const SimulatorTab: React.FC<SimulatorTabProps> = ({ selectedProvider, ac
     directness: 4,
     chattiness: 2,
     patience: 5,
+    flirtiness: 1,
+    cheerfulness: 4,
   });
 
   const [distressDetected, setDistressDetected] = useState(false);
