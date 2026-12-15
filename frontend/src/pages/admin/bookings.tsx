@@ -66,8 +66,10 @@ const getStatusBadge = (status: string) => {
       return <Badge className="bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border-emerald-500/30"><CheckCircle2 className="w-3 h-3 mr-1" /> Completed</Badge>;
     case "cancelled":
       return <Badge className="bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"><XCircle className="w-3 h-3 mr-1" /> Cancelled</Badge>;
-    case "noshow":
+    case "no_show":
       return <Badge className="bg-zinc-500/10 text-zinc-700 dark:text-zinc-300 border-zinc-500/30"><Ban className="w-3 h-3 mr-1" /> No Show</Badge>;
+    case "rescheduled":
+      return <Badge className="bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"><Clock className="w-3 h-3 mr-1" /> Rescheduled</Badge>;
     default:
       return <Badge variant="outline">{status}</Badge>;
   }
@@ -138,7 +140,7 @@ export default function BookingsAdminPage() {
 
   const handleUpdateStatus = async (id: string, newStatus: string) => {
     try {
-      await apiClient.put(`/api/bookings/${id}`, { status: newStatus.toUpperCase() });
+      await apiClient.put(`/api/bookings/${id}`, { status: newStatus.toLowerCase() });
       toast.success(`Booking marked as ${newStatus}`);
       setDialogOpen(false);
       loadData();
@@ -249,7 +251,7 @@ export default function BookingsAdminPage() {
             <DropdownMenuItem onClick={() => handleUpdateStatus(b.id, 'completed')}>
               Mark Completed
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => handleUpdateStatus(b.id, 'noshow')}>
+            <DropdownMenuItem onClick={() => handleUpdateStatus(b.id, 'no_show')}>
               Mark No-show
             </DropdownMenuItem>
             <DropdownMenuItem className="text-red-600" onClick={() => handleUpdateStatus(b.id, 'cancelled')}>
@@ -313,7 +315,7 @@ export default function BookingsAdminPage() {
                 <SelectItem value="pending">Pending</SelectItem>
                 <SelectItem value="completed">Completed</SelectItem>
                 <SelectItem value="cancelled">Cancelled</SelectItem>
-                <SelectItem value="noshow">No Show</SelectItem>
+                <SelectItem value="no_show">No Show</SelectItem>
               </SelectContent>
             </Select>
 
@@ -405,7 +407,7 @@ export default function BookingsAdminPage() {
                       <DropdownMenuItem onClick={() => handleUpdateStatus(b.id, 'completed')}>
                         Mark Completed
                       </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => handleUpdateStatus(b.id, 'noshow')}>
+                      <DropdownMenuItem onClick={() => handleUpdateStatus(b.id, 'no_show')}>
                         Mark No-show
                       </DropdownMenuItem>
                       <DropdownMenuItem className="text-red-600" onClick={() => handleUpdateStatus(b.id, 'cancelled')}>

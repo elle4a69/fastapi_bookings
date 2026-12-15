@@ -49,6 +49,7 @@ def list_providers(
 
 
 from ...models.schedule import ProviderWorkDay, ProviderSpecialDay
+from ...services.scheduling_utils import parse_active_slots_bounds, parse_slot_time_24h
 
 
 def sync_workdays_from_schedule(db: Session, tenant_id: int, provider_id: int, weekly_schedule: dict):
@@ -76,26 +77,43 @@ def sync_workdays_from_schedule(db: Session, tenant_id: int, provider_id: int, w
         # A non-recurring day must NOT appear as a repeating ProviderWorkDay template.
         # Setting is_working=False ensures the engine skips the weekly rule and will
         # instead match a ProviderSpecialDay for the specific date when present.
-        effective_is_working = is_working and is_recurring
+        effective_is_working = bool(is_working and is_recurring)
+
+        active_slots = day_info.get("active_slots")
+        parsed_start, parsed_end = (
+            parse_active_slots_bounds(active_slots)
+            if isinstance(active_slots, list) and active_slots
+            else (None, None)
+        )
+        if parsed_start is None and day_info.get("start_time"):
+            parsed_start = parse_slot_time_24h(str(day_info.get("start_time")))
+        if parsed_end is None and day_info.get("end_time"):
+            parsed_end = parse_slot_time_24h(str(day_info.get("end_time")))
 
         workday = db.query(ProviderWorkDay).filter(
             ProviderWorkDay.tenant_id == tenant_id,
             ProviderWorkDay.provider_id == provider_id,
-            ProviderWorkDay.weekday == weekday_num
+            ProviderWorkDay.weekday == weekday_num,
+            ProviderWorkDay.location_id.is_(None),
         ).first()
 
         if not workday:
             workday = ProviderWorkDay(
                 tenant_id=tenant_id,
                 provider_id=provider_id,
+                location_id=None,
                 weekday=weekday_num,
-                start_time="09:00",
-                end_time="17:00",
-                is_working=effective_is_working
+                start_time=parsed_start or "09:00",
+                end_time=parsed_end or "17:00",
+                is_working=effective_is_working,
             )
             db.add(workday)
         else:
             workday.is_working = effective_is_working
+            if parsed_start is not None:
+                workday.start_time = parsed_start
+            if parsed_end is not None:
+                workday.end_time = parsed_end
 
 @router.post("/providers", response_model=ProviderResponse, tags=["providers"])
 def create_provider(

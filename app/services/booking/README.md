@@ -9,7 +9,8 @@ The `app.services.booking` module is the authoritative domain engine for:
 - **Atomic Operational Slot Allocation**: Locking discrete 15-minute slot slices across SQLite and PostgreSQL to guarantee first-submit-wins concurrency for the full operational window while maintaining client-visible appointment times.
 - **Canonical Travel Ownership**: Enforcing that the destination appointment owns its inbound transit leg (`Booking B` owns `A -> B`), eliminating double-counting.
 - **Phase 4 Dynamic Itinerary Recalculation & Conflict Sentinel**: Automatically recomputing provider operational windows and synchronizing slot allocations whenever bookings change (cancellations, reschedules, address changes, insertions), detecting infeasible itinerary collisions, and flagging them for administrative intervention while strictly maintaining the client Billing Snapshot Invariant.
-- **Native Late-Client Appointment Monitor & Atomic Operational Reschedule (`appointment_workflow_service.py`)**: Port 3 async 15s-throttled late-client monitor (Stage 1 `-15m` duplicate reminder removed) with per-tenant opt-in, 45s atomic SQL lease committed before OpenAI calls, fail-closed first-person sole-operator SMS drafting & structured JSON reply classification (`httpx.AsyncClient`), autonomous reschedule with `in_call`-only buffer override, `_find_alternative_slots` conflict negotiation, Arrival v2 dual check-in resolution, full `cancel_booking` parity, and persistent phone-redacted `AppointmentAssistantMessage` thread.
+- **Canonical Tenant-Timezone & Buffer Resolution**: Unified availability, slot allocation, booking creation/update, and late-client alternative-slot search (`_find_alternative_slots`) onto `scheduling_service.compute_availability` with `resolve_tenant_timezone` (e.g. `Australia/Hobart`) and `resolve_effective_buffers` so zero-buffer services never trigger false 409 conflicts between read and write paths.
+- **Native Late-Client Appointment Monitor & Atomic Operational Reschedule (`appointment_workflow_service.py`)**: Port 3 async 15s-throttled late-client monitor (Stage 1 `-15m` duplicate reminder removed) with per-tenant opt-in, 45s atomic SQL lease committed before OpenAI calls, fail-closed first-person sole-operator SMS drafting & structured JSON reply classification (`httpx.AsyncClient`), autonomous reschedule with `in_call`-only buffer override, `_find_alternative_slots` conflict negotiation via `scheduling_service.compute_availability`, Arrival v2 dual check-in resolution, full `cancel_booking` parity, and persistent phone-redacted `AppointmentAssistantMessage` thread.
 
 ### What it Deliberately Avoids:
 - Commercial travel pricing & fee calculation (owned by `app.services.routing.travel_service:calculate_chargeable_travel`).
@@ -146,7 +147,7 @@ Run Phase 4 dynamic itinerary and conflict sentinel test suite:
 py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py -v
 ```
 
-Run full operational window and routing regression suite:
+Run full operational window, Batch B1 availability/calendar, and routing regression suite:
 ```bash
-py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py tests/test_operational_window_phase3.py tests/test_travel_service_phase2.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_batch_b1_availability_calendar_p0.py tests/test_scheduling_constraints.py tests/test_scheduling_edge_cases.py tests/test_scheduling_intervals.py tests/test_multi_location_availability.py tests/test_booking_policies_remediation.py tests/test_slot_allocation_repair.py tests/test_appointment_workflow.py tests/test_dynamic_itinerary_phase4.py tests/test_operational_window_phase3.py tests/test_travel_service_phase2.py -v
 ```

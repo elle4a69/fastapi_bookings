@@ -92,7 +92,8 @@ const STATUS_PILL: Record<string, string> = {
   pending: "bg-amber-700 text-white",
   completed: "bg-emerald-700 text-white",
   cancelled: "bg-rose-700 text-white",
-  noshow: "bg-zinc-600 text-white",
+  no_show: "bg-zinc-600 text-white",
+  rescheduled: "bg-indigo-700 text-white",
 };
 
 const STATUS_ICON: Record<string, React.ReactNode> = {
@@ -100,7 +101,8 @@ const STATUS_ICON: Record<string, React.ReactNode> = {
   pending: <Clock className="w-3.5 h-3.5" />,
   completed: <CheckCircle2 className="w-3.5 h-3.5" />,
   cancelled: <XCircle className="w-3.5 h-3.5" />,
-  noshow: <Ban className="w-3.5 h-3.5" />,
+  no_show: <Ban className="w-3.5 h-3.5" />,
+  rescheduled: <Clock className="w-3.5 h-3.5" />,
 };
 
 const DAYS_FULL = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -559,8 +561,8 @@ export default function CalendarPage() {
 
     try {
       const [hours, mins] = formTime.split(':').map(Number);
-      const start = new Date(formDate);
-      start.setHours(hours, mins, 0, 0);
+      const [y, m, d] = formDate.split('-').map(Number);
+      const start = new Date(y, m - 1, d, hours, mins, 0, 0);
 
       const svc = services.find(s => String(s.id) === String(formServiceId));
       const dur = svc?.duration || 60;
@@ -606,8 +608,8 @@ export default function CalendarPage() {
     if (!selectedBooking) return;
     try {
       const [hours, mins] = formTime.split(':').map(Number);
-      const start = new Date(formDate);
-      start.setHours(hours, mins, 0, 0);
+      const [y, m, d] = formDate.split('-').map(Number);
+      const start = new Date(y, m - 1, d, hours, mins, 0, 0);
 
       const svc = services.find(s => String(s.id) === String(formServiceId));
       const dur = svc?.duration || selectedBooking.duration || 60;
@@ -618,7 +620,7 @@ export default function CalendarPage() {
         service_id: parseInt(formServiceId),
         start_time: start.toISOString(),
         end_time: end.toISOString(),
-        status: formStatus.toUpperCase(),
+        status: formStatus.toLowerCase(),
         notes: formNotes || null
       };
 
@@ -633,7 +635,7 @@ export default function CalendarPage() {
 
   const handleUpdateBookingStatus = async (b: CalendarBooking, nextStatus: string) => {
     try {
-      await apiClient.put(`/api/bookings/${b.id}`, { status: nextStatus.toUpperCase() });
+      await apiClient.put(`/api/bookings/${b.id}`, { status: nextStatus.toLowerCase() });
       toast.success(`Booking status changed to ${nextStatus}`);
       setViewDialogOpen(false);
       loadAllData();
@@ -1323,7 +1325,7 @@ export default function CalendarPage() {
                   <SelectItem value="pending">Pending</SelectItem>
                   <SelectItem value="completed">Completed</SelectItem>
                   <SelectItem value="cancelled">Cancelled</SelectItem>
-                  <SelectItem value="noshow">No Show</SelectItem>
+                  <SelectItem value="no_show">No Show</SelectItem>
                 </SelectContent>
               </Select>
             </div>

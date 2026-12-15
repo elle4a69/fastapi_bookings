@@ -44,6 +44,7 @@ from ...models import (
     Tenant,
 )
 from .. import scheduling_service, slot_allocation_service
+from ..scheduling_utils import resolve_effective_buffers
 from ..outbox_service import create_outbox_event
 from .itinerary_service import recalculate_provider_itinerary
 
@@ -185,11 +186,11 @@ def _check_slot_conflicts(
     end_time: datetime,
     location_obj: Optional[Location] = None,
     idempotency_key: Optional[str] = None,
+    service_mode: str = "in_call",
 ) -> Optional[str]:
     """Return a conflict reason string if the slot is unavailable, else None."""
     now_utc = datetime.now(timezone.utc)
-    buf_before = max(15, service_obj.buffer_before if service_obj.buffer_before else 0)
-    buf_after = max(15, service_obj.buffer_after if service_obj.buffer_after else 0)
+    buf_before, buf_after = resolve_effective_buffers(service_obj, service_mode)
     padded_start = start_time - timedelta(minutes=buf_before)
     padded_end = end_time + timedelta(minutes=buf_after)
 
@@ -208,8 +209,9 @@ def _check_slot_conflicts(
             continue
         b_start = _ensure_utc(b.start_time)
         b_end = _ensure_utc(b.end_time)
-        b_buf_before = max(15, b.service.buffer_before) if (b.service and b.service.buffer_before) else 0
-        b_buf_after = max(15, b.service.buffer_after) if (b.service and b.service.buffer_after) else 0
+        b_buf_before, b_buf_after = resolve_effective_buffers(
+            b.service, getattr(b, "service_mode", "in_call")
+        )
         b_blocked_start = b_start - timedelta(minutes=b_buf_before)
         b_blocked_end = b_end + timedelta(minutes=b_buf_after)
         if b_blocked_start < end_time and b_blocked_end > start_time:
@@ -475,6 +477,7 @@ def propose_sms_booking(
         start_time=start_time_utc,
         end_time=end_time_utc,
         location_obj=location_obj,
+        service_mode=service_mode,
     )
     if conflict_reason:
         return {"success": False, "status": "unavailable", "error": conflict_reason}
@@ -776,6 +779,7 @@ def confirm_sms_booking_proposal(
         end_time=end_time_utc,
         location_obj=location_obj,
         idempotency_key=idempotency_key,
+        service_mode=proposal.service_mode or "in_call",
     )
     if conflict_reason:
         proposal.status = "conflict"
@@ -795,8 +799,9 @@ def confirm_sms_booking_proposal(
             "error": conflict_reason,
         }
 
-    buf_before = max(15, service_obj.buffer_before if service_obj.buffer_before else 0)
-    buf_after = max(15, service_obj.buffer_after if service_obj.buffer_after else 0)
+    buf_before, buf_after = resolve_effective_buffers(
+        service_obj, proposal.service_mode or "in_call"
+    )
 
     booking = Booking(
         tenant_id=tenant_id,

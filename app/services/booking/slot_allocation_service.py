@@ -29,11 +29,12 @@ from .operational_window import (
     get_operational_window_calculator,
     normalize_to_utc,
 )
+from ..scheduling_utils import resolve_effective_buffers
 
 logger = logging.getLogger(__name__)
 
 SLOT_GRANULARITY_MINUTES = 15
-DEFAULT_MIN_BUFFER_MINUTES = 15
+DEFAULT_MIN_BUFFER_MINUTES = 0
 
 
 class SlotAllocationIntegrityError(Exception):
@@ -91,6 +92,8 @@ def is_slot_allocation_conflict(exc: IntegrityError) -> bool:
         return True
     if "unique constraint failed: booking_slot_allocations" in err_str:
         return True
+    if "bookings.provider_id" in err_str and "bookings.start_time" in err_str:
+        return True
 
     return False
 
@@ -138,8 +141,8 @@ def generate_slot_timestamps(
     start_utc = normalize_to_utc(start_time)
     end_utc = normalize_to_utc(end_time)
 
-    buf_before = max(DEFAULT_MIN_BUFFER_MINUTES, buffer_before or 0)
-    buf_after = max(DEFAULT_MIN_BUFFER_MINUTES, buffer_after or 0)
+    buf_before = max(0, int(buffer_before or 0))
+    buf_after = max(0, int(buffer_after or 0))
 
     blocked_start = start_utc - timedelta(minutes=buf_before)
     blocked_end = end_utc + timedelta(minutes=buf_after)
@@ -230,7 +233,9 @@ def create_allocations_for_booking(
             prev_loc = prev_b.service_address or prev_b.client_suburb or getattr(provider, "in_call_address", None)
             # Canonical Ownership Rule: trim preceding booking's return-to-base allocations
             # because the destination booking owns the inbound leg (A -> B).
-            prev_post_buf = getattr(prev_b.service, "outcall_buffer_after", 0) if (prev_b.service and prev_b.service_mode == "out_call") else (prev_b.service.buffer_after if prev_b.service else 15)
+            _, prev_post_buf = resolve_effective_buffers(
+                prev_b.service, getattr(prev_b, "service_mode", "in_call")
+            )
             trim_boundary = normalize_to_utc(prev_b.end_time) + timedelta(minutes=prev_post_buf)
             db.query(BookingSlotAllocation).filter(
                 BookingSlotAllocation.booking_id == prev_b.id,
@@ -356,8 +361,8 @@ def audit_and_repair_slot_allocations(
         s_id = row[3]
         raw_start = row[4]
         raw_end = row[5]
-        buf_before = row[6] if row[6] is not None else DEFAULT_MIN_BUFFER_MINUTES
-        buf_after = row[7] if row[7] is not None else DEFAULT_MIN_BUFFER_MINUTES
+        buf_before = max(0, int(row[6])) if row[6] is not None else 0
+        buf_after = max(0, int(row[7])) if row[7] is not None else 0
         service_mode = row[8] if len(row) > 8 else "in_call"
 
         if not raw_start or not raw_end:

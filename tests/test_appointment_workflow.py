@@ -21,7 +21,7 @@ from app.models.booking_slot_allocation import BookingSlotAllocation
 from app.models.client import Client
 from app.models.outbox import OutboxEvent
 from app.models.provider import Provider
-from app.models.schedule import BlockedTime
+from app.models.schedule import BlockedTime, ProviderWorkDay
 from app.models.service import Service
 from app.models.short_link import ShortLink, encrypt_arrival_fragment
 from app.models.sms_account import SmsAccount
@@ -90,6 +90,18 @@ def wf_env(db_session):
     provider_a2 = Provider(tenant_id=tenant_a.id, name="SYNTHETIC Provider A2", active=True)
     provider_b1 = Provider(tenant_id=tenant_b.id, name="SYNTHETIC Provider B1", active=True)
     db_session.add_all([provider_a1, provider_a2, provider_b1])
+    db_session.flush()
+
+    db_session.add(
+        ProviderWorkDay(
+            tenant_id=tenant_a.id,
+            provider_id=provider_a1.id,
+            weekday=now.weekday(),
+            start_time="09:00",
+            end_time="17:00",
+            is_working=True,
+        )
+    )
     db_session.flush()
 
     admin_a = User(

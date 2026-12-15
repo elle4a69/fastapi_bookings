@@ -18,6 +18,7 @@ from ...models.operational_settings import TenantOperationalSettings
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.sms_arrival import SmsArrivalMessage
+from ...models.tenant import Tenant
 from ...schemas.sms_arrival import (
     ArrivalCallAnswerRequest,
     ArrivalCallCandidateRequest,
@@ -72,6 +73,7 @@ from ...services.sms.arrival_service import (
     serialize_arrival_message,
     serialize_call_session,
 )
+from ...services.sms.booking_notification_service import build_booking_time_tokens
 from ...services.sms.operational_settings_service import (
     get_or_create_operational_settings,
     normalize_quick_replies,
@@ -452,9 +454,7 @@ async def get_public_arrival_slots(
         ) from None
 
     try:
-        target_dt = datetime.strptime(date.strip(), "%Y-%m-%d").replace(
-            tzinfo=timezone.utc
-        )
+        target_date = datetime.strptime(date.strip(), "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -474,10 +474,11 @@ async def get_public_arrival_slots(
         db=db,
         service_duration=duration_min,
         provider_id=scoped.booking.provider_id,
-        date=target_dt,
+        date=target_date,
         service_id=scoped.booking.service_id,
         service_mode=scoped.booking.service_mode or "in_call",
         location_id=scoped.booking.location_id,
+        exclude_booking_id=scoped.booking.id,
     )
     items = [
         PublicArrivalSlotItem(start=s["start"], end=s["end"])
@@ -582,7 +583,10 @@ async def post_public_arrival_reschedule(
 
     # Confirmation SMS (fail-closed if account is enabled and conversation is not blocked)
     if scoped.account.is_enabled and not getattr(scoped.conversation, "is_blocked", False):
-        formatted_time = new_start_utc.strftime("%a %d %b at %H:%M UTC")
+        tenant = db.query(Tenant).filter(Tenant.id == updated_booking.tenant_id).first()
+        tz_name = getattr(tenant, "timezone", None)
+        time_tokens = build_booking_time_tokens(new_start_utc, tz_name=tz_name, now_utc=now)
+        formatted_time = time_tokens["time"]
         try:
             enqueue_outbound_message_transactional(
                 db=db,

@@ -273,13 +273,23 @@ def _ensure_arrival_short_link_for_booking(
         )
         return None
 
-    # Arrival sessions enforce account.provider_id == booking.provider_id == conversation.provider_id
-    if account.provider_id != booking.provider_id or conversation.provider_id != booking.provider_id:
+    # Enforce fail-closed provider isolation:
+    # - Provider-scoped SmsAccount: account.provider_id == booking.provider_id AND conversation.provider_id == booking.provider_id
+    # - Tenant-wide SmsAccount (provider_id is None): conversation.provider_id in (None, booking.provider_id)
+    if account.provider_id is not None:
+        provider_scope_ok = (
+            account.provider_id == booking.provider_id
+            and conversation.provider_id == booking.provider_id
+        )
+    else:
+        provider_scope_ok = conversation.provider_id in (None, booking.provider_id)
+
+    if not provider_scope_ok:
         logger.warning(
-            "Skipping arrival short link for booking %s: SmsAccount %s provider_id=%s != booking.provider_id=%s",
+            "Skipping arrival short link for booking %s: scope mismatch (account.provider_id=%s, conversation.provider_id=%s, booking.provider_id=%s)",
             booking.id,
-            account.id,
             account.provider_id,
+            conversation.provider_id,
             booking.provider_id,
         )
         return None

@@ -19,6 +19,7 @@ from ...models import Service, Provider, Client, Location, BlockedTime, Reserved
 from ...models.booking import Booking as BookingModel
 from ...schemas.booking import BookingCreate, BookingResponse
 from ...services import scheduling_service, slot_allocation_service
+from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...services.outbox_service import create_outbox_event
 
@@ -177,8 +178,7 @@ def create_public_booking(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Location not found")
 
     # 7. Atomic Conflict & Buffer Validation
-    buf_before = max(15, service_obj.buffer_before if service_obj.buffer_before else 0)
-    buf_after = max(15, service_obj.buffer_after if service_obj.buffer_after else 0)
+    buf_before, buf_after = resolve_effective_buffers(service_obj, booking_in.service_mode or "in_call")
     padded_start = start_time - timedelta(minutes=buf_before)
     padded_end = end_time + timedelta(minutes=buf_after)
 
@@ -196,8 +196,7 @@ def create_public_booking(
     for b in active_bookings:
         b_start = b.start_time.replace(tzinfo=timezone.utc) if b.start_time.tzinfo is None else b.start_time
         b_end = b.end_time.replace(tzinfo=timezone.utc) if b.end_time.tzinfo is None else b.end_time
-        b_buf_before = max(15, b.service.buffer_before) if (b.service and b.service.buffer_before) else 0
-        b_buf_after = max(15, b.service.buffer_after) if (b.service and b.service.buffer_after) else 0
+        b_buf_before, b_buf_after = resolve_effective_buffers(b.service, getattr(b, "service_mode", "in_call"))
         b_blocked_start = b_start - timedelta(minutes=b_buf_before)
         b_blocked_end = b_end + timedelta(minutes=b_buf_after)
 

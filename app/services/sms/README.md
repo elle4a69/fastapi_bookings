@@ -20,7 +20,7 @@ The SMS Assistant module owns:
 - Human takeover state management (`auto-reply` vs `human-takeover`).
 - Contactless self-arrival check-in chime and continuous background arrival alert chime worker (`start_arrival_alert_worker_loop`, polling every 60s).
 - Sanitized transactional outbox worker error logging preventing persistence of stack traces, paths, or secrets.
-- Opt-in Booking Confirmation SMS & Scheduled Booking Reminder Worker (`booking_notification_service.py`, `short_link_service.py`): deterministic `SmsAccount` selection, encrypted `/a/{code}` arrival short-link issuance & active-link reuse, `Tenant.timezone`-aware template rendering (`{name}`, `{service}`, `{provider}`, `{when}`, `{date}`, `{time}`, `{arrival_link}`), tenant-prefixed `NotificationLog.dedupe_key` idempotency (`f2c6d8e0a743`), 120-minute anti-spam lead-time guard, reschedule-aware dedupe reset, quiet-hours deferral without premature log writes, and `STOP` opt-out enforcement.
+- Opt-in Booking Confirmation SMS & Scheduled Booking Reminder Worker (`booking_notification_service.py`, `short_link_service.py`): deterministic `SmsAccount` selection, encrypted `/a/{code}` arrival short-link issuance & active-link reuse supporting both provider-scoped (`SmsAccount.provider_id == booking.provider_id`) and tenant-wide (`SmsAccount.provider_id IS NULL`) accounts with fail-closed cross-provider isolation, `Tenant.timezone`-aware template rendering (`{name}`, `{service}`, `{provider}`, `{when}`, `{date}`, `{time}`, `{arrival_link}`), tenant-prefixed `NotificationLog.dedupe_key` idempotency (`f2c6d8e0a743`), 120-minute anti-spam lead-time guard, reschedule-aware dedupe reset, quiet-hours deferral without premature log writes, and `STOP` opt-out enforcement.
 
 This module deliberately avoids direct network dispatch inside request threads (delegating to transactional outbox workers), cross-tenant/account dialogue context sharing, and direct booking or durable-knowledge mutation from conversation routes. FastAPI Bookings remains the booking authority; the explicitly confirmed conversational-booking workflow is a separate delivery stage.
 
@@ -330,6 +330,9 @@ python -m pytest tests/test_sms_arrivals.py tests/test_sms_bootcamp.py tests/tes
 
 # 13. Test Batch A SMS P0 Reliability, Toggles, Gateway Reconciliation & MMS Compression
 .\.venv\Scripts\python.exe -m pytest tests/test_batch_a_sms_p0.py tests/test_sms_direct_transports.py tests/test_bulk_sms_campaigns.py tests/test_port1b_booking_sms_reminders.py -v
+
+# 14. Test Batch B1 Availability, Calendar & Tenant-Wide Arrival Short-Link Isolation
+.\.venv\Scripts\python.exe -m pytest tests/test_batch_b1_availability_calendar_p0.py tests/test_port1b_booking_sms_reminders.py tests/test_public_arrival_v2.py -v
 ```
 
 ---

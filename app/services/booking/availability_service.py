@@ -11,9 +11,10 @@ Enforces Canonical Ownership Rule:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone, time
+from datetime import date as date_type, datetime, timedelta, timezone, time
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
@@ -25,6 +26,7 @@ from ...models import (
     BookingSlotAllocation,
     BlockedTime,
     ReservedTime,
+    Tenant,
 )
 from ...core.state_machine import BookingStatus
 from .operational_window import (
@@ -33,6 +35,7 @@ from .operational_window import (
     normalize_to_utc,
 )
 from ..resource_service import find_available_resources
+from ..scheduling_utils import resolve_effective_buffers, resolve_tenant_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,7 @@ def evaluate_outcall_day_slots(
     *,
     prov: Provider,
     service: Service,
-    current_date: datetime.date,
+    current_date: date_type,
     working_start: datetime,
     working_end: datetime,
     duration_minutes: int,
@@ -51,6 +54,7 @@ def evaluate_outcall_day_slots(
     active_reservations: List[ReservedTime],
     destination: Optional[str] = None,
     location: Optional[Location] = None,
+    tenant_tz: timezone | ZoneInfo = timezone.utc,
 ) -> List[Dict[str, Any]]:
     """Evaluate candidate out-call slots for a single provider on a day using backward chaining."""
     # 1. Capability check
@@ -93,11 +97,11 @@ def evaluate_outcall_day_slots(
     pre_buf = getattr(service, "outcall_buffer_before", 0) or 0
     post_buf = getattr(service, "outcall_buffer_after", 0) or 0
 
-    # 3. Filter provider's active bookings on this calendar day, sorted by start_time
+    # 3. Filter provider's active bookings on this tenant-local calendar day, sorted by start_time
     day_bookings = sorted(
         [
             b for b in active_bookings
-            if normalize_to_utc(b.start_time).date() == current_date
+            if normalize_to_utc(b.start_time).astimezone(tenant_tz).date() == current_date
             and b.provider_id == prov.id
         ],
         key=lambda b: normalize_to_utc(b.start_time),
@@ -120,7 +124,7 @@ def evaluate_outcall_day_slots(
 
         if prev_b:
             prev_loc = prev_b.service_address or prev_b.client_suburb or getattr(prov, "in_call_address", None) or base_origin
-            prev_post = getattr(prev_b.service, "outcall_buffer_after", 0) if (prev_b.service and getattr(prev_b, "service_mode", None) == "out_call") else (prev_b.service.buffer_after if prev_b.service else 15)
+            _, prev_post = resolve_effective_buffers(prev_b.service, getattr(prev_b, "service_mode", "in_call"))
             provider_free_time = normalize_to_utc(prev_b.end_time) + timedelta(minutes=prev_post)
         else:
             prev_loc = base_origin
@@ -180,7 +184,7 @@ def evaluate_outcall_day_slots(
 
         if next_b:
             next_loc = next_b.service_address or next_b.client_suburb or getattr(prov, "in_call_address", None) or base_origin
-            next_pre = getattr(next_b.service, "outcall_buffer_before", 0) if (next_b.service and getattr(next_b, "service_mode", None) == "out_call") else (next_b.service.buffer_before if next_b.service else 15)
+            next_pre, _ = resolve_effective_buffers(next_b.service, getattr(next_b, "service_mode", "in_call"))
             onward_seg = calc.travel_calc.calculate_operational_travel_sync(effective_dest, next_loc)
             onward_mins = float(onward_seg.duration_minutes)
 
@@ -250,18 +254,20 @@ def get_available_slots(
     db: Session,
     service_duration: int,
     provider_id: Optional[int],
-    date: datetime,
+    date: Union[date_type, datetime],
     service_id: int | None = None,
     service_mode: str = "in_call",
     client_suburb: Optional[str] = None,
     service_address: Optional[str] = None,
     client_postcode: Optional[str] = None,
     location_id: Optional[int] = None,
+    exclude_booking_id: Optional[int] = None,
+    ignore_buffers: bool = False,
 ) -> List[dict]:
     """Return available time slots for a provider and/or location on a given date.
 
     Supports both in-call (100% backward compatible) and out-call (5-segment operational window)
-    scheduling modes.
+    scheduling modes. Computes [local 00:00, local 23:59:59.999999] in tenant.timezone -> UTC.
     """
     from ..scheduling_service import compute_availability
 
@@ -299,9 +305,16 @@ def get_available_slots(
     if not service:
         return []
 
-    date_utc = normalize_to_utc(date)
-    start_time = datetime.combine(date_utc.date(), time.min).replace(tzinfo=timezone.utc)
-    end_time = datetime.combine(date_utc.date(), time.max).replace(tzinfo=timezone.utc)
+    tenant = db.query(Tenant).filter(Tenant.id == service.tenant_id).first()
+    tenant_tz = resolve_tenant_timezone(tenant)
+
+    if isinstance(date, datetime):
+        target_local_date = date.date()
+    else:
+        target_local_date = date
+
+    start_time = datetime.combine(target_local_date, time.min, tzinfo=tenant_tz).astimezone(timezone.utc)
+    end_time = datetime.combine(target_local_date, time.max, tzinfo=tenant_tz).astimezone(timezone.utc)
 
     slots = compute_availability(
         db,
@@ -315,6 +328,8 @@ def get_available_slots(
         client_suburb=client_suburb,
         service_address=service_address,
         client_postcode=client_postcode,
+        exclude_booking_id=exclude_booking_id,
+        ignore_buffers=ignore_buffers,
     )
 
     compatible_slots = []

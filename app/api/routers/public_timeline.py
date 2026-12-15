@@ -5,7 +5,7 @@ Combines provider workday records, special-day overrides and the
 scheduling service's availability output.
 """
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -22,6 +22,7 @@ from ...models import (
 )
 from ...schemas.schedule import ProviderSpecialDayOut, ProviderWorkDayOut
 from ...services import scheduling_service
+from ...services.scheduling_utils import resolve_tenant_timezone
 
 router = APIRouter(prefix="/api/public/timeline", tags=["public-timeline"])
 
@@ -103,8 +104,18 @@ def get_available_slots(
         )
         if not provider:
             raise HTTPException(status_code=404, detail="Provider not found")
-    start = datetime.combine(date_from, datetime.min.time()) if date_from else datetime.utcnow()
-    end = datetime.combine(date_to, datetime.max.time()) if date_to else (start + timedelta(days=7))
+    tenant_tz = resolve_tenant_timezone(current_tenant)
+    now_utc = datetime.now(timezone.utc)
+    start = (
+        datetime.combine(date_from, time.min, tzinfo=tenant_tz).astimezone(timezone.utc)
+        if date_from
+        else now_utc
+    )
+    end = (
+        datetime.combine(date_to, time.max, tzinfo=tenant_tz).astimezone(timezone.utc)
+        if date_to
+        else (start + timedelta(days=7))
+    )
     slots = scheduling_service.compute_availability(
         db,
         service=service,
@@ -143,13 +154,19 @@ def get_first_available_day(
             )
             .first()
         )
-    now = datetime.utcnow()
+    tenant_tz = resolve_tenant_timezone(current_tenant)
+    now_utc = datetime.now(timezone.utc)
+    today_local = now_utc.astimezone(tenant_tz).date()
     for day_offset in range(60):
-        day_start = now + timedelta(days=day_offset)
-        day_end = day_start + timedelta(days=1)
+        target_local_date = today_local + timedelta(days=day_offset)
+        day_start = max(
+            now_utc,
+            datetime.combine(target_local_date, time.min, tzinfo=tenant_tz).astimezone(timezone.utc),
+        )
+        day_end = datetime.combine(target_local_date, time.max, tzinfo=tenant_tz).astimezone(timezone.utc)
         slots = scheduling_service.compute_availability(
             db, service=service, provider=provider, start_time=day_start, end_time=day_end
         )
         if slots:
-            return {"ok": True, "data": {"date": day_start.date().isoformat(), "slots": slots}}
+            return {"ok": True, "data": {"date": target_local_date.isoformat(), "slots": slots}}
     return {"ok": True, "data": None}

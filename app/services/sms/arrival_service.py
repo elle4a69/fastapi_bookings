@@ -12,7 +12,7 @@ import random
 import secrets
 from typing import Any, Optional
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -187,10 +187,12 @@ def _validate_scope(
         raise ArrivalNotFoundError("arrival session is unavailable")
     if service_tenant_id != tenant_id:
         raise ArrivalNotFoundError("arrival session is unavailable")
-    if booking.provider_id != conversation.provider_id:
-        raise ArrivalNotFoundError("arrival session is unavailable")
-    if account.provider_id != conversation.provider_id:
-        raise ArrivalNotFoundError("arrival session is unavailable")
+    if account.provider_id is not None:
+        if account.provider_id != booking.provider_id or conversation.provider_id != booking.provider_id:
+            raise ArrivalNotFoundError("arrival session is unavailable")
+    else:
+        if conversation.provider_id not in (None, booking.provider_id):
+            raise ArrivalNotFoundError("arrival session is unavailable")
     if conversation.client_id != booking.client_id:
         raise ArrivalNotFoundError("arrival session is unavailable")
 
@@ -1473,11 +1475,24 @@ def create_arrival_session_for_booking(
             raise ArrivalNotFoundError("arrival session is unavailable")
         conversation = (
             db.query(SmsConversation)
+            .join(SmsAccount, SmsAccount.id == SmsConversation.sms_account_id)
             .filter(
                 SmsConversation.tenant_id == tenant_id,
-                SmsConversation.provider_id == booking.provider_id,
+                SmsAccount.tenant_id == tenant_id,
                 SmsConversation.client_id == booking.client_id,
-                SmsConversation.sms_account_id.isnot(None),
+                or_(
+                    and_(
+                        SmsAccount.provider_id == booking.provider_id,
+                        SmsConversation.provider_id == booking.provider_id,
+                    ),
+                    and_(
+                        SmsAccount.provider_id.is_(None),
+                        or_(
+                            SmsConversation.provider_id.is_(None),
+                            SmsConversation.provider_id == booking.provider_id,
+                        ),
+                    ),
+                ),
             )
             .order_by(SmsConversation.id.desc())
             .first()

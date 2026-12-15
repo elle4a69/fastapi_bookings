@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import date as date_type, datetime
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -24,7 +24,7 @@ def availability(
     service_id: int = Query(..., description="Service ID"),
     provider_id: Optional[int] = Query(None, description="Provider ID"),
     location_id: Optional[int] = Query(None, description="Location ID"),
-    date: datetime = Query(..., description="Date for which availability is requested"),
+    date: Union[date_type, datetime] = Query(..., description="Date (YYYY-MM-DD or ISO datetime) for which availability is requested"),
     service_mode: str = Query("in_call", description="Delivery mode: in_call or out_call"),
     client_suburb: Optional[str] = Query(None, description="Client suburb for out-call transit resolution"),
     service_address: Optional[str] = Query(None, description="Client street address for out-call transit resolution"),

@@ -157,13 +157,12 @@ def check_availability_tool(
     results = []
     curr = dt_start
     while curr <= dt_end:
-        date_dt = datetime.combine(curr, datetime.min.time()).replace(tzinfo=timezone.utc)
         try:
             slots = get_available_slots(
                 db=db,
                 service_duration=service.duration,
                 provider_id=provider_id,
-                date=date_dt,
+                date=curr,
                 service_id=service.id,
                 service_mode=service_mode,
                 service_address=destination_address,
@@ -555,12 +554,11 @@ def _slots_for_local_date(
 ) -> List[Dict[str, Any]]:
     from ..booking.availability_service import get_available_slots
 
-    date_dt = datetime.combine(local_date, datetime.min.time()).replace(tzinfo=timezone.utc)
     raw_slots = get_available_slots(
         db=db,
         service_duration=service.duration,
         provider_id=prov.id,
-        date=date_dt,
+        date=local_date,
         service_id=service.id,
         service_mode=service_mode,
         service_address=destination_address,

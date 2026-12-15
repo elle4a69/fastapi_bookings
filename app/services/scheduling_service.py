@@ -7,8 +7,9 @@ All file sizes are strictly kept under 250 lines to comply with workspace polici
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone, time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -34,8 +35,24 @@ from .resource_service import (
 )
 
 # Import extracted utility functions to keep file under 250 lines
-from .scheduling_utils import parse_working_hours, check_slot_overlaps
+from .scheduling_utils import (
+    build_active_slot_intervals_utc,
+    check_slot_overlaps,
+    parse_working_hours,
+    resolve_effective_buffers,
+    resolve_tenant_timezone,
+)
 from .booking_relationship_resolver import get_valid_providers, pair_allowed
+
+_WEEKDAY_NAMES = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
 
 
 def compute_availability(
@@ -51,24 +68,34 @@ def compute_availability(
     client_suburb: Optional[str] = None,
     service_address: Optional[str] = None,
     client_postcode: Optional[str] = None,
+    exclude_booking_id: Optional[int] = None,
+    ignore_buffers: bool = False,
 ) -> List[dict]:
     """Compute available timezone-aware UTC slots for a service.
 
     Supports in-call and Phase 3 out-call backward-chaining availability.
-    Scans day-by-day in the UTC search window [start_time, end_time] and returns
-    all valid time slots matching provider working rules, overrides, and resource availability.
+    Iterates tenant-local calendar dates covering [start_time, end_time], evaluates
+    provider working hours / special-day overrides / split-shift active_slots in
+    tenant.timezone, converts candidate slots to UTC, and checks overlaps & resources.
     """
     # Enforce UTC timezone-awareness on search window boundaries
     if start_time.tzinfo is None:
         start_time = start_time.replace(tzinfo=timezone.utc)
+    else:
+        start_time = start_time.astimezone(timezone.utc)
     if end_time.tzinfo is None:
         end_time = end_time.replace(tzinfo=timezone.utc)
+    else:
+        end_time = end_time.astimezone(timezone.utc)
 
-    # Enforce booking horizon limit (max_advance_days)
+    # Enforce booking horizon limit (max_advance_days) and resolve tenant timezone
     tenant = db.query(Tenant).filter(Tenant.id == service.tenant_id).first()
+    tenant_tz = resolve_tenant_timezone(tenant)
     max_days = service.max_advance_days if service.max_advance_days is not None else (tenant.max_advance_days if tenant else 60)
     horizon_limit = datetime.now(timezone.utc) + timedelta(days=max_days)
     end_time = min(end_time, horizon_limit)
+    if start_time >= end_time:
+        return []
 
     # Enforce Location active status
     if location is not None and not getattr(location, "active", True):
@@ -106,11 +133,12 @@ def compute_availability(
 
     results: List[dict] = []
 
-    # Step 2: Loop day-by-day from start_time.date() to end_time.date()
-    current_date = start_time.date()
-    end_date = end_time.date()
+    # Step 2: Loop day-by-day across tenant-local dates covering [start_time, end_time]
+    current_date = start_time.astimezone(tenant_tz).date()
+    end_date = end_time.astimezone(tenant_tz).date()
 
     while current_date <= end_date:
+        weekday_num = current_date.weekday()
         for prov in providers:
             if not prov.active:
                 continue
@@ -141,16 +169,25 @@ def compute_availability(
             working_start = None
             working_end = None
             is_working_day = False
+            active_slot_intervals: List[Tuple[datetime, datetime]] = []
 
             if special_day:
                 if special_day.is_working:
                     is_working_day = True
                     working_start, working_end = parse_working_hours(
-                        current_date, special_day.start_time, special_day.end_time
+                        current_date, special_day.start_time, special_day.end_time, tz=tenant_tz
                     )
+                    if special_day.reason and special_day.reason.startswith("SLOTS:"):
+                        try:
+                            raw_slots = json.loads(special_day.reason[6:])
+                            if isinstance(raw_slots, list) and raw_slots:
+                                active_slot_intervals = build_active_slot_intervals_utc(
+                                    current_date, raw_slots, tz=tenant_tz
+                                )
+                        except Exception:
+                            active_slot_intervals = []
             else:
                 # Check normal weekly workday rules
-                weekday_num = current_date.weekday()
                 work_day = (
                     db.query(ProviderWorkDay)
                     .filter(
@@ -176,8 +213,16 @@ def compute_availability(
                 if work_day and work_day.is_working:
                     is_working_day = True
                     working_start, working_end = parse_working_hours(
-                        current_date, work_day.start_time, work_day.end_time
+                        current_date, work_day.start_time, work_day.end_time, tz=tenant_tz
                     )
+                    if work_day.provider_id == prov.id and isinstance(prov.weekly_schedule, dict):
+                        day_cfg = prov.weekly_schedule.get(_WEEKDAY_NAMES[weekday_num])
+                        if isinstance(day_cfg, dict):
+                            raw_slots = day_cfg.get("active_slots")
+                            if isinstance(raw_slots, list) and raw_slots:
+                                active_slot_intervals = build_active_slot_intervals_utc(
+                                    current_date, raw_slots, tz=tenant_tz
+                                )
 
             if not is_working_day or working_start is None or working_end is None:
                 continue
@@ -237,12 +282,16 @@ def compute_availability(
 
                 # Clamp working window by location operating hours
                 if loc_special_day and loc_special_day.is_working:
-                    l_start, l_end = parse_working_hours(current_date, loc_special_day.start_time, loc_special_day.end_time)
+                    l_start, l_end = parse_working_hours(
+                        current_date, loc_special_day.start_time, loc_special_day.end_time, tz=tenant_tz
+                    )
                     if l_start and l_end:
                         working_start = max(working_start, l_start)
                         working_end = min(working_end, l_end)
                 elif loc_work_day and loc_work_day.is_working:
-                    l_start, l_end = parse_working_hours(current_date, loc_work_day.start_time, loc_work_day.end_time)
+                    l_start, l_end = parse_working_hours(
+                        current_date, loc_work_day.start_time, loc_work_day.end_time, tz=tenant_tz
+                    )
                     if l_start and l_end:
                         working_start = max(working_start, l_start)
                         working_end = min(working_end, l_end)
@@ -264,16 +313,15 @@ def compute_availability(
             margin_start = working_start - timedelta(hours=4)
             margin_end = working_end + timedelta(hours=4)
 
-            active_bookings = (
-                db.query(Booking)
-                .filter(
-                    Booking.provider_id == prov.id,
-                    Booking.status != BookingStatus.CANCELLED,
-                    Booking.end_time > margin_start,
-                    Booking.start_time < margin_end,
-                )
-                .all()
+            active_bookings_query = db.query(Booking).filter(
+                Booking.provider_id == prov.id,
+                Booking.status != BookingStatus.CANCELLED,
+                Booking.end_time > margin_start,
+                Booking.start_time < margin_end,
             )
+            if exclude_booking_id is not None:
+                active_bookings_query = active_bookings_query.filter(Booking.id != exclude_booking_id)
+            active_bookings = active_bookings_query.all()
 
             if location is not None:
                 blocked_cond = (
@@ -347,6 +395,7 @@ def compute_availability(
                     active_reservations=active_reservations,
                     destination=dest,
                     location=location,
+                    tenant_tz=tenant_tz,
                 )
                 results.extend(outcall_slots)
                 continue
@@ -354,12 +403,12 @@ def compute_availability(
             # In-Call Candidate slot evaluation (100% backward-compatible)
             candidate_starts: List[datetime] = []
             if service.fixed_start_times:
-                for time_str in service.fixed_start_times.split(','):
+                for time_str in service.fixed_start_times.split(","):
                     time_str = time_str.strip()
                     if not time_str:
                         continue
-                    h, m = map(int, time_str.split(':'))
-                    slot_start = datetime.combine(current_date, time(h, m)).replace(tzinfo=timezone.utc)
+                    h, m = map(int, time_str.split(":"))
+                    slot_start = datetime.combine(current_date, time(h, m), tzinfo=tenant_tz).astimezone(timezone.utc)
                     if slot_start >= working_start and slot_start + duration <= working_end:
                         candidate_starts.append(slot_start)
             else:
@@ -368,8 +417,21 @@ def compute_availability(
                     candidate_starts.append(current_slot)
                     current_slot += timedelta(minutes=15)
 
+            if active_slot_intervals:
+                candidate_starts = [
+                    s
+                    for s in candidate_starts
+                    if any(iv_start <= s and s + duration <= iv_end for iv_start, iv_end in active_slot_intervals)
+                ]
+
             if not candidate_starts:
                 continue
+
+            new_buf_before, new_buf_after = (
+                (0, 0)
+                if ignore_buffers
+                else resolve_effective_buffers(service, service_mode="in_call")
+            )
 
             for slot_start in candidate_starts:
                 slot_end = slot_start + duration
@@ -381,8 +443,9 @@ def compute_availability(
                     active_bookings,
                     provider_blocked,
                     active_reservations,
-                    new_buffer_before=service.buffer_before if service.buffer_before else 0,
-                    new_buffer_after=service.buffer_after if service.buffer_after else 0,
+                    new_buffer_before=new_buf_before,
+                    new_buffer_after=new_buf_after,
+                    ignore_buffers=ignore_buffers,
                 ):
                     continue
 

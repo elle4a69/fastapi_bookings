@@ -12,6 +12,7 @@ from ...core.pagination import paginate_query, pagination_params
 from ...core.state_machine import BookingStatus, is_valid_transition
 from ...core.capability_validator import validate_booking_service_mode, ServiceModeValidationError
 from ...services import scheduling_service, slot_allocation_service
+from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...models.booking import Booking as BookingModel
 from ...models import Service, Provider, Client, Location, BlockedTime, ReservedTime
@@ -166,8 +167,7 @@ def create_booking(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     # 7. Atomic Conflict & Buffer Validation
-    buf_before = max(15, service_obj.buffer_before if service_obj.buffer_before else 0)
-    buf_after = max(15, service_obj.buffer_after if service_obj.buffer_after else 0)
+    buf_before, buf_after = resolve_effective_buffers(service_obj, booking_in.service_mode)
     padded_start = start_time - timedelta(minutes=buf_before)
     padded_end = end_time + timedelta(minutes=buf_after)
 
@@ -185,8 +185,9 @@ def create_booking(
     for b in active_bookings:
         b_start = b.start_time.replace(tzinfo=timezone.utc) if b.start_time.tzinfo is None else b.start_time
         b_end = b.end_time.replace(tzinfo=timezone.utc) if b.end_time.tzinfo is None else b.end_time
-        b_buf_before = max(15, b.service.buffer_before) if (b.service and b.service.buffer_before) else 0
-        b_buf_after = max(15, b.service.buffer_after) if (b.service and b.service.buffer_after) else 0
+        b_buf_before, b_buf_after = resolve_effective_buffers(
+            b.service, getattr(b, "service_mode", "in_call")
+        )
         b_blocked_start = b_start - timedelta(minutes=b_buf_before)
         b_blocked_end = b_end + timedelta(minutes=b_buf_after)
 
@@ -317,7 +318,7 @@ def update_booking(
     db: Session = Depends(get_db),
     current_user = Depends(get_current_staff),
 ) -> dict:
-    """Update a booking's basic details (not state transitions)."""
+    """Update a booking's details, re-allocating slots/resources atomically when schedule fields change."""
     booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
@@ -328,6 +329,52 @@ def update_booking(
     orig_date = booking.start_time.date() if booking.start_time else None
     orig_provider_id = booking.provider_id
 
+    # Validate tenant ownership of any modified provider_id / service_id / location_id (IDOR prevention)
+    if "provider_id" in update_data and update_data["provider_id"] is not None:
+        new_provider_id = update_data["provider_id"]
+        if current_user.role == "provider" and new_provider_id != current_user.provider_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot reassign booking to another provider")
+        prov_check = db.query(Provider).filter(
+            Provider.id == new_provider_id,
+            Provider.tenant_id == current_user.tenant_id,
+            Provider.deleted_at.is_(None),
+        ).first()
+        if not prov_check:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider not found")
+
+    if "service_id" in update_data and update_data["service_id"] is not None:
+        svc_check = db.query(Service).filter(
+            Service.id == update_data["service_id"],
+            Service.tenant_id == current_user.tenant_id,
+            Service.deleted_at.is_(None),
+        ).first()
+        if not svc_check:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found")
+
+    if "location_id" in update_data and update_data["location_id"] is not None:
+        loc_check = db.query(Location).filter(
+            Location.id == update_data["location_id"],
+            Location.tenant_id == current_user.tenant_id,
+        ).first()
+        if not loc_check:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Location not found")
+
+    # Lock affected Provider row(s) in deterministic ascending ID order to prevent deadlocks
+    affected_provider_ids = sorted(
+        {pid for pid in (orig_provider_id, update_data.get("provider_id")) if pid is not None}
+    )
+    if affected_provider_ids:
+        (
+            db.query(Provider)
+            .filter(
+                Provider.id.in_(affected_provider_ids),
+                Provider.tenant_id == current_user.tenant_id,
+            )
+            .order_by(Provider.id.asc())
+            .with_for_update()
+            .all()
+        )
+
     # Validate status transitions if provided
     if "status" in update_data:
         new_status = update_data["status"]
@@ -336,20 +383,84 @@ def update_booking(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Cannot transition from {booking.status} to {new_status}",
             )
-        if new_status == BookingStatus.CANCELLED:
-            slot_allocation_service.release_allocations_for_booking(db, booking.id)
-            scheduling_service.release_resources(db, booking=booking, commit=False)
+
+    reallocation_needed = any(
+        k in update_data for k in ("start_time", "end_time", "provider_id", "service_id", "service_mode")
+    )
 
     for field, value in update_data.items():
         setattr(booking, field, value)
 
+    if booking.status == BookingStatus.CANCELLED:
+        slot_allocation_service.release_allocations_for_booking(db, booking.id)
+        scheduling_service.release_resources(db, booking=booking, commit=False)
+    elif reallocation_needed and booking.start_time and booking.end_time:
+        new_start = (
+            booking.start_time.replace(tzinfo=timezone.utc)
+            if booking.start_time.tzinfo is None
+            else booking.start_time.astimezone(timezone.utc)
+        )
+        new_end = (
+            booking.end_time.replace(tzinfo=timezone.utc)
+            if booking.end_time.tzinfo is None
+            else booking.end_time.astimezone(timezone.utc)
+        )
+        if new_end <= new_start:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="End time must be after start time.",
+            )
+        service_obj = (
+            db.query(Service)
+            .filter(Service.id == booking.service_id, Service.tenant_id == current_user.tenant_id)
+            .first()
+        )
+        buf_before, buf_after = resolve_effective_buffers(
+            service_obj, getattr(booking, "service_mode", "in_call")
+        )
+        try:
+            scheduling_service.release_resources(db, booking=booking, commit=False)
+            slot_allocation_service.reschedule_allocations_for_booking(
+                db,
+                booking=booking,
+                new_start=new_start,
+                new_end=new_end,
+                buffer_before=buf_before,
+                buffer_after=buf_after,
+            )
+            scheduling_service.allocate_resources(db, booking=booking, commit=False)
+        except IntegrityError as exc:
+            db.rollback()
+            if slot_allocation_service.is_slot_allocation_conflict(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="The requested time slot is no longer available. Please select another time.",
+                )
+            raise
+        except HTTPException:
+            db.rollback()
+            raise
+
     # Recalculate dynamic itinerary if relevant attributes changed
     if booking.start_time:
         recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
-    if orig_date and orig_date != (booking.start_time.date() if booking.start_time else None):
+    if orig_date and (
+        orig_date != (booking.start_time.date() if booking.start_time else None)
+        or orig_provider_id != booking.provider_id
+    ):
         recalculate_provider_itinerary(db, provider_id=orig_provider_id, target_date=orig_date)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if slot_allocation_service.is_slot_allocation_conflict(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The requested time slot is no longer available. Please select another time.",
+            )
+        raise
     db.refresh(booking)
     if orig_status != BookingStatus.CONFIRMED and booking.status == BookingStatus.CONFIRMED:
         from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
@@ -538,29 +649,25 @@ def reschedule_booking(
 ) -> dict:
     """Reschedule a booking to a new time.
 
-    This endpoint transitions the booking to ``rescheduled`` status and
-    updates the start and end times. The booking must be in a state
-    that allows rescheduling.
+    Allows admin rescheduling from PENDING, CONFIRMED, or RESCHEDULED without a
+    30-minute lockout, preserving CONFIRMED (or PENDING if still PENDING).
     """
     booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if not is_valid_transition(booking.status, BookingStatus.RESCHEDULED):
+    if booking.status not in {BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.RESCHEDULED}:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid status transition")
-    # Validate lead time for rescheduled time
-    now_utc = datetime.now(timezone.utc)
-    new_start_utc = reschedule_in.new_start.replace(tzinfo=timezone.utc) if reschedule_in.new_start.tzinfo is None else reschedule_in.new_start
-    if new_start_utc < now_utc + timedelta(minutes=30):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Bookings must be scheduled at least 30 minutes in advance.",
-        )
 
-    # Change status and atomically update slot allocations and resources
+    # Preserve CONFIRMED (or PENDING if still PENDING) and atomically update slot allocations and resources
     orig_date = booking.start_time.date() if booking.start_time else None
-    booking.status = BookingStatus.RESCHEDULED
-    buf_before = max(15, booking.service.buffer_before if booking.service else 15)
-    buf_after = max(15, booking.service.buffer_after if booking.service else 15)
+    booking.status = (
+        BookingStatus.PENDING
+        if booking.status == BookingStatus.PENDING
+        else BookingStatus.CONFIRMED
+    )
+    buf_before, buf_after = resolve_effective_buffers(
+        booking.service, getattr(booking, "service_mode", "in_call")
+    )
 
     try:
         slot_allocation_service.reschedule_allocations_for_booking(

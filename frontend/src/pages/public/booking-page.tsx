@@ -75,6 +75,20 @@ interface ProductItem {
   price?: number;
 }
 
+interface AvailableSlot {
+  start: string;
+  end: string;
+  provider_id?: number | null;
+  provider_name?: string | null;
+  location_id?: number | null;
+}
+
+const formatSlotTime = (iso: string): string => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+};
+
 // Helper to normalize IDs for robust comparison (e.g. "prov-1" -> "1", 1 -> "1")
 const normId = (id: any): string => {
   if (id === null || id === undefined) return "";
@@ -215,7 +229,11 @@ export default function PublicBookingPage() {
   const [isServiceLocked, setIsServiceLocked] = useState(false);
 
   const [selectedDate, setSelectedDate] = useState<string>(getLocalDateString());
-  const [selectedTime, setSelectedTime] = useState<string>("10:00");
+  const [availableSlots, setAvailableSlots] = useState<AvailableSlot[]>([]);
+  const [loadingSlots, setLoadingSlots] = useState<boolean>(false);
+  const [slotsError, setSlotsError] = useState<string | null>(null);
+  const [selectedSlot, setSelectedSlot] = useState<AvailableSlot | null>(null);
+  const selectedTime = selectedSlot ? formatSlotTime(selectedSlot.start) : "";
 
   // Client info
   const [clientName, setClientName] = useState("");
@@ -411,6 +429,73 @@ export default function PublicBookingPage() {
       setSelectedLocation(allLocations[0]);
     }
   }, [locationsEnabled, selectedLocation, allLocations]);
+
+  // ── Live Availability Fetch (GET /api/public/availability) ───────────
+  useEffect(() => {
+    if (!selectedService || !selectedDate) {
+      setAvailableSlots([]);
+      setSelectedSlot(null);
+      setSlotsError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const fetchSlots = async () => {
+      setLoadingSlots(true);
+      setSlotsError(null);
+      try {
+        const params = new URLSearchParams();
+        params.set("service_id", String(normId(selectedService.id)));
+        params.set("date", selectedDate);
+        params.set("service_mode", serviceMode);
+        if (selectedProvider?.id != null) {
+          params.set("provider_id", String(normId(selectedProvider.id)));
+        }
+        if (selectedLocation?.id != null) {
+          params.set("location_id", String(normId(selectedLocation.id)));
+        }
+        if (serviceMode === "out_call") {
+          if (selectedSuburb) params.set("client_suburb", selectedSuburb);
+          if (serviceAddress.trim()) params.set("service_address", serviceAddress.trim());
+          if (selectedPostcode) params.set("client_postcode", selectedPostcode);
+        }
+
+        const res = await apiClient.get<any>(`/api/public/availability?${params.toString()}`);
+        if (cancelled) return;
+        const slots: AvailableSlot[] = Array.isArray(res) ? res : (res?.data ?? []);
+        setAvailableSlots(slots);
+        setSelectedSlot((prev) => {
+          if (prev && slots.some((s) => s.start === prev.start && s.provider_id === prev.provider_id)) {
+            return prev;
+          }
+          return slots.length > 0 ? slots[0] : null;
+        });
+      } catch {
+        if (cancelled) return;
+        setAvailableSlots([]);
+        setSelectedSlot(null);
+        setSlotsError("Unable to load available times. Please try another date or refresh.");
+      } finally {
+        if (!cancelled) {
+          setLoadingSlots(false);
+        }
+      }
+    };
+
+    fetchSlots();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedService,
+    selectedProvider,
+    selectedLocation,
+    selectedDate,
+    serviceMode,
+    selectedSuburb,
+    serviceAddress,
+    selectedPostcode,
+  ]);
 
   
 
@@ -795,26 +880,39 @@ export default function PublicBookingPage() {
       }
     }
 
+    if (!selectedSlot) {
+      toast.error("Please select an available appointment time.");
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const [hours, mins] = selectedTime.split(':').map(Number);
-      const [year, month, day] = selectedDate.split('-').map(Number);
-      const start = new Date(year, month - 1, day, hours, mins, 0, 0);
-
-      // Duration calculation including selected add-ons
       const addonsDur = selectedAddonsList.reduce((sum, addon) => sum + Number(addon.duration || 0), 0);
-      const computedTotalDuration = (Number(selectedService.duration) || 60) + addonsDur;
-      const end = new Date(start.getTime() + computedTotalDuration * 60000);
+      const startIso = selectedSlot.start;
+      const endIso =
+        addonsDur > 0
+          ? new Date(
+              new Date(selectedSlot.start).getTime() +
+                ((Number(selectedService.duration) || 60) + addonsDur) * 60000
+            ).toISOString()
+          : selectedSlot.end;
+
+      const resolvedProviderId =
+        selectedSlot.provider_id ??
+        (selectedProvider ? Number(normId(selectedProvider.id)) : (allProviders[0] ? Number(normId(allProviders[0].id)) : null));
+      const resolvedLocationId =
+        selectedSlot.location_id ??
+        (selectedLocation?.id ? Number(normId(selectedLocation.id)) : (allLocations[0]?.id ? Number(normId(allLocations[0].id)) : null));
 
       const payload = {
         client_name: clientName,
         client_email: clientEmail || null,
         client_phone: clientPhone || null,
         service_id: Number(normId(selectedService.id)),
-        provider_id: selectedProvider ? Number(normId(selectedProvider.id)) : (allProviders[0] ? Number(normId(allProviders[0].id)) : null),
-        location_id: selectedLocation?.id ? Number(normId(selectedLocation.id)) : (allLocations[0]?.id ? Number(normId(allLocations[0].id)) : null),
-        start_time: start.toISOString(),
-        end_time: end.toISOString(),
+        provider_id: resolvedProviderId,
+        location_id: resolvedLocationId,
+        start_time: startIso,
+        end_time: endIso,
         notes: bookingNotes || null,
         addon_ids: selectedAddonIds.map((id) => Number(normId(id))),
         product_ids: selectedProductIds.map((id) => Number(normId(id))),
@@ -831,10 +929,10 @@ export default function PublicBookingPage() {
       setCompletedBooking({
         id: bookingRes?.data?.id || bookingRes?.id || Math.floor(1000 + Math.random() * 9000),
         service: selectedService.name,
-        provider: selectedProvider?.name || "Any Available Provider",
+        provider: selectedSlot.provider_name || selectedProvider?.name || "Any Available Provider",
         location: selectedLocation?.name || "Main Branch",
         date: selectedDate,
-        time: selectedTime,
+        time: formatSlotTime(selectedSlot.start),
         clientName,
         clientEmail,
         serviceMode,
@@ -1344,27 +1442,48 @@ export default function PublicBookingPage() {
 
           <div>
             <Label className="text-sm font-bold mb-2 block">Available Start Time</Label>
-            <div className="grid grid-cols-3 gap-2">
-              {["09:00", "10:00", "11:00", "13:00", "14:00", "15:00", "16:00"].map((t) => (
-                <Button
-                  key={t}
-                  type="button"
-                  variant={selectedTime === t ? "default" : "outline"}
-                  className="h-10 text-sm font-semibold"
-                  onClick={() => setSelectedTime(t)}
-                >
-                  {t}
-                </Button>
-              ))}
-            </div>
+            {loadingSlots ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground py-4">
+                <Loader2 className="w-4 h-4 animate-spin" /> Loading available times...
+              </div>
+            ) : slotsError ? (
+              <div className="p-3 rounded-lg border border-destructive/30 bg-destructive/5 text-xs text-destructive flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" /> {slotsError}
+              </div>
+            ) : availableSlots.length === 0 ? (
+              <div className="p-3 rounded-lg border bg-muted/30 text-xs text-muted-foreground">
+                No available times on this date. Please select another date.
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                {availableSlots.map((slot) => {
+                  const isSelected =
+                    selectedSlot?.start === slot.start &&
+                    selectedSlot?.provider_id === slot.provider_id;
+                  return (
+                    <Button
+                      key={`${slot.start}-${slot.provider_id ?? "any"}`}
+                      type="button"
+                      variant={isSelected ? "default" : "outline"}
+                      className="h-10 text-sm font-semibold"
+                      onClick={() => setSelectedSlot(slot)}
+                    >
+                      {formatSlotTime(slot.start)}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="p-4 rounded-xl bg-muted/40 border text-xs space-y-1.5">
             <div className="font-bold flex items-center gap-2 text-foreground">
               <CalendarCheck className="w-4 h-4 text-primary" /> Reservation Details
             </div>
-            <div className="text-muted-foreground">{selectedService?.name} with {selectedProvider?.name}</div>
-            <div className="text-foreground font-semibold pt-1">{selectedDate} at {selectedTime} ({totalDuration} mins)</div>
+            <div className="text-muted-foreground">{selectedService?.name} with {selectedSlot?.provider_name || selectedProvider?.name || "Any Available Provider"}</div>
+            <div className="text-foreground font-semibold pt-1">
+              {selectedSlot ? `${selectedDate} at ${selectedTime} (${totalDuration} mins)` : `${selectedDate} — select an available time`}
+            </div>
           </div>
 
           <div className="flex gap-3 pt-2">
@@ -1373,7 +1492,11 @@ export default function PublicBookingPage() {
                 <ArrowLeft className="w-4 h-4 mr-1" /> Back
               </Button>
             )}
-            <Button className="flex-1 h-11 font-bold" onClick={() => setActiveTabIndex(activeTabIndex + 1)}>
+            <Button
+              className="flex-1 h-11 font-bold"
+              disabled={!selectedSlot || loadingSlots}
+              onClick={() => setActiveTabIndex(activeTabIndex + 1)}
+            >
               Continue to {wizardTabs[activeTabIndex + 1]?.label || "Next"} <ArrowRight className="w-4 h-4 ml-1" />
             </Button>
           </div>

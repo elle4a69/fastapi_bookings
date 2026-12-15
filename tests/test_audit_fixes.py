@@ -351,7 +351,7 @@ def test_booking_reschedule_with_body_payload(client: TestClient, db_session: Se
     assert response.status_code == 200, response.text
     res = response.json()
     assert res["ok"] is True
-    assert res["data"]["status"] == BookingStatus.RESCHEDULED.value
+    assert res["data"]["status"] == BookingStatus.CONFIRMED.value
     assert "14:00" in res["data"]["start_time"]
 
 

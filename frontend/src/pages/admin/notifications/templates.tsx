@@ -21,19 +21,15 @@ interface Template {
 }
 
 const TEMPLATE_VARIABLES = [
-  "client_name",
-  "client_phone",
-  "client_email",
-  "service_name",
-  "service_price",
-  "service_duration",
-  "provider_name",
-  "location_name",
-  "location_address",
-  "booking_date",
-  "booking_time",
-  "status",
-  "notes",
+  "name",
+  "service",
+  "provider",
+  "date",
+  "time",
+  "clock_time",
+  "day",
+  "when",
+  "arrival_link",
 ];
 
 export default function TemplatesPage() {
@@ -50,11 +46,11 @@ export default function TemplatesPage() {
       const list = Array.isArray(res) ? res : res?.data || [];
       const normalized: Template[] = list.map((tmpl: any) => ({
         id: String(tmpl.id),
-        name: tmpl.code || tmpl.name || `Template ${tmpl.id}`,
+        name: tmpl.name || tmpl.code || `Template ${tmpl.id}`,
         type: ((tmpl.channel || tmpl.type || "EMAIL").toUpperCase() === "SMS" ? "SMS" : "EMAIL") as "EMAIL" | "SMS",
         subject: tmpl.subject || "",
         body: tmpl.body || "",
-        isActive: true,
+        isActive: tmpl.active !== false,
       }));
       setTemplates(normalized);
       if (normalized.length > 0 && !selectedTemplate) {
@@ -76,10 +72,12 @@ export default function TemplatesPage() {
     setSaving(true);
     try {
       const payload = {
+        name: selectedTemplate.name.trim(),
         code: selectedTemplate.name.trim().toLowerCase().replace(/\s+/g, "_"),
         channel: selectedTemplate.type.toLowerCase(),
         subject: selectedTemplate.subject || null,
         body: selectedTemplate.body || "",
+        active: selectedTemplate.isActive,
       };
 
       if (selectedTemplate.id.startsWith("new_")) {
@@ -114,7 +112,7 @@ export default function TemplatesPage() {
     if (!selectedTemplate) return;
     setSelectedTemplate({
       ...selectedTemplate,
-      body: selectedTemplate.body + ` {{${tag}}} `,
+      body: selectedTemplate.body + `{${tag}}`,
     });
   };
 
@@ -225,7 +223,7 @@ export default function TemplatesPage() {
                       className="min-h-[44px]"
                       value={selectedTemplate.subject}
                       onChange={(e) => setSelectedTemplate({ ...selectedTemplate, subject: e.target.value })}
-                      placeholder="e.g. Reminder: Your appointment on {{booking_date}}"
+                      placeholder="e.g. Reminder: Your appointment on {date}"
                     />
                   </div>
                 )}
@@ -236,7 +234,7 @@ export default function TemplatesPage() {
                     className="min-h-[180px] sm:min-h-[220px] font-mono text-xs sm:text-sm"
                     value={selectedTemplate.body}
                     onChange={(e) => setSelectedTemplate({ ...selectedTemplate, body: e.target.value })}
-                    placeholder="Write your template message here with {{variable}} placeholders..."
+                    placeholder="Write your template message here with {variable} placeholders..."
                   />
 
                   <div className="pt-2">

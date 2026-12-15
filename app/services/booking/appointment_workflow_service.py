@@ -69,6 +69,7 @@ from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
 from ...models.tenant import Tenant
 from .. import resource_service, scheduling_service
+from ..scheduling_utils import resolve_effective_buffers, resolve_tenant_timezone
 from ..outbox_service import create_outbox_event
 from ..sms.arrival_event_broker import arrival_event_broker
 from ..sms.operational_settings_service import (
@@ -957,10 +958,10 @@ def _find_alternative_slots(
 ) -> List[Dict[str, Any]]:
     """Find up to ``max_slots`` conflict-free 15-minute same-day future slots for ``booking``.
 
-    - Excludes ``booking.id``'s own ``BookingSlotAllocation`` rows.
-    - Honors ``ignore_buffers`` ONLY when ``booking.service_mode != "out_call"``.
-    - Enforces provider working hours, active ``BlockedTime`` intervals, and
-      ``resource_service.find_available_resources`` when the service requires resources.
+    Delegates to ``scheduling_service.compute_availability`` so tenant timezone,
+    working hours, special-day overrides, split-shift ``active_slots``, buffers,
+    blocked periods, reservations, and resource requirements follow the single
+    canonical availability engine.
     """
     provider = booking.provider or (
         db.query(Provider)
@@ -970,128 +971,78 @@ def _find_alternative_slots(
     if provider is None:
         return []
 
+    service = booking.service
+    if service is None:
+        return []
+
     orig_start = normalize_to_utc(booking.start_time)
     orig_end = normalize_to_utc(booking.end_time)
     duration = orig_end - orig_start
     if duration <= timedelta(0):
-        duration = timedelta(minutes=int(getattr(booking.service, "duration", 45) or 45))
+        duration = timedelta(minutes=int(getattr(service, "duration", 45) or 45))
+    desired_duration = max(1, int(duration.total_seconds() // 60))
 
-    target_date = now_utc.date()
-    is_working, work_start, work_end = _resolve_provider_day_window(
-        db, provider=provider, target_date=target_date
-    )
-    if not is_working or work_start is None or work_end is None:
+    tenant = db.query(Tenant).filter(Tenant.id == booking.tenant_id).first()
+    tenant_tz = resolve_tenant_timezone(tenant)
+    local_today = now_utc.astimezone(tenant_tz).date()
+    earliest = _ceil_15m(now_utc + timedelta(minutes=15))
+    local_day_end = datetime(
+        local_today.year,
+        local_today.month,
+        local_today.day,
+        23,
+        59,
+        59,
+        999999,
+        tzinfo=tenant_tz,
+    ).astimezone(timezone.utc)
+    if earliest >= local_day_end:
         return []
 
-    earliest = _ceil_15m(now_utc + timedelta(minutes=15))
-    cursor = max(earliest, _ceil_15m(work_start))
-
     raw_mode = getattr(booking, "service_mode", None)
-    is_outcall = (getattr(raw_mode, "value", raw_mode) or "") == "out_call"
+    service_mode_str = getattr(raw_mode, "value", raw_mode) or "in_call"
+    is_outcall = service_mode_str == "out_call"
     effective_ignore_buffers = bool(ignore_buffers) and not is_outcall
-    buf_before = (
-        0
-        if effective_ignore_buffers
-        else max(15, booking.service.buffer_before if booking.service else 15)
-    )
-    buf_after = (
-        0
-        if effective_ignore_buffers
-        else max(15, booking.service.buffer_after if booking.service else 15)
-    )
 
-    day_start = datetime(
-        target_date.year, target_date.month, target_date.day, 0, 0, tzinfo=timezone.utc
+    slots = scheduling_service.compute_availability(
+        db,
+        service=service,
+        provider=provider,
+        location=getattr(booking, "location", None),
+        start_time=earliest,
+        end_time=local_day_end,
+        desired_duration=desired_duration,
+        service_mode=service_mode_str,
+        client_suburb=getattr(booking, "client_suburb", None),
+        service_address=getattr(booking, "service_address", None),
+        client_postcode=getattr(booking, "client_postcode", None),
+        exclude_booking_id=booking.id,
+        ignore_buffers=effective_ignore_buffers,
     )
-    day_end = day_start + timedelta(days=1)
-
-    # Pre-fetch other bookings' slot allocations for this provider on this day
-    occupied_rows = (
-        db.query(BookingSlotAllocation.slot_start)
-        .filter(
-            BookingSlotAllocation.tenant_id == booking.tenant_id,
-            BookingSlotAllocation.provider_id == booking.provider_id,
-            BookingSlotAllocation.booking_id != booking.id,
-            BookingSlotAllocation.slot_start >= day_start - timedelta(hours=2),
-            BookingSlotAllocation.slot_start <= day_end + timedelta(hours=2),
-        )
-        .all()
-    )
-    occupied_slots = {normalize_to_utc(row[0]) for row in occupied_rows if row[0] is not None}
-
-    blocked_periods = (
-        db.query(BlockedTime)
-        .filter(
-            BlockedTime.tenant_id == booking.tenant_id,
-            BlockedTime.active.is_(True),
-            or_(
-                BlockedTime.provider_id == booking.provider_id,
-                BlockedTime.provider_id.is_(None),
-            ),
-            BlockedTime.start_time < day_end,
-            BlockedTime.end_time > day_start,
-        )
-        .all()
-    )
-
-    service = booking.service
-    has_resource_reqs = bool(service and getattr(service, "resource_requirements", None))
 
     alternatives: List[Dict[str, Any]] = []
-    while cursor + duration <= work_end and len(alternatives) < max_slots:
-        candidate_start = cursor
-        candidate_end = cursor + duration
-
-        if effective_ignore_buffers:
-            needed = slot_allocation_service.generate_operational_slot_timestamps(
-                operational_window_start=candidate_start,
-                operational_window_end=candidate_end,
-            )
-        else:
-            needed = slot_allocation_service.generate_slot_timestamps(
-                start_time=candidate_start,
-                end_time=candidate_end,
-                buffer_before=buf_before,
-                buffer_after=buf_after,
-            )
-
-        if any(normalize_to_utc(ts) in occupied_slots for ts in needed):
-            cursor += timedelta(minutes=15)
-            continue
-
-        blocked = False
-        for blk in blocked_periods:
-            b_start = normalize_to_utc(blk.start_time)
-            b_end = normalize_to_utc(blk.end_time)
-            if b_start < candidate_end and b_end > candidate_start:
-                blocked = True
-                break
-        if blocked:
-            cursor += timedelta(minutes=15)
-            continue
-
-        if has_resource_reqs and service is not None:
-            avail = resource_service.find_available_resources(
-                db,
-                service=service,
-                start_time=candidate_start,
-                end_time=candidate_end,
-                provider=provider,
-                location=getattr(booking, "location", None),
-            )
-            if avail is None:
-                cursor += timedelta(minutes=15)
-                continue
-
+    for slot in slots[:max_slots]:
+        raw_start = slot.get("start_time") if "start_time" in slot else slot["start"]
+        raw_end = slot.get("end_time") if "end_time" in slot else slot["end"]
+        cand_start = normalize_to_utc(
+            datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+            if isinstance(raw_start, str)
+            else raw_start
+        )
+        cand_end = normalize_to_utc(
+            datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
+            if isinstance(raw_end, str)
+            else raw_end
+        )
+        local_start = cand_start.astimezone(tenant_tz)
         alternatives.append(
             {
                 "index": len(alternatives),
-                "start_time": candidate_start.isoformat(),
-                "end_time": candidate_end.isoformat(),
-                "label": candidate_start.strftime("%H:%M UTC"),
+                "start_time": cand_start.isoformat(),
+                "end_time": cand_end.isoformat(),
+                "label": local_start.strftime("%H:%M %Z").strip(),
             }
         )
-        cursor += timedelta(minutes=15)
 
     return alternatives
 
@@ -2348,11 +2299,14 @@ def reschedule_booking_atomically(
     orig_status = booking.status
 
     raw_mode = getattr(booking, "service_mode", None)
-    is_outcall = (getattr(raw_mode, "value", raw_mode) or "") == "out_call"
+    service_mode_str = getattr(raw_mode, "value", raw_mode) or "in_call"
+    is_outcall = service_mode_str == "out_call"
     apply_buffer_override = bool(ignore_buffers) and not is_outcall
 
-    buf_before = 0 if apply_buffer_override else max(15, booking.service.buffer_before if booking.service else 15)
-    buf_after = 0 if apply_buffer_override else max(15, booking.service.buffer_after if booking.service else 15)
+    if apply_buffer_override:
+        buf_before, buf_after = 0, 0
+    else:
+        buf_before, buf_after = resolve_effective_buffers(booking.service, service_mode_str)
 
     try:
         with db.begin_nested():
