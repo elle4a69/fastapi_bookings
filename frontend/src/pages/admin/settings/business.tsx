@@ -38,6 +38,7 @@ import {
 import { toast } from "sonner"
 import { BusinessSettingsAdapter } from "@/pages/admin/business-assistant/adapters/business-settings-adapter"
 import { formAdapterRegistry } from "@/pages/admin/business-assistant/adapters/registry"
+import { GoogleCalendarSyncCard } from "./google-calendar-sync-card"
 
 interface BusinessProfile {
   name: string
@@ -1522,22 +1523,27 @@ export default function BusinessSettings() {
       actions={<AutoSaveStatus state={saveState} onRetry={handleRetry} />}
     >
       {!hasSoloProvider && !hasPrimaryLocation ? (
-        <div className="max-w-2xl mx-auto">
+        <div className="max-w-2xl mx-auto space-y-6">
           {renderBusinessProfileCard()}
+          <GoogleCalendarSyncCard />
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-          {/* Column 1 */}
-          <div className="space-y-6">
-            {renderBusinessProfileCard()}
-            {hasSoloProvider && hasPrimaryLocation && renderPrimaryLocationCard()}
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* Column 1 */}
+            <div className="space-y-6">
+              {renderBusinessProfileCard()}
+              {hasSoloProvider && hasPrimaryLocation && renderPrimaryLocationCard()}
+            </div>
+
+            {/* Column 2 */}
+            <div className="space-y-6">
+              {hasSoloProvider && renderSoloProviderCard()}
+              {!hasSoloProvider && hasPrimaryLocation && renderPrimaryLocationCard()}
+            </div>
           </div>
 
-          {/* Column 2 */}
-          <div className="space-y-6">
-            {hasSoloProvider && renderSoloProviderCard()}
-            {!hasSoloProvider && hasPrimaryLocation && renderPrimaryLocationCard()}
-          </div>
+          <GoogleCalendarSyncCard />
         </div>
       )}
     </MobilePageShell>

@@ -168,6 +168,11 @@ from .onboarding import (
     OnboardingStep,
     OnboardingAuditLog,
 )
+from .google_calendar import (
+    GoogleCalendarConnection,
+    GoogleCalendarEventLink,
+    GoogleCalendarBusyBlock,
+)
 
 __all__ = [
     "User",
@@ -314,6 +319,9 @@ __all__ = [
     "ShortLink",
     "TenantOperationalSettings",
     "AiPhotoAsset",
+    "GoogleCalendarConnection",
+    "GoogleCalendarEventLink",
+    "GoogleCalendarBusyBlock",
 ]
 
 

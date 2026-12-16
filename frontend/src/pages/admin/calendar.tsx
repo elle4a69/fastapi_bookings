@@ -110,6 +110,32 @@ interface CalendarBooking {
   raw: ApiBooking;
 }
 
+interface ApiGoogleCalendarBusyBlock {
+  id: number | string;
+  connection_id?: number;
+  provider_id?: number | null;
+  google_event_id: string;
+  summary?: string | null;
+  start_time: string;
+  end_time: string;
+  is_all_day?: boolean;
+}
+
+interface CalendarBusyBlock {
+  id: string;
+  providerId: number | null;
+  googleEventId: string;
+  summary: string;
+  start: Date;
+  end: Date;
+  isAllDay: boolean;
+}
+
+const GCAL_BUSY_HATCH_STYLE: React.CSSProperties = {
+  backgroundImage:
+    "repeating-linear-gradient(135deg, rgba(100,116,139,0.14), rgba(100,116,139,0.14) 6px, rgba(245,158,11,0.12) 6px, rgba(245,158,11,0.12) 12px)",
+};
+
 const STATUS_PILL: Record<string, string> = {
   confirmed: "bg-teal-700 text-white",
   pending: "bg-amber-700 text-white",
@@ -141,6 +167,12 @@ function isSameDay(d1: Date, d2: Date) {
   return d1.getFullYear() === d2.getFullYear() && d1.getMonth() === d2.getMonth() && d1.getDate() === d2.getDate();
 }
 
+function blockOverlapsDay(block: CalendarBusyBlock, day: Date) {
+  const dayStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0);
+  const dayEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 23, 59, 59, 999);
+  return block.start <= dayEnd && block.end > dayStart;
+}
+
 function getStartOfWeek(date: Date) {
   const d = new Date(date);
   const day = d.getDay();
@@ -152,6 +184,7 @@ function getStartOfWeek(date: Date) {
 function MonthGrid({
   currentDate,
   bookings,
+  busyBlocks,
   filterProvider,
   filterLocation,
   onSelectBooking,
@@ -159,6 +192,7 @@ function MonthGrid({
 }: {
   currentDate: Date;
   bookings: CalendarBooking[];
+  busyBlocks: CalendarBusyBlock[];
   filterProvider: string;
   filterLocation: string;
   onSelectBooking: (b: CalendarBooking) => void;
@@ -183,7 +217,13 @@ function MonthGrid({
     return true;
   });
 
+  const filteredBusyBlocks = busyBlocks.filter(block => {
+    if (filterProvider !== "all" && block.providerId !== null && String(block.providerId) !== filterProvider) return false;
+    return true;
+  });
+
   const getDayBkgs = (cell: Cell) => filtered.filter(b => isSameDay(b.date, cell.date)).sort((a, b) => a.date.getTime() - b.date.getTime());
+  const getDayBusyBlocks = (cell: Cell) => filteredBusyBlocks.filter(block => blockOverlapsDay(block, cell.date)).sort((a, b) => a.start.getTime() - b.start.getTime());
 
   const isToday = (cell: Cell) => isSameDay(new Date(), cell.date);
   const isWeekend = (cell: Cell) => cell.date.getDay() === 0 || cell.date.getDay() === 6;
@@ -210,6 +250,7 @@ function MonthGrid({
             <div key={wi} className="grid grid-cols-7 flex-1 min-h-[120px]">
               {week.map((cell, di) => {
                 const dayBkgs = getDayBkgs(cell);
+                const dayBusyBlocks = getDayBusyBlocks(cell);
                 const closed = isWeekend(cell) && cell.thisMonth;
                 return (
                   <div
@@ -247,6 +288,27 @@ function MonthGrid({
                       {dayBkgs.length > 4 && (
                         <span className="text-[10px] text-muted-foreground pl-1 font-medium">+{dayBkgs.length - 4} more</span>
                       )}
+                      {dayBusyBlocks.slice(0, 2).map(block => (
+                        <div
+                          key={block.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const timeDesc = block.isAllDay ? "All day" : `${fmt12(block.start)} – ${fmt12(block.end)}`;
+                            toast.info(`Google Calendar Busy (read-only): ${block.summary} (${timeDesc})`);
+                          }}
+                          title={`Google Calendar Busy: ${block.summary}`}
+                          style={GCAL_BUSY_HATCH_STYLE}
+                          className="w-full text-left rounded px-1.5 py-0.5 text-[10px] font-medium truncate leading-tight border border-amber-500/40 bg-slate-200/75 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 flex items-center gap-1 cursor-default"
+                        >
+                          <span className="shrink-0 font-semibold text-amber-800 dark:text-amber-300">GCal Busy</span>
+                          <span className="truncate opacity-85">{block.isAllDay ? block.summary : `${fmt12(block.start)} ${block.summary}`}</span>
+                        </div>
+                      ))}
+                      {dayBusyBlocks.length > 2 && (
+                        <span className="text-[10px] text-amber-700 dark:text-amber-300 pl-1 font-medium">
+                          +{dayBusyBlocks.length - 2} GCal busy
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -263,6 +325,7 @@ function MonthGrid({
 function TimeGrid({
   days,
   bookings,
+  busyBlocks,
   onSelectBooking,
   filterProvider,
   filterLocation,
@@ -272,6 +335,7 @@ function TimeGrid({
 }: {
   days: Date[];
   bookings: CalendarBooking[];
+  busyBlocks: CalendarBusyBlock[];
   onSelectBooking: (b: CalendarBooking) => void;
   filterProvider: string;
   filterLocation: string;
@@ -282,6 +346,11 @@ function TimeGrid({
   const filtered = bookings.filter(b => {
     if (filterProvider !== "all" && String(b.providerId) !== filterProvider && b.provider !== filterProvider) return false;
     if (filterLocation !== "all" && String(b.locationId) !== filterLocation && b.location !== filterLocation) return false;
+    return true;
+  });
+
+  const filteredBusyBlocks = busyBlocks.filter(block => {
+    if (filterProvider !== "all" && block.providerId !== null && String(block.providerId) !== filterProvider) return false;
     return true;
   });
 
@@ -328,6 +397,9 @@ function TimeGrid({
               {/* Day columns */}
               {days.map((day, i) => {
                 const dayBkgs = filtered.filter(b => isSameDay(b.date, day));
+                const dayBusyBlocks = filteredBusyBlocks.filter(block => blockOverlapsDay(block, day));
+                const gridStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 7, 0, 0, 0);
+                const gridEnd = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 21, 0, 0, 0);
                 return (
                   <div
                     key={i}
@@ -359,6 +431,42 @@ function TimeGrid({
                       onUpdateBooking(bookingId, newDate);
                     }}
                   >
+                    {dayBusyBlocks.map(block => {
+                      const clampedStart = new Date(Math.max(block.start.getTime(), gridStart.getTime()));
+                      const clampedEnd = new Date(Math.min(block.end.getTime(), gridEnd.getTime()));
+                      if (clampedEnd <= clampedStart) return null;
+
+                      const startHoursFrom7 = (clampedStart.getTime() - gridStart.getTime()) / 3600000;
+                      const durationHours = (clampedEnd.getTime() - clampedStart.getTime()) / 3600000;
+                      const topPx = startHoursFrom7 * HOUR_HEIGHT;
+                      const heightPx = durationHours * HOUR_HEIGHT;
+
+                      return (
+                        <div
+                          key={block.id}
+                          draggable={false}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const timeDesc = block.isAllDay ? "All day" : `${fmt12(block.start)} – ${fmt12(block.end)}`;
+                            toast.info(`Google Calendar Busy (read-only): ${block.summary} (${timeDesc})`);
+                          }}
+                          title={`Google Calendar Busy: ${block.summary}`}
+                          className="absolute left-1 right-1 rounded-lg px-2 py-1.5 text-xs overflow-hidden border border-dashed border-amber-500/50 bg-slate-200/75 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 z-[5] cursor-default select-none"
+                          style={{
+                            ...GCAL_BUSY_HATCH_STYLE,
+                            top: `${topPx}px`,
+                            height: `${Math.max(24, heightPx - 2)}px`,
+                          }}
+                        >
+                          <div className="font-semibold text-[11px] truncate text-amber-900 dark:text-amber-300">
+                            Google Calendar Busy
+                          </div>
+                          <div className="text-[10px] opacity-85 truncate">
+                            {block.isAllDay ? `All day · ${block.summary}` : `${fmt12(block.start)} · ${block.summary}`}
+                          </div>
+                        </div>
+                      );
+                    })}
                     {dayBkgs.map(b => {
                       const hour = b.date.getHours();
                       const min = b.date.getMinutes();
@@ -382,7 +490,7 @@ function TimeGrid({
                             e.currentTarget.style.opacity = '1';
                           }}
                           onClick={(e) => { e.stopPropagation(); onSelectBooking(b); }}
-                          className={`absolute left-1 right-1 rounded-lg p-2 text-xs overflow-hidden cursor-grab active:cursor-grabbing transition-all hover:shadow-md shadow-xs group/block ${
+                          className={`absolute left-1 right-1 rounded-lg p-2 text-xs overflow-hidden cursor-grab active:cursor-grabbing transition-all hover:shadow-md shadow-xs group/block z-10 ${
                             b.has_itinerary_conflict ? "ring-2 ring-amber-400 " : ""
                           }${STATUS_PILL[b.status] || "bg-primary text-white"}`}
                           style={{ top: `${topPx}px`, height: `${Math.max(28, heightPx - 2)}px` }}
@@ -448,6 +556,7 @@ function TimeGrid({
 export default function CalendarPage() {
   const { multipleProvidersEnabled, locationsEnabled } = useTenantModules();
   const [bookings, setBookings] = useState<CalendarBooking[]>([]);
+  const [gcalBusyBlocks, setGcalBusyBlocks] = useState<CalendarBusyBlock[]>([]);
   const [services, setServices] = useState<any[]>([]);
   const [providers, setProviders] = useState<any[]>([]);
   const [locations, setLocations] = useState<any[]>([]);
@@ -575,9 +684,58 @@ export default function CalendarPage() {
     }
   }, []);
 
+  const loadBusyBlocks = useCallback(async (anchorDate: Date) => {
+    const rangeStart = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
+    rangeStart.setDate(rangeStart.getDate() - 7);
+    const rangeEnd = new Date(anchorDate.getFullYear(), anchorDate.getMonth() + 1, 0, 23, 59, 59, 999);
+    rangeEnd.setDate(rangeEnd.getDate() + 7);
+    try {
+      const gcalRes = await apiClient.get<any>(
+        `/api/admin/integrations/google-calendar/busy-blocks?start=${encodeURIComponent(rangeStart.toISOString())}&end=${encodeURIComponent(rangeEnd.toISOString())}`,
+      );
+      const rawBlocks: ApiGoogleCalendarBusyBlock[] = Array.isArray(gcalRes)
+        ? gcalRes
+        : Array.isArray(gcalRes?.data)
+          ? gcalRes.data
+          : Array.isArray(gcalRes?.blocks)
+            ? gcalRes.blocks
+            : Array.isArray(gcalRes?.data?.blocks)
+              ? gcalRes.data.blocks
+              : [];
+
+      const mapped: CalendarBusyBlock[] = rawBlocks
+        .map((block) => {
+          const start = new Date(block.start_time);
+          const end = new Date(block.end_time);
+          if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+          return {
+            id: `gcal-${block.id ?? block.google_event_id}`,
+            providerId: block.provider_id ?? null,
+            googleEventId: block.google_event_id,
+            summary: (block.summary || "Busy").trim() || "Busy",
+            start,
+            end,
+            isAllDay: Boolean(block.is_all_day),
+          };
+        })
+        .filter((item): item is CalendarBusyBlock => item !== null);
+      setGcalBusyBlocks(mapped);
+    } catch (err: any) {
+      setGcalBusyBlocks([]);
+      toast.error(err?.data?.detail || err?.message || "Failed to load Google Calendar busy blocks.");
+    }
+  }, []);
+
   useEffect(() => {
     void loadAllData();
   }, [loadAllData]);
+
+  const activeYear = currentDate.getFullYear();
+  const activeMonth = currentDate.getMonth();
+
+  useEffect(() => {
+    void loadBusyBlocks(new Date(activeYear, activeMonth, 1));
+  }, [activeYear, activeMonth, loadBusyBlocks]);
 
   useEffect(() => {
     const handleCalendarRefresh = (event: Event) => {
@@ -745,10 +903,11 @@ export default function CalendarPage() {
     if (updatingAdminStatus) return;
     setUpdatingAdminStatus(true);
     try {
-      const updated = await apiClient.patch<ApiBooking>(
+      const res = await apiClient.patch<{ data?: ApiBooking } & ApiBooking>(
         `/api/bookings/${booking.id}/admin-status`,
         { status: nextAdminStatus },
       );
+      const updated = (res && "data" in res && res.data ? res.data : res) as ApiBooking;
       const nextStatus = (updated?.status || booking.status).toLowerCase();
       setSelectedBooking((prev) =>
         prev && prev.id === booking.id
@@ -1053,6 +1212,7 @@ export default function CalendarPage() {
           <MonthGrid
             currentDate={currentDate}
             bookings={bookings}
+            busyBlocks={gcalBusyBlocks}
             filterProvider={filterProvider}
             filterLocation={filterLocation}
             onSelectBooking={(b) => { setSelectedBooking(b); setViewDialogOpen(true); }}
@@ -1067,6 +1227,7 @@ export default function CalendarPage() {
               return d;
             })}
             bookings={bookings}
+            busyBlocks={gcalBusyBlocks}
             onSelectBooking={(b) => { setSelectedBooking(b); setViewDialogOpen(true); }}
             filterProvider={filterProvider}
             filterLocation={filterLocation}
@@ -1083,6 +1244,7 @@ export default function CalendarPage() {
               return d;
             })}
             bookings={bookings}
+            busyBlocks={gcalBusyBlocks}
             onSelectBooking={(b) => { setSelectedBooking(b); setViewDialogOpen(true); }}
             filterProvider={filterProvider}
             filterLocation={filterLocation}
@@ -1095,6 +1257,7 @@ export default function CalendarPage() {
           <TimeGrid
             days={[currentDate]}
             bookings={bookings}
+            busyBlocks={gcalBusyBlocks}
             onSelectBooking={(b) => { setSelectedBooking(b); setViewDialogOpen(true); }}
             filterProvider={filterProvider}
             filterLocation={filterLocation}

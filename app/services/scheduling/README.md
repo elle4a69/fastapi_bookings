@@ -52,7 +52,7 @@ graph TD
 ### Key Files
 - [calcom_adapter.py](file:///F:/Projects/fastapi_bookings/app/services/scheduling/calcom_adapter.py): Headless client connecting to Cal.com API with timeout management, slot retrieval, and booking hold fallbacks.
 - [slot_allocation_service.py](file:///F:/Projects/fastapi_bookings/app/services/slot_allocation_service.py): Generator for 15-minute slot intervals, collision detection helper (`is_slot_allocation_conflict`), and audit/repair routines.
-- [scheduling_service.py](file:///F:/Projects/fastapi_bookings/app/services/scheduling_service.py): Provider schedule calculator intersecting working days, blocked times, and active bookings, with opt-in `enforce_min_notice: bool = False` (explicitly enabled at public/AI availability boundaries to enforce `TenantOperationalSettings.min_booking_notice_minutes`).
+- [scheduling_service.py](file:///F:/Projects/fastapi_bookings/app/services/scheduling_service.py): Provider schedule calculator intersecting working days, blocked times, active bookings, and active tenant/provider `GoogleCalendarBusyBlock` intervals (when `GoogleCalendarConnection.sync_enabled=True`), with opt-in `enforce_min_notice: bool = False` (explicitly enabled at public/AI availability boundaries to enforce `TenantOperationalSettings.min_booking_notice_minutes`).
 - [app/models/booking_slot_allocation.py](file:///F:/Projects/fastapi_bookings/app/models/booking_slot_allocation.py): SQLAlchemy model enforcing the unique constraint `(provider_id, slot_start)`.
 
 ---

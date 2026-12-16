@@ -50,7 +50,8 @@ frontend/src/pages/admin/
 │   ├── exceptions.tsx           # Blocked dates & holiday overrides
 │   └── workdays.tsx             # Weekly operating schedules
 ├── settings/
-│   ├── business.tsx             # Tenant profile, logo, timezone & currency
+│   ├── business.tsx             # Tenant profile, logo, timezone, currency & Google Calendar 2-Way Sync card
+│   ├── google-calendar-sync-card.tsx # Google Calendar OAuth 2-Way Sync Add-On card mounted in Business Settings
 │   ├── modules.tsx              # Modular App Store & tier quota management
 │   ├── plugins.tsx              # Third-party extensions
 │   └── webhooks.tsx             # Outbound webhook registrations
@@ -61,7 +62,7 @@ frontend/src/pages/admin/
 ├── bookings.tsx                 # Bookings tabular list with inline admin status selector (PATCH /api/bookings/{id}/admin-status) & Arrived/Completed Total, Net & 40% Net summary bar
 ├── dashboard.tsx                # Configurable operational dashboard with customizable cards and deep module linking
 ├── daily-tally.tsx              # Daily Tally view (/admin/daily-tally) showing arrived bookings with Arrived time, Net, Extras, Gross, 40% Net & fixed bottom totals footer
-├── calendar.tsx                 # Full interactive agenda & timeline calendar with admin status selector, 1-tap SMS/Arrival shortcuts & inline Extras amount editor
+├── calendar.tsx                 # Full interactive agenda & timeline calendar with admin status selector (unwrapping BookingResponse envelope), external read-only "Google Calendar Busy" overlay, 1-tap SMS/Arrival shortcuts & inline Extras amount editor
 ├── clients.tsx                  # Client CRM, contact details & appointment notes
 ├── media.tsx                    # Media asset gallery & file uploader
 ├── plan-billing.tsx             # Tenant subscription plan, quota usage & billing portal page
@@ -86,6 +87,7 @@ frontend/src/pages/admin/
 - **Relationship Suite & Module-Aware Matrix ([`frontend/src/pages/admin/relationships-matrix.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships-matrix.tsx), [`relationships.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships.tsx), [`relationships-tree.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/relationships-tree.tsx))**: Anchored under Operations in the main navigation. Fully functional in both single-provider and multi-provider modes. Automatically adapts to active tenant modules via `useTenantModules()`—cleanly hiding columns and tabs for disabled modules (such as Add-ons or Products) while keeping Services, Categories, and Locations completely operational, with an on-demand toggle to inspect inactive columns.
 - **Tenant Modules Context ([`frontend/src/context/tenant-modules-context.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/context/tenant-modules-context.tsx))**: Exposes `modulesData`, `enabledModules`, and API actions `toggleModule()` and `updateTier()`. Manages the optimistic UI updates and validation guards.
 - **Modular App Store ([`frontend/src/pages/admin/settings/modules.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/settings/modules.tsx))**: Visual marketplace allowing tenant admins to enable or disable add-on capabilities (e.g., Resident Agent, Advanced Finance, Cal.com Scheduling). Enforces tier limits with an upgrade modal when add-on quotas are exceeded.
+- **Google Calendar OAuth 2-Way Sync & Busy Overlay ([`google-calendar-sync-card.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/settings/google-calendar-sync-card.tsx), [`calendar.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/pages/admin/calendar.tsx))**: Business Settings mounts `GoogleCalendarSyncCard` for OAuth connection, target calendar selection, sync toggle, manual sync, and disconnect. `calendar.tsx` fetches external busy blocks for the visible month window (±7 days) and renders non-draggable, hatched read-only `"Google Calendar Busy"` overlays across Month, Work Week, Week, and Day views.
 - **Responsive Layout Shell ([`frontend/src/layouts/admin-layout.tsx`](file:///F:/Projects/fastapi_bookings/frontend/src/layouts/admin-layout.tsx))**: Houses the collapsible `AppSidebar`, mobile topbar (`app-header.tsx` with plain-English **App Guide** modal via `user-guide-modal.tsx`), tenant switch indicator, user profile dropdown, `<BusinessAssistantProvider>` + `<FieldPointerOverlay />` (single global assistant without duplicate `AgentSidebar`/`GhostCursor`), `<GlobalOperationalAlarm />`, and child page routing outlet.
 
 ---
@@ -101,7 +103,8 @@ The admin views depend on:
 - `GET /api/admin/tenant/modules`: Retrieves tenant tier (`starter`, `growth`, `pro`, `enterprise`, `unlimited`), quota metrics (`addon_quota`, `used_addons`), and array of registered modules.
 - `POST /api/admin/tenant/modules/{key}/toggle`: Enables or disables a specific modular capability.
 - `POST /api/admin/tenant/modules/tier`: Upgrades or modifies tenant plan entitlements.
-- `GET /api/admin/bookings`, `GET /api/admin/clients`, `GET /api/admin/catalog/*`: Core business resource feeds.
+- `GET /api/admin/bookings`, `PATCH /api/bookings/{id}/admin-status`, `GET /api/admin/clients`, `GET /api/admin/catalog/*`: Core business resource feeds and booking status mutations.
+- `GET/POST/PUT/DELETE /api/admin/integrations/google-calendar/*` (`status`, `calendars`, `connect`, `settings`, `sync-now`, `disconnect`, `busy-blocks`): Google Calendar OAuth 2-Way Sync configuration and read-only busy block feed.
 
 ---
 
@@ -134,6 +137,11 @@ When a practitioner logs in who lacks full administrative rights (`isProvider = 
 - **Relational Funnel Locks**: Pre-selecting a location, staff member, or service auto-locks that step and causes incoming clients on that public URL to bypass selection steps directly into slot scheduling.
 - **Widget Distribution**: Forms can be copied as 1-click shareable public links (`/book/{slug}`), embedded responsive iframes, or modal button scripts.
 
+### 4. Google Calendar 2-Way Sync, External Busy Overlay & BookingResponse Unwrap
+- **OAuth Add-On Management (`settings/google-calendar-sync-card.tsx`)**: Mounted inside `settings/business.tsx`, handles OAuth redirect query params (`?gcal=connected|error&reason=...`), fails closed when backend OAuth credentials (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`) are missing, and manages target calendar selection, `sync_enabled` toggling, manual `Sync Now`, and disconnection.
+- **External `"Google Calendar Busy"` Calendar Overlay (`calendar.tsx`)**: `loadBusyBlocks()` queries `GET /api/admin/integrations/google-calendar/busy-blocks?start=...&end=...` for the active month ±7 days whenever the active month/year changes, surfacing a toast error on failure instead of failing silently. Both `MonthGrid` and `TimeGrid` filter busy blocks by `filterProvider` (when `provider_id` is set) and render them as read-only, non-draggable hatched overlays (`GCal Busy` / `Google Calendar Busy`) with a read-only info toast on click.
+- **`BookingResponse` Envelope Unwrap (`calendar.tsx`)**: `handleUpdateAdminStatus()` unwraps the `BookingResponse` envelope (`res && "data" in res && res.data ? res.data : res`) returned by `PATCH /api/bookings/{id}/admin-status` so `status`, `arrived`, and `arrived_at` update accurately in the selected booking modal without losing envelope fields.
+
 ---
 
 ## Data Safety, Multi-Tenancy & PII Isolation
@@ -157,6 +165,7 @@ To verify admin modules:
 ```bash
 # Typecheck admin pages and build bundle
 cd frontend
+npx tsc -p tsconfig.app.json --noEmit
 npm run build
 
 # Lint admin TypeScript files

@@ -160,6 +160,7 @@ from .api.routers import (
     short_links,
     mobile_app,
     operational_settings,
+    google_calendar,
 )
 from .services.business_assistant.gpt_live.router import router as gpt_live_router
 from .api.routers.voice import router as voice_router
@@ -205,6 +206,8 @@ async def app_lifespan(app: FastAPI):
     curator_worker_task = None
     arrival_alert_stop_event = None
     arrival_alert_worker_task = None
+    gcal_sync_stop_event = None
+    gcal_sync_worker_task = None
 
     if not os.getenv("PYTEST_CURRENT_TEST"):
         try:
@@ -246,6 +249,22 @@ async def app_lifespan(app: FastAPI):
                 logging.getLogger(__name__).info("Curator background worker task started")
             except Exception as exc:
                 logging.getLogger(__name__).warning("Failed starting curator worker: %s", exc)
+
+        if settings.GOOGLE_CALENDAR_SYNC_WORKER_ENABLED:
+            try:
+                from .services.calendar.google_calendar_service import (
+                    start_google_calendar_sync_worker_loop,
+                )
+                gcal_sync_stop_event = asyncio.Event()
+                gcal_sync_worker_task = asyncio.create_task(
+                    start_google_calendar_sync_worker_loop(
+                        interval_seconds=300.0,
+                        stop_event=gcal_sync_stop_event,
+                    )
+                )
+                logging.getLogger(__name__).info("Google Calendar background sync worker task started")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Failed starting Google Calendar sync worker: %s", exc)
 
     # Codex Control Centre initialization and startup sweep
     try:
@@ -302,6 +321,13 @@ async def app_lifespan(app: FastAPI):
             await asyncio.wait_for(curator_worker_task, timeout=5.0)
         except Exception as exc:
             logging.getLogger(__name__).warning("Curator worker shutdown error: %s", exc)
+
+    if gcal_sync_stop_event and gcal_sync_worker_task:
+        try:
+            gcal_sync_stop_event.set()
+            await asyncio.wait_for(gcal_sync_worker_task, timeout=5.0)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Google Calendar sync worker shutdown error: %s", exc)
 
     try:
         from .services.resident_agent import sentinel_scheduler
@@ -614,6 +640,7 @@ app.include_router(web_push.router, prefix="/api/admin/push")
 app.include_router(sms_webhooks.router, prefix="/api")
 app.include_router(website.router)
 app.include_router(calcom.router)
+app.include_router(google_calendar.router)
 app.include_router(tenant_modules.router)
 app.include_router(client_portal.router)
 app.include_router(resident_agent.router)

@@ -7,7 +7,7 @@ point and follows an atomic first-confirmed-submission-wins model.
 """
 
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,9 @@ from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.arrival_event_broker import arrival_event_broker
+from ...services.calendar.google_calendar_service import (
+    run_booking_google_calendar_sync_in_background,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,7 @@ router = APIRouter(prefix="/api/public", tags=["public-bookings"])
 @router.post("/bookings", response_model=BookingResponse)
 def create_public_booking(
     booking_in: BookingCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     tenant: Tenant = Depends(get_public_tenant),
 ) -> dict:
@@ -347,6 +351,12 @@ def create_public_booking(
         tenant.id,
         "calendar_refresh",
         {"booking_id": booking.id},
+    )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "upsert",
     )
     return {"ok": True, "data": booking}
 

@@ -359,6 +359,42 @@ def compute_availability(
                 .all()
             )
 
+            # Merge active inbound Google Calendar busy blocks (stored in UTC)
+            from ..models.google_calendar import (
+                GoogleCalendarBusyBlock,
+                GoogleCalendarConnection,
+            )
+
+            working_start_utc = (
+                working_start.replace(tzinfo=timezone.utc)
+                if working_start.tzinfo is None
+                else working_start.astimezone(timezone.utc)
+            )
+            working_end_utc = (
+                working_end.replace(tzinfo=timezone.utc)
+                if working_end.tzinfo is None
+                else working_end.astimezone(timezone.utc)
+            )
+            gcal_busy_blocks = (
+                db.query(GoogleCalendarBusyBlock)
+                .join(
+                    GoogleCalendarConnection,
+                    GoogleCalendarBusyBlock.connection_id == GoogleCalendarConnection.id,
+                )
+                .filter(
+                    GoogleCalendarBusyBlock.tenant_id == prov.tenant_id,
+                    GoogleCalendarConnection.tenant_id == prov.tenant_id,
+                    GoogleCalendarConnection.sync_enabled.is_(True),
+                    (GoogleCalendarBusyBlock.provider_id == prov.id)
+                    | (GoogleCalendarBusyBlock.provider_id.is_(None)),
+                    GoogleCalendarBusyBlock.end_time > working_start_utc,
+                    GoogleCalendarBusyBlock.start_time < working_end_utc,
+                )
+                .all()
+            )
+            if gcal_busy_blocks:
+                provider_blocked = list(provider_blocked) + list(gcal_busy_blocks)
+
             if location is not None:
                 res_cond = (
                     (ReservedTime.provider_id.is_(None) & ReservedTime.location_id.is_(None))

@@ -88,7 +88,19 @@ class Settings(BaseSettings):
     )
     GOOGLE_CLIENT_ID: Optional[str] = Field(
         None,
-        description="Google OAuth2 Client ID for SSO",
+        description="Google OAuth2 Client ID for SSO and Google Calendar 2-way sync",
+    )
+    GOOGLE_CLIENT_SECRET: Optional[str] = Field(
+        None,
+        description="Google OAuth2 Client Secret for Google Calendar 2-way sync",
+    )
+    GOOGLE_CALENDAR_REDIRECT_URI: Optional[str] = Field(
+        None,
+        description="Explicit OAuth2 redirect URI for Google Calendar callback (defaults to {PUBLIC_BASE_URL}/api/integrations/google-calendar/callback)",
+    )
+    GOOGLE_CALENDAR_SYNC_WORKER_ENABLED: bool = Field(
+        True,
+        description="Enable periodic 5-minute background Google Calendar inbound sync worker in FastAPI lifespan",
     )
 
     # Logto Identity Configuration (WP1)

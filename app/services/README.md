@@ -25,7 +25,7 @@ This module contains the core business logic and external service integrations f
 - `website_initial_draft.py`: Deterministic initial public website starter draft assembler (`ensure_initial_website_draft`) built strictly from authoritative tenant records with zero hallucinated copy.
 
 ### Domain Subpackages (`app/services/*/`)
-- `assistant/`, `auth/`, `booking/`, `business_assistant/`, `channel/`, `curation/`, `gateway/`, `identity/`, `knowledge/`, `localization/`, `platform_billing/`, `resident_agent/`, `routing/`, `scheduling/`, `sms/`.
+- `assistant/`, `auth/`, `booking/`, `business_assistant/`, `calendar/` (per-tenant Google Calendar OAuth 2-way sync), `channel/`, `curation/`, `gateway/`, `identity/`, `knowledge/`, `localization/`, `platform_billing/`, `resident_agent/`, `routing/`, `scheduling/`, `sms/`.
 - Configuration for all services leverages `app/core/config.py` for API tokens, base URLs, and integration parameters.
 
 ## Core Workflows & Contracts

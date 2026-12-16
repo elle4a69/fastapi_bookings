@@ -45,6 +45,7 @@ Key environment variables in `.env`:
 - `ARRIVAL_WEBRTC_ICE_SERVERS_JSON`: Optional JSON array of `RTCIceServer` entries for anonymized Arrival v2 audio calls.
 - `APPOINTMENT_WORKFLOW_WORKER_ENABLED`, `APPOINTMENT_WORKFLOW_INTERVAL_SECONDS`: Opt-in (`false` default) background worker toggle and polling interval (default `60.0`s) for autonomous appointment monitoring workflows.
 - `ANDROID_APP_VERSION_CODE`, `ANDROID_APP_VERSION_NAME`, `ANDROID_APP_DOWNLOAD_URL`, `ANDROID_APP_RELEASE_NOTES`, `ANDROID_APP_SHA256`: Configurable Android companion APK OTA update metadata served by `GET /api/user/app-config` and `GET /api/mobile/app-config` (defaults: `1`, `"1.0.0"`, `""`, `""`, `""`).
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALENDAR_REDIRECT_URI`, `GOOGLE_CALENDAR_SYNC_WORKER_ENABLED`: Per-tenant Google Calendar OAuth 2.0 2-way sync credentials, optional explicit callback URI (connect/calendars/sync-now routes fail closed with HTTP `503` when client credentials are unset), and background 5-minute inbound sync worker loop toggle (`true` default in `app/main.py` lifespan).
 
 ---
 

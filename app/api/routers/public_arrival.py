@@ -7,7 +7,7 @@ import logging
 import mimetypes
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -501,6 +501,7 @@ async def get_public_arrival_slots(
 async def post_public_arrival_reschedule(
     request: Request,
     payload: PublicArrivalRescheduleRequest,
+    background_tasks: BackgroundTasks,
     x_arrival_token: Optional[str] = Header(default=None, alias="X-Arrival-Token"),
     db: Session = Depends(get_db),
 ) -> PublicArrivalRescheduleResponse:
@@ -628,6 +629,16 @@ async def post_public_arrival_reschedule(
         "calendar_refresh",
         {"booking_id": updated_booking.id},
     )
+    from ...services.calendar.google_calendar_service import (
+        run_booking_google_calendar_sync_in_background,
+    )
+
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        updated_booking.id,
+        updated_booking.tenant_id,
+        "upsert",
+    )
     return PublicArrivalRescheduleResponse(
         status="rescheduled",
         booking_start_time=updated_booking.start_time,
@@ -644,6 +655,7 @@ async def post_public_arrival_reschedule(
 @limiter.limit("60/minute")
 async def post_public_arrival_cancel(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_arrival_token: Optional[str] = Header(default=None, alias="X-Arrival-Token"),
     db: Session = Depends(get_db),
 ) -> PublicArrivalCancelResponse:
@@ -722,6 +734,16 @@ async def post_public_arrival_cancel(
         booking.tenant_id,
         "calendar_refresh",
         {"booking_id": booking.id},
+    )
+    from ...services.calendar.google_calendar_service import (
+        run_booking_google_calendar_sync_in_background,
+    )
+
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "delete",
     )
     return PublicArrivalCancelResponse(status="cancelled", cancelled_at=now)
 

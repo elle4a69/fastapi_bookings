@@ -16,7 +16,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Platform Billing & Subscription Projections**: `BillingAccount` (tenant to Flexprice customer ID mapping, no payment credentials), `SubscriptionProjection` (out-of-order resilient projection of external subscription state), `EntitlementSnapshot` (active tenant feature limits and quotas), `ProviderEventInbox` (verified SHA-256 digested incoming provider events), `UsageEventOutbox` (idempotent metered consumption queue).
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
-- **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `AppointmentAssistantMessage`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
+- **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `AppointmentAssistantMessage`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`, `GoogleCalendarConnection`, `GoogleCalendarEventLink`, `GoogleCalendarBusyBlock`.
 - **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`, `TenantOperationalSettings`, `AiPhotoAsset`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `KnowledgeFile` (tenant/provider UTF-8 text assets, max 2 MiB), `KnowledgeAuditIssue` (11-check integrity audit findings with optimistic `record_revisions_json`), `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
@@ -51,6 +51,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── external_identity.py      # ExternalIdentityLink, ExternalOrganizationLink, IdentityOutboxEvent (WP1 Logto)
 ├── gdpr_consent.py           # GdprConsent compatibility export module
 ├── general_systems.py        # PluginState, GdprConsent (plugin toggles and GDPR consent logs)
+├── google_calendar.py        # GoogleCalendarConnection (domain-separated Fernet tokens, sync_token, sync_locked_until), GoogleCalendarEventLink, GoogleCalendarBusyBlock (UTC, zero PII)
 ├── invitation.py             # TenantInvitation (single-use cryptographic tokens, roles, status lifecycle)
 ├── learning_event.py         # LearningEvent (human-in-the-loop learning signals & worker leasing)
 ├── location.py               # Location, LocationProvider, LocationService, LocationCategory, LocationProduct
@@ -116,7 +117,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `f2c3d4e5a602` (`f2c3d4e5a602_batch_d1_settings_photos_vars_qa.py`, chained off `e1b2c3d4f501`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `g3d4e5f6a703` (`g3d4e5f6a703_add_google_calendar_sync_tables.py`, chained off `f2c3d4e5a602`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

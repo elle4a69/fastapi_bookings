@@ -2,7 +2,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -21,6 +21,9 @@ from ...models.sms_conversation import SmsConversation
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.arrival_event_broker import arrival_event_broker
 from ...services.sms.arrival_service import session_ids_with_customer_messages
+from ...services.calendar.google_calendar_service import (
+    run_booking_google_calendar_sync_in_background,
+)
 from ...schemas.booking import (
     Booking,
     BookingAdminStatusUpdate,
@@ -191,6 +194,7 @@ def list_bookings(
 @router.post("/bookings", response_model=BookingResponse, tags=["bookings"])
 def create_booking(
     booking_in: BookingCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_admin),
 ) -> dict:
@@ -431,6 +435,12 @@ def create_booking(
         "calendar_refresh",
         {"booking_id": booking.id},
     )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "upsert",
+    )
     return {"ok": True, "data": booking}
 
 
@@ -450,6 +460,7 @@ def get_booking(booking_id: DatabaseId, db: Session = Depends(get_db), current_u
 def update_booking(
     booking_id: DatabaseId,
     booking_in: BookingUpdate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_staff),
 ) -> dict:
@@ -605,6 +616,17 @@ def update_booking(
         "calendar_refresh",
         {"booking_id": booking.id},
     )
+    gcal_action = (
+        "delete"
+        if booking.status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW)
+        else "upsert"
+    )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        gcal_action,
+    )
     return {"ok": True, "data": _enrich_booking(db, current_user.tenant_id, booking)}
 
 
@@ -612,6 +634,7 @@ def update_booking(
 def update_booking_admin_status(
     booking_id: DatabaseId,
     payload: BookingAdminStatusUpdate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_admin),
 ) -> dict:
@@ -723,12 +746,24 @@ def update_booking_admin_status(
         "calendar_refresh",
         {"booking_id": booking.id},
     )
+    gcal_action = (
+        "delete"
+        if booking.status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW)
+        else "upsert"
+    )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        gcal_action,
+    )
     return {"ok": True, "data": _enrich_booking(db, current_user.tenant_id, booking)}
 
 
 @router.post("/bookings/{booking_id}/confirm", response_model=BookingResponse, tags=["bookings"])
 def confirm_booking(
     booking_id: DatabaseId,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_staff),
 ) -> dict:
@@ -764,6 +799,12 @@ def confirm_booking(
         booking.tenant_id,
         "calendar_refresh",
         {"booking_id": booking.id},
+    )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "upsert",
     )
     return {"ok": True, "data": booking}
 
@@ -803,6 +844,7 @@ def start_booking(
 @router.patch("/bookings/{booking_id}/cancel", response_model=BookingResponse, tags=["bookings"])
 def cancel_booking(
     booking_id: DatabaseId,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_staff),
 ) -> dict:
@@ -840,6 +882,12 @@ def cancel_booking(
         booking.tenant_id,
         "calendar_refresh",
         {"booking_id": booking.id},
+    )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "delete",
     )
     return {"ok": True, "data": booking}
 
@@ -879,6 +927,7 @@ def complete_booking(
 @router.post("/bookings/{booking_id}/noshow", response_model=BookingResponse, tags=["bookings"])
 def noshow_booking(
     booking_id: DatabaseId,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_staff),
 ) -> dict:
@@ -905,6 +954,12 @@ def noshow_booking(
     create_outbox_event(db, "booking.no_show", payload, tenant_id=booking.tenant_id)
     db.commit()
     db.refresh(booking)
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "delete",
+    )
     return {"ok": True, "data": booking}
 
 
@@ -912,6 +967,7 @@ def noshow_booking(
 def reschedule_booking(
     booking_id: DatabaseId,
     reschedule_in: BookingReschedule,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_admin),
 ) -> dict:
@@ -1000,5 +1056,11 @@ def reschedule_booking(
         booking.tenant_id,
         "calendar_refresh",
         {"booking_id": booking.id},
+    )
+    background_tasks.add_task(
+        run_booking_google_calendar_sync_in_background,
+        booking.id,
+        booking.tenant_id,
+        "upsert",
     )
     return {"ok": True, "data": booking}

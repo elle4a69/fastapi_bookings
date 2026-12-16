@@ -947,8 +947,10 @@ def confirm_sms_booking_proposal(
         {"booking_id": booking.id},
     )
     from ..sms.booking_notification_service import enqueue_booking_confirmation_sms
+    from ..calendar.google_calendar_service import safe_sync_booking_to_google_calendar
 
     confirmation_sms_result = enqueue_booking_confirmation_sms(db, booking)
+    safe_sync_booking_to_google_calendar(db, booking, action="upsert")
     return {
         "success": True,
         "idempotent_replay": False,

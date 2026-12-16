@@ -95,13 +95,14 @@ alembic/
   - `z1a2b3c4d5e6_add_onboarding_workflow_tables.py`
   - `a1b2c3d4e5f7_add_business_assistant_diagnostics.py`
   - `10251fbf7103_create_support_ticket_tables.py` *(branch ancestor reconciled by merge revision `14ce58b60482`)*
-- **Platform Governance, Logto Identity & Flexprice Billing (WP0–WP3, 6 revisions)**:
+- **Platform Governance, Logto Identity, Flexprice Billing & Google Calendar Sync (WP0–WP3, Batch D3)**:
   - `d4b8f2a6c901_add_platform_owner_authority.py` *(parent: `10251fbf7103`; idempotent `users.is_platform_owner` + `ix_users_platform_owner_active`)*
   - `a2b3c4d5e6f8_wp0_platform_ownership_and_tenant_lifecycle.py` *(parent: `10251fbf7103`)*
   - `b3c4d5e6f7a9_wp1_logto_identity_foundation.py`
   - `c4d5e6f7a8b9_wp2_flexprice_billing_and_projections.py`
   - `d5e6f7a8b9c0_wp3_entitlement_grants_and_metering.py` *(parent: `c4d5e6f7a8b9`)*
-  - `14ce58b60482_merge_platform_owner_and_wp3_heads.py` *(Single unified `head` merging `d4b8f2a6c901` and `d5e6f7a8b9c0`)*
+  - `14ce58b60482_merge_platform_owner_and_wp3_heads.py` *(Merges `d4b8f2a6c901` and `d5e6f7a8b9c0`)*
+  - `g3d4e5f6a703_add_google_calendar_sync_tables.py` *(Current single `head`, chained off `f2c3d4e5a602`; creates `google_calendar_connections`, `google_calendar_event_links`, and `google_calendar_busy_blocks` with multi-tenant indexes, unique constraints, and `sync_locked_until` lease column)*
 
 ### Empty Database Bootstrap Pattern (`alembic/env.py:59-72`):
 Because the repository adopted Alembic after initial core domain tables were already created in legacy FastBook, the oldest revision (`872af49ef6c4`) is an incremental delta rather than a zero-baseline script. To allow clean local and CI environments to bootstrap reliably:
