@@ -169,6 +169,31 @@ class TenantOperationalSettings(Base):
         Boolean, nullable=False, default=False, server_default=text("false")
     )
 
+    # Batch D1: User Assistant AI, Audio Quiet Rules, Booking Notice, Avatars, Daily Note, Variables & Q&A
+    user_assistant_ai_enabled = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_only_during_scheduled_hours = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    audio_notify_before_shift_minutes = Column(
+        Integer, nullable=False, default=30, server_default=text("30")
+    )
+    mute_audio_during_active_booking = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    min_booking_notice_minutes = Column(
+        Integer, nullable=False, default=30, server_default=text("30")
+    )
+    show_message_avatars = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    daily_agent_note = Column(Text, nullable=True)
+    daily_agent_note_expires_at = Column(DateTime(timezone=True), nullable=True)
+    daily_agent_note_updated_at = Column(DateTime(timezone=True), nullable=True)
+    custom_variables_json = Column(JSON, nullable=True)
+    custom_qa_rules_json = Column(JSON, nullable=True)
+
     # Monotonic config version for SSE config_updated invalidation
     config_version = Column(
         Integer, nullable=False, default=1, server_default=text("1")
@@ -185,4 +210,45 @@ class TenantOperationalSettings(Base):
         return (
             f"<TenantOperationalSettings id={self.id} tenant_id={self.tenant_id} "
             f"config_version={self.config_version}>"
+        )
+
+
+class AiPhotoAsset(Base):
+    """Tenant-scoped AI Photo Gallery asset for approved MMS sharing."""
+
+    __tablename__ = "ai_photo_assets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    provider_id = Column(
+        Integer,
+        ForeignKey("providers.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    filename = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    file_path = Column(String(255), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    label = Column(String(120), nullable=False, default="", server_default=text("''"))
+    ok_to_share = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+    tenant = relationship("Tenant")
+    provider = relationship("Provider")
+
+    def __repr__(self) -> str:
+        return (
+            f"<AiPhotoAsset id={self.id} tenant_id={self.tenant_id} "
+            f"ok_to_share={self.ok_to_share} label={self.label!r}>"
         )

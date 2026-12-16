@@ -623,6 +623,12 @@ def generate_bootcamp_tori_reply(
         "",
     )
 
+    from .outbound_service import evaluate_anti_banter_windup
+
+    windup_reply = evaluate_anti_banter_windup(history, latest, threshold_turns=5)
+    if windup_reply is not None:
+        return windup_reply, None
+
     resolved_tenant_id = tenant_id or (settings_data or {}).get("tenant_id")
     resolved_provider_id = provider_id or (settings_data or {}).get("provider_id")
     resolved_db = db or (settings_data or {}).get("db")

@@ -438,12 +438,18 @@ def detect_mms_image_type(data: bytes) -> Optional[Tuple[str, str]]:
     return None
 
 
-def validate_and_save_mms_image(data: bytes) -> dict[str, Any]:
-    """Validate MMS image size (<=5MB) and magic bytes, persist under UUID filename."""
+def validate_and_save_mms_image(
+    data: bytes,
+    *,
+    max_bytes: Optional[int] = None,
+) -> dict[str, Any]:
+    """Validate MMS image size (<=max_bytes, default 5MB) and magic bytes, persist under UUID filename."""
+    limit = int(max_bytes) if max_bytes is not None else MMS_MAX_BYTES
     if not data:
         raise ValueError("MMS image file is empty.")
-    if len(data) > MMS_MAX_BYTES:
-        raise OverflowError("MMS image must be no larger than 5 MB.")
+    if len(data) > limit:
+        mb_label = f"{limit / (1024 * 1024):.1f}".rstrip("0").rstrip(".")
+        raise OverflowError(f"MMS image must be no larger than {mb_label} MB.")
     detected = detect_mms_image_type(data)
     if detected is None:
         raise ValueError("Unsupported MMS image format. Only JPEG, PNG, and WebP images are allowed.")

@@ -39,6 +39,7 @@ ALLOWED_READ_ONLY_TOOL_NAMES = {
 MUTATING_TOOL_NAMES = {
     "propose_booking",
     "signal_customer_arrival",
+    "send_ai_photos",
 }
 
 AVAILABILITY_EVIDENCE_TOOL_NAMES = frozenset(
@@ -166,6 +167,7 @@ def check_availability_tool(
                 service_id=service.id,
                 service_mode=service_mode,
                 service_address=destination_address,
+                enforce_min_notice=True,
             )
             formatted_slots = [
                 {
@@ -562,6 +564,7 @@ def _slots_for_local_date(
         service_id=service.id,
         service_mode=service_mode,
         service_address=destination_address,
+        enforce_min_notice=True,
     )
     return [_format_local_slot(s, service, tz) for s in raw_slots]
 
@@ -1061,6 +1064,166 @@ def propose_booking_tool(
 # Tool Execution Engine with Scoping Guardrails
 # ===========================================================================
 
+def send_ai_photos_tool(
+    context: RuntimeContext,
+    photo_ids: Optional[List[int]] = None,
+    max_photos: int = 1,
+    caption: Optional[str] = None,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Send approved (ok_to_share=True) AI Photo Gallery images as MMS on the active SMS conversation."""
+    if db is None:
+        return {"error": "Database session required for sending photos.", "success": False}
+    if context.get_flag("is_simulation", False):
+        return {"error": "Photo sending is disabled in simulation mode.", "success": False}
+    if context.channel_type != "sms" or context.conversation_id is None:
+        return {
+            "error": "send_ai_photos is only permitted for live SMS conversations.",
+            "success": False,
+        }
+
+    from sqlalchemy import or_
+    from ...models.operational_settings import AiPhotoAsset, TenantOperationalSettings
+    from ...models.sms_account import SmsAccount
+    from ...models.sms_conversation import SmsConversation
+    from ..sms.operations_service import resolve_mms_media_path
+    from ..sms.outbound_service import enqueue_outbound_message_transactional
+
+    try:
+        conv_id = int(context.conversation_id)
+    except (TypeError, ValueError):
+        return {"error": "Invalid conversation_id.", "success": False}
+
+    conv = (
+        db.query(SmsConversation)
+        .filter(
+            SmsConversation.id == conv_id,
+            SmsConversation.tenant_id == context.tenant_id,
+        )
+        .first()
+    )
+    if conv is None:
+        return {"error": "SMS conversation not found in active tenant.", "success": False}
+
+    sms_account = (
+        db.query(SmsAccount)
+        .filter(
+            SmsAccount.id == conv.sms_account_id,
+            SmsAccount.tenant_id == context.tenant_id,
+        )
+        .first()
+        if conv.sms_account_id
+        else None
+    )
+
+    try:
+        limit_n = max(1, min(3, int(max_photos or 1)))
+    except (TypeError, ValueError):
+        limit_n = 1
+
+    query = db.query(AiPhotoAsset).filter(
+        AiPhotoAsset.tenant_id == context.tenant_id,
+        AiPhotoAsset.ok_to_share.is_(True),
+    )
+    if context.provider_id is not None:
+        query = query.filter(
+            or_(
+                AiPhotoAsset.provider_id == context.provider_id,
+                AiPhotoAsset.provider_id.is_(None),
+            )
+        )
+    if photo_ids:
+        clean_ids: List[int] = []
+        for raw_id in photo_ids:
+            try:
+                clean_ids.append(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+        if clean_ids:
+            query = query.filter(AiPhotoAsset.id.in_(clean_ids))
+
+    candidates = (
+        query.order_by(AiPhotoAsset.created_at.desc(), AiPhotoAsset.id.desc())
+        .limit(limit_n)
+        .all()
+    )
+    if not candidates:
+        return {
+            "success": False,
+            "error": "No shareable photos are approved in the gallery.",
+        }
+
+    selected: List[AiPhotoAsset] = []
+    attachments: List[Dict[str, str]] = []
+    for asset in candidates:
+        try:
+            resolved = resolve_mms_media_path(asset.file_path)
+            if not resolved.is_file():
+                continue
+        except ValueError:
+            continue
+        selected.append(asset)
+        attachments.append(
+            {
+                "media_rel_path": asset.file_path,
+                "content_type": asset.content_type,
+                "filename": asset.filename,
+            }
+        )
+
+    if not attachments:
+        return {
+            "success": False,
+            "error": "No valid shareable photo files are available.",
+        }
+
+    op_cfg = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == context.tenant_id)
+        .first()
+    )
+    training_mode = bool(op_cfg and op_cfg.training_mode_enabled)
+    is_autopilot = (
+        sms_account is not None
+        and getattr(sms_account, "ai_mode", "draft") == "autopilot"
+        and not training_mode
+        and bool(sms_account.is_enabled)
+        and not bool(getattr(conv, "is_blocked", False))
+    )
+    outbound_status = "queued" if is_autopilot else "draft"
+
+    # Use a distinct customer_turn_ref (or None) so the AI's text reply for this turn is NOT deduplicated.
+    base_turn_ref = context.get_flag("customer_turn_ref", None)
+    photo_turn_ref = f"{base_turn_ref}:photos" if base_turn_ref else None
+
+    clean_caption = str(caption or "").strip()[:500]
+    try:
+        msg = enqueue_outbound_message_transactional(
+            db,
+            account=sms_account,
+            conversation=conv,
+            body=clean_caption,
+            author_type="ai",
+            status=outbound_status,
+            customer_turn_ref=photo_turn_ref,
+            ai_metadata={
+                "attachments": attachments,
+                "source_tool": "send_ai_photos",
+                "photo_ids": [p.id for p in selected],
+            },
+        )
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+
+    return {
+        "success": True,
+        "sent_count": len(selected),
+        "photo_ids": [p.id for p in selected],
+        "message_id": msg.id,
+        "status": msg.status,
+    }
+
+
 class AssistantToolEngine:
     """Execution engine that executes tool calls with server-enforced scoping."""
 
@@ -1082,6 +1245,7 @@ class AssistantToolEngine:
         if self._allow_booking_mutations:
             self._handlers["propose_booking"] = propose_booking_tool
             self._handlers["signal_customer_arrival"] = signal_customer_arrival_tool
+            self._handlers["send_ai_photos"] = send_ai_photos_tool
 
     def execute_tool(
         self,
@@ -1503,10 +1667,45 @@ PROPOSE_BOOKING_TOOL_DEFINITION: Dict[str, Any] = {
 }
 
 
+SEND_AI_PHOTOS_TOOL_DEFINITION: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "send_ai_photos",
+        "description": (
+            "Send one or more approved (ok_to_share=True) gallery photos to the customer via MMS "
+            "on this live SMS conversation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "photo_ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Optional specific gallery photo IDs to send.",
+                },
+                "max_photos": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3,
+                    "default": 1,
+                    "description": "Maximum number of approved photos to send (1 to 3).",
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "Optional short caption to accompany the MMS photos.",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+
 def get_assistant_tool_definitions(allow_booking_mutations: bool = False) -> List[Dict[str, Any]]:
     """Return OpenAI-compatible function calling schemas for the assistant tools."""
     defs = list(ASSISTANT_TOOL_DEFINITIONS)
     if allow_booking_mutations:
         defs.append(PROPOSE_BOOKING_TOOL_DEFINITION)
         defs.append(SIGNAL_CUSTOMER_ARRIVAL_TOOL_DEFINITION)
+        defs.append(SEND_AI_PHOTOS_TOOL_DEFINITION)
     return defs

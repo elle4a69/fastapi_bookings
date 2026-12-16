@@ -176,6 +176,7 @@ export interface AssistantThreadPanelProps {
   ) => Promise<void>;
   bookingUrl?: string | null;
   customerName?: string;
+  showMessageAvatars?: boolean;
   actionInFlight?: boolean;
   isGenerating?: boolean;
 }
@@ -215,6 +216,7 @@ export function AssistantThreadPanel({
   onSubmitCorrection,
   bookingUrl,
   customerName,
+  showMessageAvatars = true,
   actionInFlight = false,
   isGenerating = false,
 }: AssistantThreadPanelProps) {
@@ -741,69 +743,80 @@ export function AssistantThreadPanel({
                 return (
                   <div
                     key={msg.id}
-                    className="self-end max-w-[82%] rounded-2xl rounded-br-md bg-primary text-primary-foreground shadow-md shadow-primary/25 ring-1 ring-primary/30 px-3.5 py-2.5 text-[13px] relative transition-all"
+                    className="self-end flex items-end gap-2 max-w-[85%]"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-primary-foreground/90 mb-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="relative flex h-2 w-2">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary-foreground/60 opacity-75"></span>
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-primary-foreground"></span>
-                        </span>
-                        <Bot className="h-3.5 w-3.5 shrink-0" />
-                        <span>{msg.authorName || "Tori AI"}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0 text-[10.5px] font-normal">
-                        <span className="font-mono">{formatOccurredAt(msg.occurredAt)}</span>
-                        <span
-                          className={
-                            msg.status === "failed" || msg.status === "stalled"
-                              ? "font-semibold text-amber-200"
-                              : undefined
-                          }
-                        >
-                          · {formatOutboundStatusLabel(msg.status)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCorrectionTarget({ messageId: msg.id, text: msg.body || "" });
-                            setCorrectionReason("");
-                            setCorrectedWording(msg.body || "");
-                          }}
-                          title="Flag AI reply for correction"
-                          className="text-primary-foreground/80 hover:text-primary-foreground p-0.5 rounded cursor-pointer transition-colors"
-                        >
-                          <Flag className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-                    <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
-                    {msg.attachments?.map((att, idx) => (
-                      <AuthenticatedMmsImage
-                        key={`${msg.id}-att-${idx}`}
-                        mediaUrl={att.media_url}
-                        alt={att.filename || "MMS Photo"}
-                      />
-                    ))}
-                    {(msg.status === "failed" || msg.status === "stalled") && (
-                      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-black/20 px-2 py-1 text-[11px] text-amber-100">
-                        <span className="truncate">
-                          {msg.errorMessage ||
-                            (msg.status === "stalled"
-                              ? "Delivery stalled in Android gateway."
-                              : "Delivery failed.")}
-                        </span>
-                        {onRetryMessage && (
+                    <div className="rounded-2xl rounded-br-md bg-primary text-primary-foreground shadow-md shadow-primary/25 ring-1 ring-primary/30 px-3.5 py-2.5 text-[13px] relative transition-all min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-primary-foreground/90 mb-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="relative flex h-2 w-2">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary-foreground/60 opacity-75"></span>
+                            <span className="relative inline-flex rounded-full h-2 w-2 bg-primary-foreground"></span>
+                          </span>
+                          <Bot className="h-3.5 w-3.5 shrink-0" />
+                          <span>{msg.authorName || "Tori AI"}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0 text-[10.5px] font-normal">
+                          <span className="font-mono">{formatOccurredAt(msg.occurredAt)}</span>
+                          <span
+                            className={
+                              msg.status === "failed" || msg.status === "stalled"
+                                ? "font-semibold text-amber-200"
+                                : undefined
+                            }
+                          >
+                            · {formatOutboundStatusLabel(msg.status)}
+                          </span>
                           <button
                             type="button"
-                            disabled={actionInFlight}
-                            onClick={() => void onRetryMessage(msg.id)}
-                            className="inline-flex items-center gap-1 rounded bg-white/15 hover:bg-white/25 px-2 py-0.5 font-semibold text-white shrink-0 cursor-pointer disabled:opacity-50"
+                            onClick={() => {
+                              setCorrectionTarget({ messageId: msg.id, text: msg.body || "" });
+                              setCorrectionReason("");
+                              setCorrectedWording(msg.body || "");
+                            }}
+                            title="Flag AI reply for correction"
+                            className="text-primary-foreground/80 hover:text-primary-foreground p-0.5 rounded cursor-pointer transition-colors"
                           >
-                            <RotateCcw className="h-3 w-3" />
-                            Retry
+                            <Flag className="h-3 w-3" />
                           </button>
-                        )}
+                        </div>
+                      </div>
+                      <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
+                      {msg.attachments?.map((att, idx) => (
+                        <AuthenticatedMmsImage
+                          key={`${msg.id}-att-${idx}`}
+                          mediaUrl={att.media_url}
+                          alt={att.filename || "MMS Photo"}
+                        />
+                      ))}
+                      {(msg.status === "failed" || msg.status === "stalled") && (
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-black/20 px-2 py-1 text-[11px] text-amber-100">
+                          <span className="truncate">
+                            {msg.errorMessage ||
+                              (msg.status === "stalled"
+                                ? "Delivery stalled in Android gateway."
+                                : "Delivery failed.")}
+                          </span>
+                          {onRetryMessage && (
+                            <button
+                              type="button"
+                              disabled={actionInFlight}
+                              onClick={() => void onRetryMessage(msg.id)}
+                              className="inline-flex items-center gap-1 rounded bg-white/15 hover:bg-white/25 px-2 py-0.5 font-semibold text-white shrink-0 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {showMessageAvatars && (
+                      <div
+                        data-testid="thread-message-avatar"
+                        className="h-7 w-7 shrink-0 rounded-full bg-primary/15 border border-primary/30 text-primary flex items-center justify-center"
+                        aria-hidden="true"
+                      >
+                        <Bot className="h-3.5 w-3.5" />
                       </div>
                     )}
                   </div>
@@ -815,52 +828,63 @@ export function AssistantThreadPanel({
                 return (
                   <div
                     key={msg.id}
-                    className="self-end max-w-[82%] rounded-2xl rounded-br-md bg-slate-800 dark:bg-slate-800 text-white shadow-xs px-3.5 py-2.5 text-[13px] ring-1 ring-white/10"
+                    className="self-end flex items-end gap-2 max-w-[85%]"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-300 dark:text-slate-400 mb-1">
-                      <span className="font-semibold">{msg.authorName || "Staff"}</span>
-                      <div className="flex items-center gap-1 shrink-0 font-mono">
-                        <span>{formatOccurredAt(msg.occurredAt)}</span>
-                        <span
-                          className={
-                            msg.status === "failed"
-                              ? "text-red-300 font-semibold"
-                              : msg.status === "stalled"
-                                ? "text-amber-300 font-semibold"
-                                : undefined
-                          }
-                        >
-                          · {formatOutboundStatusLabel(msg.status)}
-                        </span>
-                      </div>
-                    </div>
-                    <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
-                    {msg.attachments?.map((att, idx) => (
-                      <AuthenticatedMmsImage
-                        key={`${msg.id}-att-${idx}`}
-                        mediaUrl={att.media_url}
-                        alt={att.filename || "MMS Photo"}
-                      />
-                    ))}
-                    {(msg.status === "failed" || msg.status === "stalled") && (
-                      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-red-950/60 border border-red-400/30 px-2 py-1 text-[11px] text-red-100">
-                        <span className="truncate">
-                          {msg.errorMessage ||
-                            (msg.status === "stalled"
-                              ? "Delivery stalled in Android gateway."
-                              : "Delivery failed.")}
-                        </span>
-                        {onRetryMessage && (
-                          <button
-                            type="button"
-                            disabled={actionInFlight}
-                            onClick={() => void onRetryMessage(msg.id)}
-                            className="inline-flex items-center gap-1 rounded bg-white/15 hover:bg-white/25 px-2 py-0.5 font-semibold text-white shrink-0 cursor-pointer disabled:opacity-50"
+                    <div className="rounded-2xl rounded-br-md bg-slate-800 dark:bg-slate-800 text-white shadow-xs px-3.5 py-2.5 text-[13px] ring-1 ring-white/10 min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-300 dark:text-slate-400 mb-1">
+                        <span className="font-semibold">{msg.authorName || "Staff"}</span>
+                        <div className="flex items-center gap-1 shrink-0 font-mono">
+                          <span>{formatOccurredAt(msg.occurredAt)}</span>
+                          <span
+                            className={
+                              msg.status === "failed"
+                                ? "text-red-300 font-semibold"
+                                : msg.status === "stalled"
+                                  ? "text-amber-300 font-semibold"
+                                  : undefined
+                            }
                           >
-                            <RotateCcw className="h-3 w-3" />
-                            Retry
-                          </button>
-                        )}
+                            · {formatOutboundStatusLabel(msg.status)}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
+                      {msg.attachments?.map((att, idx) => (
+                        <AuthenticatedMmsImage
+                          key={`${msg.id}-att-${idx}`}
+                          mediaUrl={att.media_url}
+                          alt={att.filename || "MMS Photo"}
+                        />
+                      ))}
+                      {(msg.status === "failed" || msg.status === "stalled") && (
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-red-950/60 border border-red-400/30 px-2 py-1 text-[11px] text-red-100">
+                          <span className="truncate">
+                            {msg.errorMessage ||
+                              (msg.status === "stalled"
+                                ? "Delivery stalled in Android gateway."
+                                : "Delivery failed.")}
+                          </span>
+                          {onRetryMessage && (
+                            <button
+                              type="button"
+                              disabled={actionInFlight}
+                              onClick={() => void onRetryMessage(msg.id)}
+                              className="inline-flex items-center gap-1 rounded bg-white/15 hover:bg-white/25 px-2 py-0.5 font-semibold text-white shrink-0 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {showMessageAvatars && (
+                      <div
+                        data-testid="thread-message-avatar"
+                        className="h-7 w-7 shrink-0 rounded-full bg-slate-700 text-white text-[10px] font-bold flex items-center justify-center"
+                        aria-hidden="true"
+                      >
+                        {(msg.authorName || "ST").slice(0, 2).toUpperCase()}
                       </div>
                     )}
                   </div>
@@ -868,20 +892,39 @@ export function AssistantThreadPanel({
               }
 
               // Customer Inbound SMS
+              const customerInitials = (msg.authorName || customerName || title || "C")
+                .trim()
+                .split(/\s+/)
+                .slice(0, 2)
+                .map((part) => part[0] || "")
+                .join("")
+                .toUpperCase() || "C";
+
               return (
                 <div
                   key={msg.id}
-                  className="self-start max-w-[82%] rounded-2xl rounded-bl-md bg-card/90 dark:bg-card/80 backdrop-blur-xs text-foreground border border-border/80 shadow-xs px-3.5 py-2.5 text-[13px] ring-1 ring-black/5 dark:ring-white/5"
+                  className="self-start flex items-end gap-2 max-w-[85%]"
                 >
-                  <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground mb-1">
-                    <span className="font-semibold uppercase tracking-wider text-muted-foreground/90">
-                      {msg.authorName || "Customer"}
-                    </span>
-                    <span className="font-mono text-[10px] shrink-0">
-                      {formatOccurredAt(msg.occurredAt)}
-                    </span>
+                  {showMessageAvatars && (
+                    <div
+                      data-testid="thread-message-avatar"
+                      className="h-7 w-7 shrink-0 rounded-full bg-gradient-to-tr from-indigo-500 to-violet-600 text-white text-[10px] font-bold flex items-center justify-center shadow-xs"
+                      aria-hidden="true"
+                    >
+                      {customerInitials}
+                    </div>
+                  )}
+                  <div className="rounded-2xl rounded-bl-md bg-card/90 dark:bg-card/80 backdrop-blur-xs text-foreground border border-border/80 shadow-xs px-3.5 py-2.5 text-[13px] ring-1 ring-black/5 dark:ring-white/5 min-w-0">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground mb-1">
+                      <span className="font-semibold uppercase tracking-wider text-muted-foreground/90">
+                        {msg.authorName || "Customer"}
+                      </span>
+                      <span className="font-mono text-[10px] shrink-0">
+                        {formatOccurredAt(msg.occurredAt)}
+                      </span>
+                    </div>
+                    <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
                   </div>
-                  <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
                 </div>
               );
             })

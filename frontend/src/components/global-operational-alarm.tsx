@@ -18,6 +18,7 @@ import {
   playDeferredArrivalChime,
   startBookingEndRingtone,
   startContinuousArrivalSiren,
+  startPiercingPiezoSqueal,
   stopIncomingAlarm,
   unlockVoiceRingtoneAudio,
 } from "@/lib/incoming-message-alarm";
@@ -34,6 +35,10 @@ interface ActiveOperationalAlert {
   allowAck: boolean;
   maxDurationMs: number | null;
   caseId: number | null;
+  tone: string | null;
+  audioSuppressed: boolean;
+  audioSuppressReason: string | null;
+  forceMaxAlarmVolume: boolean;
 }
 
 function parseOptionalInt(value: unknown): number | null {
@@ -64,7 +69,9 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
       ? "/admin/sms-assistant"
       : category === "appointment_workflow"
         ? "/admin/sms-assistant?tab=workflows"
-        : "/admin/sms-assistant?tab=arrivals";
+        : category === "manual_user_alarm"
+          ? "/admin/sms-assistant?tab=settings"
+          : "/admin/sms-assistant?tab=arrivals";
   const deepLinkPath = rawDeepLink.startsWith("/") ? rawDeepLink : defaultDeepLink;
   const rawAck = typeof obj.ackEndpoint === "string" ? obj.ackEndpoint.trim() : "";
   const ackEndpoint =
@@ -78,6 +85,12 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
   const caseId =
     parseOptionalInt(obj.caseId ?? obj.case_id) ??
     (workflowCaseMatch ? parseOptionalInt(workflowCaseMatch[1]) : null);
+  const rawTone = typeof obj.tone === "string" ? obj.tone.trim().toLowerCase() : null;
+  const audioSuppressed = Boolean(obj.audioSuppressed ?? obj.audioMuted);
+  const rawReason = obj.audioSuppressReason ?? obj.audioQuietReason;
+  const audioSuppressReason =
+    typeof rawReason === "string" && rawReason.trim() ? rawReason.trim() : null;
+  const forceMaxAlarmVolume = Boolean(obj.forceMaxAlarmVolume);
   return {
     alertId,
     eventType,
@@ -90,6 +103,10 @@ function parseAlertEnvelope(raw: unknown): ActiveOperationalAlert | null {
     allowAck: typeof obj.allowAck === "boolean" ? obj.allowAck : true,
     maxDurationMs: typeof obj.maxDurationMs === "number" && obj.maxDurationMs > 0 ? obj.maxDurationMs : null,
     caseId,
+    tone: rawTone || null,
+    audioSuppressed,
+    audioSuppressReason,
+    forceMaxAlarmVolume,
   };
 }
 
@@ -119,14 +136,26 @@ export function GlobalOperationalAlarm() {
 
   const triggerAudioForAlert = useCallback((alert: ActiveOperationalAlert) => {
     if (isAndroidApp()) return;
+    const bypassQuietRules =
+      alert.category === "booking_end_warning" || alert.category === "manual_user_alarm";
+    if (!bypassQuietRules && alert.audioSuppressed) return;
+
     const prefs = getIncomingAlarmSettings();
-    if (!prefs.enabled) return;
+    if (!prefs.enabled && alert.category !== "manual_user_alarm") return;
+
+    const effectiveVolume = alert.forceMaxAlarmVolume ? 100 : prefs.volume;
 
     if (alert.behavior === "continuous_until_ack") {
       if (alert.category === "booking_end_warning") {
         startBookingEndRingtone(alert.maxDurationMs ?? 30_000);
+      } else if (alert.category === "manual_user_alarm") {
+        if (alert.tone === "siren") {
+          startContinuousArrivalSiren(effectiveVolume);
+        } else {
+          startPiercingPiezoSqueal(effectiveVolume);
+        }
       } else {
-        startContinuousArrivalSiren(prefs.volume);
+        startContinuousArrivalSiren(effectiveVolume);
       }
       return;
     }
@@ -135,7 +164,7 @@ export function GlobalOperationalAlarm() {
       if (alert.category === "new_booking") {
         void playBookingAlarm(4500).catch(() => {});
       } else {
-        void playDeferredArrivalChime(prefs.volume).catch(() => {});
+        void playDeferredArrivalChime(effectiveVolume).catch(() => {});
       }
     }
   }, []);
@@ -214,7 +243,8 @@ export function GlobalOperationalAlarm() {
           eventType === "arrival_acknowledged" ||
           eventType === "arrival_closed" ||
           eventType === "booking_end_warning_acked" ||
-          eventType === "appointment_workflow_alert_acked"
+          eventType === "appointment_workflow_alert_acked" ||
+          eventType === "manual_user_alarm_silenced"
         ) {
           const targetId =
             (typeof payload.targetAlertId === "string" && payload.targetAlertId.trim()) ||
@@ -228,10 +258,16 @@ export function GlobalOperationalAlarm() {
               if (eventType === "appointment_workflow_alert_acked") {
                 return prev.filter((item) => item.category !== "appointment_workflow");
               }
+              if (eventType === "manual_user_alarm_silenced") {
+                return prev.filter((item) => item.category !== "manual_user_alarm");
+              }
               return [];
             }
             return prev.filter((item) => item.alertId !== targetId);
           });
+          if (eventType === "manual_user_alarm_silenced") {
+            stopIncomingAlarm();
+          }
           return;
         }
 
@@ -251,9 +287,11 @@ export function GlobalOperationalAlarm() {
           parsed.behavior === "continuous_until_ack" ||
           parsed.category === "appointment_workflow" ||
           parsed.category === "sms_delivery" ||
+          parsed.category === "manual_user_alarm" ||
           eventType === "appointment_workflow_alert" ||
           eventType === "sms_delivery_failed" ||
-          eventType === "sms_delivery_stalled"
+          eventType === "sms_delivery_stalled" ||
+          eventType === "manual_user_alarm"
         ) {
           setAlerts((prev) => {
             const exists = prev.some((item) => item.alertId === parsed.alertId);
@@ -343,6 +381,16 @@ export function GlobalOperationalAlarm() {
               {line}
             </p>
           ))}
+          {current.audioSuppressed &&
+            current.category !== "booking_end_warning" &&
+            current.category !== "manual_user_alarm" && (
+              <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                Audio quieted
+                {current.audioSuppressReason
+                  ? ` (${current.audioSuppressReason.replace(/_/g, " ")})`
+                  : ""}
+              </p>
+            )}
           <div className="flex flex-wrap items-center gap-2 pt-2">
             {current.allowAck && current.ackEndpoint && (
               <Button

@@ -21,12 +21,34 @@ from ...models.tenant import Tenant
 from .prompt_builder import UnifiedPromptBuilder
 from .outbound_service import (
     enqueue_outbound_message_transactional,
+    evaluate_anti_banter_windup,
     identical_ai_reply_exists_for_customer_turn,
     sanitize_outgoing_urls,
     suppress_recently_sent_links,
     suppress_unrequested_payment_details,
     unsafe_ai_reply_reason,
 )
+from .operational_settings_service import (
+    get_active_daily_agent_note,
+    normalize_custom_qa_rules,
+)
+
+
+def match_custom_qa_rule(
+    rules: Any,
+    message_body: str,
+) -> Optional[Dict[str, Any]]:
+    """Return the first enabled custom Q&A rule whose trigger matches message_body (case-insensitive)."""
+    body_lower = str(message_body or "").strip().lower()
+    if not body_lower:
+        return None
+    for rule in normalize_custom_qa_rules(rules):
+        if not rule.get("enabled", True):
+            continue
+        trigger = str(rule.get("trigger") or "").strip().lower()
+        if trigger and trigger in body_lower:
+            return rule
+    return None
 from ..booking.conversational_booking_service import (
     _ensure_utc,
     confirm_sms_booking_proposal,
@@ -651,6 +673,98 @@ async def run_ai_orchestration(
             "expires_at": _ensure_utc(active_proposal.expires_at).isoformat(),
         }
 
+    # 1b. Deterministic Custom Q&A Rules Engine (pre-LLM, tenant-scoped)
+    qa_op_cfg = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == conversation.tenant_id)
+        .first()
+    )
+    matched_qa = (
+        match_custom_qa_rule(qa_op_cfg.custom_qa_rules_json, combined_body)
+        if qa_op_cfg is not None
+        else None
+    )
+    if matched_qa is not None:
+        qa_reply = sanitize_outgoing_urls(str(matched_qa["reply"]).strip()) or str(
+            matched_qa["reply"]
+        ).strip()
+        unsafe_qa_reason = unsafe_ai_reply_reason(qa_reply)
+        if not unsafe_qa_reason:
+            qa_status = "draft" if effective_ai_mode == "draft" else "queued"
+            qa_msg = enqueue_outbound_message_transactional(
+                db=db,
+                account=account,
+                conversation=conversation,
+                body=qa_reply,
+                author_type="ai",
+                status=qa_status,
+                parent_message_id=parent_id,
+                customer_turn_ref=turn_ref,
+                ai_metadata={
+                    "source": "custom_qa_rule",
+                    "rule_id": matched_qa["id"],
+                },
+            )
+            db.add(
+                SmsConversationEvent(
+                    tenant_id=conversation.tenant_id,
+                    conversation_id=conversation.id,
+                    type="custom_qa_rule_matched",
+                    meta={
+                        "rule_id": matched_qa["id"],
+                        "message_id": qa_msg.id,
+                        "status": qa_msg.status,
+                    },
+                )
+            )
+            db.commit()
+            return True
+
+    # 1c. Deterministic 5-Turn Anti-Banter Wind-Up Guardrail (pre-LLM)
+    recent_turn_msgs = (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == conversation.id,
+            SmsMessage.tenant_id == conversation.tenant_id,
+            SmsMessage.status.notin_(("failed", "discarded", "cancelled")),
+        )
+        .order_by(SmsMessage.occurred_at.asc(), SmsMessage.id.asc())
+        .all()
+    )
+    windup_reply = evaluate_anti_banter_windup(
+        recent_turn_msgs,
+        combined_body,
+        threshold_turns=5,
+        has_active_booking_context=bool(active_proposal is not None),
+    )
+    if windup_reply is not None:
+        windup_status = "draft" if effective_ai_mode == "draft" else "queued"
+        windup_msg = enqueue_outbound_message_transactional(
+            db=db,
+            account=account,
+            conversation=conversation,
+            body=windup_reply,
+            author_type="ai",
+            status=windup_status,
+            parent_message_id=parent_id,
+            customer_turn_ref=turn_ref,
+            ai_metadata={"source": "anti_banter_windup"},
+        )
+        db.add(
+            SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                type="anti_banter_windup_triggered",
+                meta={
+                    "threshold_turns": 5,
+                    "message_id": windup_msg.id,
+                    "status": windup_msg.status,
+                },
+            )
+        )
+        db.commit()
+        return True
+
     def _fail_closed(reason: str) -> bool:
         conversation.state = "needs-review"
         event = SmsConversationEvent(
@@ -948,6 +1062,8 @@ def run_assistant_runtime_sms_turn(
             f"{message_body}\n[Processing now: {now_local.strftime('%A %d %B %Y, %I:%M %p %Z')}]"
         )
 
+    context.set_flag("customer_turn_ref", turn_ref)
+
     return AssistantRuntimeService.execute_turn(
         db=db,
         runtime_context=context,
@@ -988,6 +1104,10 @@ async def call_openai_chat_completions(
         SmsPromptProfile.is_active == True,
     ).first()
     tenant_policy = global_prompt.system_prompt if (global_prompt and global_prompt.system_prompt) else None
+    active_daily_note = get_active_daily_agent_note(db, conversation.tenant_id)
+    if active_daily_note:
+        note_block = f"DAILY AGENT NOTE (ACTIVE TODAY):\n{active_daily_note}"
+        tenant_policy = f"{tenant_policy}\n\n{note_block}" if tenant_policy else note_block
 
     # Provider instructions / line prompt fallback
     provider_instructions = None

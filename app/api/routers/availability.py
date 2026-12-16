@@ -84,6 +84,7 @@ def availability(
         service_address=service_address,
         client_postcode=client_postcode,
         location_id=location_id,
+        enforce_min_notice=True,
     )
 
     formatted: List[Dict[str, Any]] = []
@@ -158,6 +159,7 @@ def query_availability(
         service_address=query_in.service_address,
         client_postcode=query_in.client_postcode,
         location_id=query_in.location_id,
+        enforce_min_notice=True,
     )
 
     formatted = []

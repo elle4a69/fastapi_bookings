@@ -43,6 +43,7 @@ interface BusinessProfile {
   name: string
   email: string
   phone: string
+  website: string
   address: string
 }
 
@@ -237,7 +238,6 @@ export default function BusinessSettings() {
   const profileDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const providerDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const locationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const isInitialLoadedRef = useRef(false)
   const activeSaveCountRef = useRef(0)
 
@@ -247,9 +247,17 @@ export default function BusinessSettings() {
       if (profileDebounceRef.current) clearTimeout(profileDebounceRef.current)
       if (providerDebounceRef.current) clearTimeout(providerDebounceRef.current)
       if (locationDebounceRef.current) clearTimeout(locationDebounceRef.current)
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
     }
   }, [])
+
+  // Auto-clear "saved" indicator badge after 2.5s
+  useEffect(() => {
+    if (saveState !== "saved") return
+    const timer = window.setTimeout(() => {
+      setSaveState("idle")
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [saveState])
 
   // Mount and register BusinessSettingsAdapter with formAdapterRegistry
   useEffect(() => {
@@ -266,17 +274,21 @@ export default function BusinessSettings() {
         business_phone: profile?.phone,
         business_address: profile?.address,
         address: profile?.address,
+        website: profile?.website,
+        business_website: profile?.website,
       },
       onStageChange: (field, value) => {
         const strVal = value === null || value === undefined ? '' : String(value)
         if (field === 'business_name' || field === 'name') {
-          setProfile((prev) => (prev ? { ...prev, name: strVal } : { name: strVal, email: '', phone: '', address: '' }))
+          setProfile((prev) => (prev ? { ...prev, name: strVal } : { name: strVal, email: '', phone: '', website: '', address: '' }))
         } else if (field === 'support_email' || field === 'email' || field === 'business_email') {
-          setProfile((prev) => (prev ? { ...prev, email: strVal } : { name: '', email: strVal, phone: '', address: '' }))
+          setProfile((prev) => (prev ? { ...prev, email: strVal } : { name: '', email: strVal, phone: '', website: '', address: '' }))
         } else if (field === 'support_phone' || field === 'phone' || field === 'business_phone') {
-          setProfile((prev) => (prev ? { ...prev, phone: strVal } : { name: '', email: '', phone: strVal, address: '' }))
+          setProfile((prev) => (prev ? { ...prev, phone: strVal } : { name: '', email: '', phone: strVal, website: '', address: '' }))
+        } else if (field === 'website' || field === 'business_website' || field === 'information_url') {
+          setProfile((prev) => (prev ? { ...prev, website: strVal } : { name: '', email: '', phone: '', website: strVal, address: '' }))
         } else if (field === 'business_address' || field === 'address') {
-          setProfile((prev) => (prev ? { ...prev, address: strVal } : { name: '', email: '', phone: '', address: strVal }))
+          setProfile((prev) => (prev ? { ...prev, address: strVal } : { name: '', email: '', phone: '', website: '', address: strVal }))
         }
       },
       saveHandler: async (payload) => {
@@ -285,6 +297,7 @@ export default function BusinessSettings() {
             name: (payload.profile.business_name as string) || (payload.profile.name as string) || profile?.name || '',
             email: (payload.profile.support_email as string) || (payload.profile.email as string) || profile?.email || '',
             phone: (payload.profile.support_phone as string) || (payload.profile.phone as string) || profile?.phone || '',
+            website: (payload.profile.business_website as string) || (payload.profile.website as string) || profile?.website || '',
             address: (payload.profile.business_address as string) || (payload.profile.address as string) || profile?.address || '',
           }
           await executeSaveProfile(updatedProfile)
@@ -299,16 +312,12 @@ export default function BusinessSettings() {
     return () => {
       unregister()
     }
-  }, [profile?.name, profile?.email, profile?.phone, profile?.address])
+  }, [profile?.name, profile?.email, profile?.phone, profile?.website, profile?.address])
 
   const handleSaveSuccess = () => {
     activeSaveCountRef.current = Math.max(0, activeSaveCountRef.current - 1)
     if (activeSaveCountRef.current === 0) {
       setSaveState("saved")
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-      savedTimerRef.current = setTimeout(() => {
-        setSaveState("idle")
-      }, 2500)
     }
   }
 
@@ -332,6 +341,7 @@ export default function BusinessSettings() {
         name: targetProfile.name,
         email: targetProfile.email || null,
         phone: targetProfile.phone || null,
+        website: targetProfile.website.trim() || null,
         address: targetProfile.address || null,
       }
       await apiClient.put("/api/admin/business-profile", payload)
@@ -464,6 +474,7 @@ export default function BusinessSettings() {
           name: p.name || "",
           email: p.email || "",
           phone: p.phone || "",
+          website: p.website || "",
           address: p.address || "",
         })
       }
@@ -722,6 +733,32 @@ export default function BusinessSettings() {
               className="h-11 min-h-[44px]"
             />
           </div>
+        </div>
+        <div className="space-y-1.5">
+          <Label
+            htmlFor="website"
+            className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5"
+          >
+            <Globe className="h-3.5 w-3.5 text-primary" />
+            <span>Website / Information URL</span>
+          </Label>
+          <Input
+            id="website"
+            name="business_website"
+            data-field-name="business_website"
+            type="url"
+            value={profile.website}
+            onChange={(e) => {
+              const updated = { ...profile, website: e.target.value }
+              setProfile(updated)
+              triggerDebouncedProfileSave(updated)
+            }}
+            placeholder="https://yourbusiness.com"
+            className="h-11 min-h-[44px]"
+          />
+          <p className="text-[11px] text-muted-foreground">
+            Also populates the <code>{"{information_url}"}</code> Assistant Studio variable.
+          </p>
         </div>
         <div className="space-y-1.5">
           <AddressAutocomplete

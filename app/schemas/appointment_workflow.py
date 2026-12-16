@@ -139,7 +139,8 @@ class AppointmentAssistantMessageRequest(BaseModel):
 
 class AppointmentAssistantMessageReplyResponse(BaseModel):
     user_message: AppointmentAssistantMessageResponse
-    assistant_message: AppointmentAssistantMessageResponse
+    assistant_message: Optional[AppointmentAssistantMessageResponse] = None
+    ai_enabled: bool = True
 
 
 class AppointmentWorkflowAlertAckRequest(BaseModel):

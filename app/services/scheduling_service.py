@@ -70,6 +70,7 @@ def compute_availability(
     client_postcode: Optional[str] = None,
     exclude_booking_id: Optional[int] = None,
     ignore_buffers: bool = False,
+    enforce_min_notice: bool = False,
 ) -> List[dict]:
     """Compute available timezone-aware UTC slots for a service.
 
@@ -91,6 +92,14 @@ def compute_availability(
     # Enforce booking horizon limit (max_advance_days) and resolve tenant timezone
     tenant = db.query(Tenant).filter(Tenant.id == service.tenant_id).first()
     tenant_tz = resolve_tenant_timezone(tenant)
+    earliest_allowed: Optional[datetime] = None
+    if enforce_min_notice:
+        from .sms.operational_settings_service import get_min_booking_notice_minutes
+
+        min_notice = get_min_booking_notice_minutes(db, service.tenant_id)
+        if min_notice > 0:
+            earliest_allowed = datetime.now(timezone.utc) + timedelta(minutes=min_notice)
+            start_time = max(start_time, earliest_allowed)
     max_days = service.max_advance_days if service.max_advance_days is not None else (tenant.max_advance_days if tenant else 60)
     horizon_limit = datetime.now(timezone.utc) + timedelta(days=max_days)
     end_time = min(end_time, horizon_limit)
@@ -476,5 +485,20 @@ def compute_availability(
                     )
 
         current_date += timedelta(days=1)
+
+    if earliest_allowed is not None and results:
+        filtered_results: List[dict] = []
+        for slot in results:
+            try:
+                s_dt = datetime.fromisoformat(slot["start_time"])
+                if s_dt.tzinfo is None:
+                    s_dt = s_dt.replace(tzinfo=timezone.utc)
+                else:
+                    s_dt = s_dt.astimezone(timezone.utc)
+                if s_dt >= earliest_allowed:
+                    filtered_results.append(slot)
+            except (KeyError, TypeError, ValueError):
+                filtered_results.append(slot)
+        return filtered_results
 
     return results

@@ -17,7 +17,7 @@ The `app/models/` directory defines the complete SQLAlchemy 2.0 ORM domain schem
 - **Catalog & Facilities**: `Service`, `Provider`, `Location`, `Category`, `AddOn`, `Product`, `Package`, `Resource`, `LocationProvider`, `LocationService`.
 
 - **Operations & Scheduling**: `Booking`, `BookingSlotAllocation`, `AppointmentWorkflowCase`, `AppointmentWorkflowEvent`, `AppointmentAssistantMessage`, `CalendarNote`, `Client`, `ClientDispute`, `WaitlistEntry`, `BlockedTime`, `ReservedTime`.
-- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`, `TenantOperationalSettings`.
+- **Messaging & Omnichannel**: `Conversation`, `Message`, `ChannelAccount`, `MessageStyleExample`, `SmsAccount`, `SmsConversation`, `SmsMessage`, `SmsOutboundJob`, `SmsAiJob`, `SmsConversationEvent`, `SmsNote`, `SmsQuickTool`, `SmsOptOut`, `BulkSmsCampaign`, `BulkSmsRecipient`, `ShortLink`, `TenantOperationalSettings`, `AiPhotoAsset`.
 - **Commercial & Financial**: `Invoice`, `InvoiceLine`, `Payment`, `PaymentProcessorConfig`, `TaxRate`, `PromotionCode`, `Tip`.
 - **Intelligence, Bootcamp & Epistemic Memory**: `CuratedMemory` (with pgvector embedding), `KnowledgeProposal`, `KnowledgeFile` (tenant/provider UTF-8 text assets, max 2 MiB), `KnowledgeAuditIssue` (11-check integrity audit findings with optimistic `record_revisions_json`), `LearningEvent`, `SmsBootcampSettings`, `SmsBootcampRun`, `SmsBootcampConversation`, `SmsBootcampMessage`, `AuditLog`.
 - **Business Assistant**: `BusinessAssistantConversation`, `BusinessAssistantMessage`, `BusinessAssistantToolRun`, `BusinessAssistantMemory`, `BusinessAssistantOnboardingProgress`, `SupportTicketDeduplicationClaim`, `SupportTicketEvent`, `AssistantErrorLog`.
@@ -59,7 +59,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── message_style_example.py  # MessageStyleExample (approved few-shot dialogue exemplars)
 ├── notification.py           # Notification, NotificationTemplate, ReminderRule, NotificationLog (with unique tenant-prefixed dedupe_key), DeviceToken, NotificationPreference
 ├── onboarding.py             # OnboardingPlan, OnboardingStep, OnboardingAuditLog (voice-first onboarding)
-├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, 8 Late-Client Appointment Monitor settings, global_ai_enabled, training_mode_enabled, config_version)
+├── operational_settings.py   # TenantOperationalSettings (Arrivals v2, 6 quick replies, WebRTC, voice trigger, browser alarm, 8 Late-Client Appointment Monitor settings, global_ai_enabled, training_mode_enabled, Batch D1 user_assistant_ai_enabled, audio quiet rules, min_booking_notice_minutes, show_message_avatars, daily_agent_note + expiry, custom_variables_json, custom_qa_rules_json, config_version) & AiPhotoAsset (tenant-scoped AI Photo Gallery)
 ├── outbox.py                 # OutboxEvent, BookingEventType, BookingEvent (generic transactional outbox)
 ├── package.py                # ServicePackage, PackageStep (multi-step service bundles)
 ├── payment.py                # Payment (recorded payment transactions)
@@ -116,7 +116,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 
 - **SQLAlchemy 2.0**: Declarative ORM base defined in [`app/db/database.py`](file:///f:/Projects/fastapi_bookings/app/db/database.py#L45).
 - **pgvector**: `from pgvector.sqlalchemy import Vector` provides vector column type binding for PostgreSQL.
-- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `e1b2c3d4f501` (`e1b2c3d4f501_batch_a_sms_p0_toggles_and_ai_lease.py`, chained off `d4a1e7b8f902`).
+- **Alembic Migrations**: Linear migration chain in `alembic/versions/` terminating at single head `f2c3d4e5a602` (`f2c3d4e5a602_batch_d1_settings_photos_vars_qa.py`, chained off `e1b2c3d4f501`).
 - **Metadata Discovery**: Importing `app.models` in [`app/models/__init__.py`](file:///f:/Projects/fastapi_bookings/app/models/__init__.py#L1) guarantees that all models register onto `Base.metadata`.
 
 ---

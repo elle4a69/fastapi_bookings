@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 import json
 import logging
 import re
 from typing import Any, Optional
 from urllib.parse import urlparse
+import uuid
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...core.config import settings
+from ...models.booking import Booking
 from ...models.bulk_sms import SmsOptOut
 from ...models.client import Client
-from ...models.operational_settings import TenantOperationalSettings
+from ...models.operational_settings import AiPhotoAsset, TenantOperationalSettings
+from ...models.schedule import ProviderSpecialDay, ProviderWorkDay
 from ...models.sms_conversation import SmsConversation
+from ...models.tenant import Tenant
 from .arrival_event_broker import arrival_event_broker
 from .operations_service import (
     resolve_mms_media_path,
@@ -471,6 +476,35 @@ def serialize_operational_settings(row: TenantOperationalSettings) -> dict[str, 
         "appointment_escalate_on_conflict": bool(row.appointment_escalate_on_conflict),
         "global_ai_enabled": bool(row.global_ai_enabled),
         "training_mode_enabled": bool(row.training_mode_enabled),
+        "user_assistant_ai_enabled": bool(
+            True if row.user_assistant_ai_enabled is None else row.user_assistant_ai_enabled
+        ),
+        "notify_only_during_scheduled_hours": bool(
+            True
+            if row.notify_only_during_scheduled_hours is None
+            else row.notify_only_during_scheduled_hours
+        ),
+        "audio_notify_before_shift_minutes": int(
+            30
+            if row.audio_notify_before_shift_minutes is None
+            else row.audio_notify_before_shift_minutes
+        ),
+        "mute_audio_during_active_booking": bool(
+            True
+            if row.mute_audio_during_active_booking is None
+            else row.mute_audio_during_active_booking
+        ),
+        "min_booking_notice_minutes": int(
+            30
+            if row.min_booking_notice_minutes is None
+            else row.min_booking_notice_minutes
+        ),
+        "show_message_avatars": bool(
+            True if row.show_message_avatars is None else row.show_message_avatars
+        ),
+        "daily_agent_note": serialize_daily_agent_note(row),
+        "custom_variables": normalize_custom_variables(row.custom_variables_json),
+        "custom_qa_rules": normalize_custom_qa_rules(row.custom_qa_rules_json),
         "config_version": int(row.config_version),
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -485,6 +519,31 @@ def _emit_config_updated(row: TenantOperationalSettings) -> None:
             "voiceTriggerEnabled": bool(row.voice_trigger_enabled),
             "globalAiEnabled": bool(row.global_ai_enabled),
             "trainingModeEnabled": bool(row.training_mode_enabled),
+            "userAssistantAiEnabled": bool(
+                True
+                if row.user_assistant_ai_enabled is None
+                else row.user_assistant_ai_enabled
+            ),
+            "notifyOnlyDuringScheduledHours": bool(
+                True
+                if row.notify_only_during_scheduled_hours is None
+                else row.notify_only_during_scheduled_hours
+            ),
+            "audioNotifyBeforeShiftMinutes": int(
+                30
+                if row.audio_notify_before_shift_minutes is None
+                else row.audio_notify_before_shift_minutes
+            ),
+            "muteAudioDuringActiveBooking": bool(
+                True
+                if row.mute_audio_during_active_booking is None
+                else row.mute_audio_during_active_booking
+            ),
+            "showMessageAvatars": bool(
+                True
+                if row.show_message_avatars is None
+                else row.show_message_avatars
+            ),
         },
     )
 
@@ -550,7 +609,7 @@ def update_operational_settings(
         )
     if "new_booking_chime_count" in updates and updates["new_booking_chime_count"] is not None:
         row.new_booking_chime_count = max(
-            1, min(10, int(updates["new_booking_chime_count"]))
+            0, min(10, int(updates["new_booking_chime_count"]))
         )
 
     if "webrtc_stun_urls" in updates and updates["webrtc_stun_urls"] is not None:
@@ -681,6 +740,48 @@ def update_operational_settings(
         and updates["training_mode_enabled"] is not None
     ):
         row.training_mode_enabled = bool(updates["training_mode_enabled"])
+    if (
+        "user_assistant_ai_enabled" in updates
+        and updates["user_assistant_ai_enabled"] is not None
+    ):
+        row.user_assistant_ai_enabled = bool(updates["user_assistant_ai_enabled"])
+    if (
+        "notify_only_during_scheduled_hours" in updates
+        and updates["notify_only_during_scheduled_hours"] is not None
+    ):
+        row.notify_only_during_scheduled_hours = bool(
+            updates["notify_only_during_scheduled_hours"]
+        )
+    if (
+        "audio_notify_before_shift_minutes" in updates
+        and updates["audio_notify_before_shift_minutes"] is not None
+    ):
+        row.audio_notify_before_shift_minutes = max(
+            0, min(240, int(updates["audio_notify_before_shift_minutes"]))
+        )
+    if (
+        "mute_audio_during_active_booking" in updates
+        and updates["mute_audio_during_active_booking"] is not None
+    ):
+        row.mute_audio_during_active_booking = bool(
+            updates["mute_audio_during_active_booking"]
+        )
+    if (
+        "min_booking_notice_minutes" in updates
+        and updates["min_booking_notice_minutes"] is not None
+    ):
+        row.min_booking_notice_minutes = max(
+            0, min(1440, int(updates["min_booking_notice_minutes"]))
+        )
+    if (
+        "show_message_avatars" in updates
+        and updates["show_message_avatars"] is not None
+    ):
+        row.show_message_avatars = bool(updates["show_message_avatars"])
+    if "custom_qa_rules" in updates and updates["custom_qa_rules"] is not None:
+        row.custom_qa_rules_json = validate_custom_qa_rules_strict(
+            updates["custom_qa_rules"]
+        )
 
     row.config_version = int(row.config_version or 1) + 1
     row.updated_at = datetime.now(timezone.utc)
@@ -962,3 +1063,497 @@ def unblock_contact(
         "unblocked_conversations": unblocked_conversations,
         "cleared_opt_outs": cleared_opt_outs,
     }
+
+
+# ---------------------------------------------------------------------------
+# Batch D1 Helpers: Booking Notice, Daily Agent Note, Quiet Rules,
+# Custom Business Variables, Custom Q&A Rules, and AI Photo Gallery
+# ---------------------------------------------------------------------------
+
+AI_PHOTO_MAX_BYTES = 1_572_864  # 1.5 MB
+CUSTOM_VARIABLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+CUSTOM_VARIABLE_MAX_COUNT = 50
+CUSTOM_VARIABLE_MAX_VALUE_LEN = 500
+CUSTOM_QA_MAX_RULES = 50
+QUIET_RULE_BYPASS_CATEGORIES = frozenset({"booking_end_warning", "manual_user_alarm"})
+_INACTIVE_BOOKING_STATUSES = frozenset({"cancelled", "canceled", "rejected", "no_show"})
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _resolve_tenant_tz(db: Session, tenant_id: int) -> ZoneInfo:
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    tz_name = (getattr(tenant, "timezone", None) or "UTC").strip() or "UTC"
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def normalize_custom_variables(raw: Any) -> dict[str, str]:
+    """Normalize persisted custom business variables into a clean {key: value} dict."""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if len(cleaned) >= CUSTOM_VARIABLE_MAX_COUNT:
+            break
+        key = str(k or "").strip().lower()
+        if not CUSTOM_VARIABLE_KEY_RE.match(key):
+            continue
+        val = str("" if v is None else v).strip()[:CUSTOM_VARIABLE_MAX_VALUE_LEN]
+        cleaned[key] = val
+    return cleaned
+
+
+def validate_custom_variables_strict(raw: Any) -> dict[str, str]:
+    """Strictly validate custom business variables submitted via API."""
+    if not isinstance(raw, dict):
+        raise ValueError("custom_variables must be a JSON object mapping key -> value.")
+    if len(raw) > CUSTOM_VARIABLE_MAX_COUNT:
+        raise ValueError(
+            f"At most {CUSTOM_VARIABLE_MAX_COUNT} custom variables are allowed."
+        )
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        key = str(k or "").strip().lower()
+        if not CUSTOM_VARIABLE_KEY_RE.match(key):
+            raise ValueError(
+                f"Invalid variable key '{k}'. Keys must match ^[a-z][a-z0-9_]{{1,48}}$."
+            )
+        val = str("" if v is None else v).strip()
+        if len(val) > CUSTOM_VARIABLE_MAX_VALUE_LEN:
+            raise ValueError(
+                f"Value for variable '{key}' exceeds {CUSTOM_VARIABLE_MAX_VALUE_LEN} characters."
+            )
+        cleaned[key] = val
+    return cleaned
+
+
+def normalize_custom_qa_rules(raw: Any) -> list[dict[str, Any]]:
+    """Normalize stored custom Q&A rules into a list of {id, trigger, reply, enabled}."""
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if len(result) >= CUSTOM_QA_MAX_RULES:
+            break
+        if not isinstance(item, dict):
+            continue
+        trigger = str(item.get("trigger") or "").strip()[:200]
+        reply = str(item.get("reply") or "").strip()[:1000]
+        if not trigger or not reply:
+            continue
+        rule_id = str(item.get("id") or f"qa-{idx + 1}").strip()[:64]
+        enabled = bool(True if item.get("enabled") is None else item.get("enabled"))
+        result.append(
+            {
+                "id": rule_id,
+                "trigger": trigger,
+                "reply": reply,
+                "enabled": enabled,
+            }
+        )
+    return result
+
+
+def validate_custom_qa_rules_strict(raw: Any) -> list[dict[str, Any]]:
+    """Strictly validate custom Q&A rules submitted via operational settings PUT."""
+    if not isinstance(raw, list):
+        raise ValueError("custom_qa_rules must be a list.")
+    if len(raw) > CUSTOM_QA_MAX_RULES:
+        raise ValueError(f"At most {CUSTOM_QA_MAX_RULES} custom Q&A rules are allowed.")
+    result: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each custom Q&A rule must be an object.")
+        trigger = str(item.get("trigger") or "").strip()
+        reply = str(item.get("reply") or "").strip()
+        if not trigger or len(trigger) > 200:
+            raise ValueError("Custom Q&A rule trigger must be 1 to 200 characters.")
+        if not reply or len(reply) > 1000:
+            raise ValueError("Custom Q&A rule reply must be 1 to 1000 characters.")
+        rule_id = str(item.get("id") or "").strip()[:64] or f"qa-{uuid.uuid4().hex[:10]}"
+        if rule_id in seen_ids:
+            rule_id = f"qa-{uuid.uuid4().hex[:10]}"
+        seen_ids.add(rule_id)
+        enabled = bool(True if item.get("enabled") is None else item.get("enabled"))
+        result.append(
+            {
+                "id": rule_id,
+                "trigger": trigger,
+                "reply": reply,
+                "enabled": enabled,
+            }
+        )
+    return result
+
+
+def get_min_booking_notice_minutes(db: Session, tenant_id: int) -> int:
+    """Return tenant-configured minimum booking advance notice in minutes (default 30, >= 0)."""
+    row = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == tenant_id)
+        .first()
+    )
+    if row is None or row.min_booking_notice_minutes is None:
+        return 30
+    return max(0, int(row.min_booking_notice_minutes))
+
+
+def serialize_daily_agent_note(
+    row: TenantOperationalSettings,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Serialize the tenant's Daily Agent Note with active/expired status."""
+    now = _ensure_utc(now_utc or datetime.now(timezone.utc))
+    raw_note = (row.daily_agent_note or "").strip()
+    expires_at = _ensure_utc(row.daily_agent_note_expires_at) if row.daily_agent_note_expires_at else None
+    updated_at = _ensure_utc(row.daily_agent_note_updated_at) if row.daily_agent_note_updated_at else None
+    is_active = bool(raw_note) and (expires_at is None or expires_at > now)
+    return {
+        "note": raw_note if is_active else "",
+        "raw_note": raw_note,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "updated_at": updated_at.isoformat() if updated_at else None,
+        "is_active": is_active,
+    }
+
+
+def get_active_daily_agent_note(
+    db: Session,
+    tenant_id: int,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> Optional[str]:
+    """Return the active (non-empty, non-expired) Daily Agent Note for a tenant, or None."""
+    row = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == tenant_id)
+        .first()
+    )
+    if row is None:
+        return None
+    raw_note = (row.daily_agent_note or "").strip()
+    if not raw_note:
+        return None
+    if row.daily_agent_note_expires_at is not None:
+        now = _ensure_utc(now_utc or datetime.now(timezone.utc))
+        if _ensure_utc(row.daily_agent_note_expires_at) <= now:
+            return None
+    return raw_note
+
+
+def save_daily_agent_note(
+    db: Session,
+    tenant_id: int,
+    *,
+    note: Optional[str] = None,
+    expire_preset: Optional[str] = None,
+    clear: bool = False,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Persist or clear the tenant's Daily Agent Note with expiry presets."""
+    row = get_or_create_operational_settings(db, tenant_id)
+    now = _ensure_utc(now_utc or datetime.now(timezone.utc))
+
+    if clear or not (note or "").strip():
+        row.daily_agent_note = None
+        row.daily_agent_note_expires_at = None
+        row.daily_agent_note_updated_at = now
+    else:
+        clean_note = str(note).strip()
+        if len(clean_note) > 2000:
+            raise ValueError("Daily agent note must be at most 2000 characters.")
+        preset = (expire_preset or "end_of_today").strip().lower()
+        if preset == "end_of_today":
+            tz = _resolve_tenant_tz(db, tenant_id)
+            local_now = now.astimezone(tz)
+            local_eod = datetime(
+                local_now.year,
+                local_now.month,
+                local_now.day,
+                23,
+                59,
+                59,
+                tzinfo=tz,
+            )
+            expires_at: Optional[datetime] = local_eod.astimezone(timezone.utc)
+        elif preset == "24h":
+            expires_at = now + timedelta(hours=24)
+        elif preset == "48h":
+            expires_at = now + timedelta(hours=48)
+        elif preset == "7d":
+            expires_at = now + timedelta(days=7)
+        elif preset == "never":
+            expires_at = None
+        else:
+            raise ValueError(
+                "Invalid expire_preset. Must be one of: end_of_today, 24h, 48h, 7d, never."
+            )
+        row.daily_agent_note = clean_note
+        row.daily_agent_note_expires_at = expires_at
+        row.daily_agent_note_updated_at = now
+
+    row.config_version = int(row.config_version or 1) + 1
+    row.updated_at = now
+    db.flush()
+    _emit_config_updated(row)
+    return serialize_daily_agent_note(row, now_utc=now)
+
+
+def _parse_hhmm(value: Optional[str], default_time: dt_time) -> dt_time:
+    if not value:
+        return default_time
+    text = str(value).strip()
+    parts = text.split(":")
+    if len(parts) < 2:
+        return default_time
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return dt_time(hour=hour, minute=minute)
+    except (TypeError, ValueError):
+        pass
+    return default_time
+
+
+def evaluate_audio_quiet_rules(
+    db: Session,
+    tenant_id: int,
+    category: str,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Evaluate tenant audio quiet rules for an alert category.
+
+    Hard bypass: ``booking_end_warning`` and ``manual_user_alarm`` are NEVER suppressed.
+    """
+    norm_category = str(category or "").strip().lower()
+    if norm_category in QUIET_RULE_BYPASS_CATEGORIES:
+        return {"suppressed": False, "reason": None}
+
+    row = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == tenant_id)
+        .first()
+    )
+    if row is None:
+        return {"suppressed": False, "reason": None}
+
+    now = _ensure_utc(now_utc or datetime.now(timezone.utc))
+
+    # 1. Mute audio while an active (in-progress) booking is underway
+    mute_during_booking = bool(
+        True
+        if row.mute_audio_during_active_booking is None
+        else row.mute_audio_during_active_booking
+    )
+    if mute_during_booking:
+        candidate_bookings = (
+            db.query(Booking)
+            .filter(
+                Booking.tenant_id == tenant_id,
+                Booking.status.notin_(list(_INACTIVE_BOOKING_STATUSES)),
+            )
+            .all()
+        )
+        for booking in candidate_bookings:
+            if booking.start_time is None or booking.end_time is None:
+                continue
+            b_start = _ensure_utc(booking.start_time)
+            b_end = _ensure_utc(booking.end_time)
+            if b_start <= now < b_end:
+                return {"suppressed": True, "reason": "active_booking"}
+
+    # 2. Notify only during scheduled hours (with configurable before-shift lead margin)
+    notify_only_scheduled = bool(
+        True
+        if row.notify_only_during_scheduled_hours is None
+        else row.notify_only_during_scheduled_hours
+    )
+    if notify_only_scheduled:
+        tz = _resolve_tenant_tz(db, tenant_id)
+        local_now = now.astimezone(tz)
+        today_local = local_now.date()
+        weekday = local_now.weekday()
+        before_minutes = max(
+            0,
+            min(
+                240,
+                int(
+                    30
+                    if row.audio_notify_before_shift_minutes is None
+                    else row.audio_notify_before_shift_minutes
+                ),
+            ),
+        )
+
+        special_days = (
+            db.query(ProviderSpecialDay)
+            .filter(
+                ProviderSpecialDay.tenant_id == tenant_id,
+                ProviderSpecialDay.date == today_local,
+            )
+            .all()
+        )
+        workdays = (
+            db.query(ProviderWorkDay)
+            .filter(
+                ProviderWorkDay.tenant_id == tenant_id,
+                ProviderWorkDay.weekday == weekday,
+            )
+            .all()
+        )
+
+        # Resolve effective windows per provider_id (None = company default)
+        special_by_provider: dict[Optional[int], list[ProviderSpecialDay]] = {}
+        for sd in special_days:
+            special_by_provider.setdefault(sd.provider_id, []).append(sd)
+
+        workdays_by_provider: dict[Optional[int], list[ProviderWorkDay]] = {}
+        for wd in workdays:
+            workdays_by_provider.setdefault(wd.provider_id, []).append(wd)
+
+        provider_keys = set(special_by_provider.keys()) | set(workdays_by_provider.keys())
+        windows: list[tuple[datetime, datetime]] = []
+
+        for pid in provider_keys:
+            if pid in special_by_provider:
+                rules = special_by_provider[pid]
+            elif None in special_by_provider and pid is not None:
+                # Company-wide special day overrides weekly workdays if no provider-specific special day
+                rules = special_by_provider[None]
+            else:
+                rules = workdays_by_provider.get(pid, [])
+
+            for rule in rules:
+                if not rule.is_working:
+                    continue
+                s_time = _parse_hhmm(rule.start_time, dt_time(0, 0))
+                e_time = _parse_hhmm(rule.end_time, dt_time(23, 59, 59))
+                w_start = datetime.combine(today_local, s_time, tzinfo=tz) - timedelta(
+                    minutes=before_minutes
+                )
+                w_end = datetime.combine(today_local, e_time, tzinfo=tz)
+                if w_end <= w_start:
+                    w_end = w_end + timedelta(days=1)
+                windows.append((w_start, w_end))
+
+        in_window = any(w_start <= local_now <= w_end for w_start, w_end in windows)
+        if not in_window:
+            return {"suppressed": True, "reason": "outside_scheduled_hours"}
+
+    return {"suppressed": False, "reason": None}
+
+
+def serialize_ai_photo_asset(asset: AiPhotoAsset) -> dict[str, Any]:
+    """Return an admin-safe view of an AiPhotoAsset (never exposes filesystem paths)."""
+    return {
+        "id": asset.id,
+        "tenant_id": asset.tenant_id,
+        "provider_id": asset.provider_id,
+        "filename": asset.filename,
+        "content_type": asset.content_type,
+        "size_bytes": int(asset.size_bytes),
+        "label": asset.label or "",
+        "ok_to_share": bool(asset.ok_to_share),
+        "image_url": f"/api/admin/operational-settings/ai-photos/{asset.id}/image",
+        "created_at": asset.created_at.isoformat() if asset.created_at else None,
+        "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
+    }
+
+
+def list_ai_photo_assets(db: Session, tenant_id: int) -> list[dict[str, Any]]:
+    rows = (
+        db.query(AiPhotoAsset)
+        .filter(AiPhotoAsset.tenant_id == tenant_id)
+        .order_by(AiPhotoAsset.created_at.desc(), AiPhotoAsset.id.desc())
+        .all()
+    )
+    return [serialize_ai_photo_asset(r) for r in rows]
+
+
+def create_ai_photo_asset(
+    db: Session,
+    tenant_id: int,
+    *,
+    data: bytes,
+    original_filename: Optional[str] = None,
+    label: Optional[str] = None,
+    ok_to_share: bool = False,
+    provider_id: Optional[int] = None,
+) -> AiPhotoAsset:
+    """Validate (JPG/PNG/WebP <= 1.5 MB), persist to persistent media dir, and create DB row."""
+    saved = validate_and_save_mms_image(data, max_bytes=AI_PHOTO_MAX_BYTES)
+    clean_orig = (original_filename or saved["filename"]).strip()
+    # Strip any path separators from display filename
+    clean_orig = clean_orig.replace("\\", "/").split("/")[-1][:255] or saved["filename"]
+    clean_label = str(label or "").strip()[:120]
+    now = datetime.now(timezone.utc)
+    asset = AiPhotoAsset(
+        tenant_id=tenant_id,
+        provider_id=provider_id,
+        filename=clean_orig,
+        content_type=saved["content_type"],
+        file_path=saved["media_rel_path"],
+        size_bytes=int(saved["size_bytes"]),
+        label=clean_label,
+        ok_to_share=bool(ok_to_share),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(asset)
+    db.flush()
+    return asset
+
+
+def update_ai_photo_asset(
+    db: Session,
+    tenant_id: int,
+    photo_id: int,
+    *,
+    label: Optional[str] = None,
+    ok_to_share: Optional[bool] = None,
+) -> Optional[AiPhotoAsset]:
+    asset = (
+        db.query(AiPhotoAsset)
+        .filter(AiPhotoAsset.id == photo_id, AiPhotoAsset.tenant_id == tenant_id)
+        .first()
+    )
+    if asset is None:
+        return None
+    if label is not None:
+        asset.label = str(label).strip()[:120]
+    if ok_to_share is not None:
+        asset.ok_to_share = bool(ok_to_share)
+    asset.updated_at = datetime.now(timezone.utc)
+    db.flush()
+    return asset
+
+
+def delete_ai_photo_asset(db: Session, tenant_id: int, photo_id: int) -> bool:
+    asset = (
+        db.query(AiPhotoAsset)
+        .filter(AiPhotoAsset.id == photo_id, AiPhotoAsset.tenant_id == tenant_id)
+        .first()
+    )
+    if asset is None:
+        return False
+    rel_path = asset.file_path
+    db.delete(asset)
+    db.flush()
+    if rel_path:
+        try:
+            target = resolve_mms_media_path(rel_path)
+            if target.is_file():
+                target.unlink()
+        except (ValueError, OSError):
+            logger.warning("Failed to unlink AI photo file for tenant %s", tenant_id)
+    return True

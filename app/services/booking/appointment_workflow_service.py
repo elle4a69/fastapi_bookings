@@ -2885,6 +2885,25 @@ async def handle_user_enquiry_message(
         emit_sse=False,
     )
 
+    op_cfg = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == tenant_id)
+        .first()
+    )
+    user_ai_enabled = (
+        True
+        if (op_cfg is None or op_cfg.user_assistant_ai_enabled is None)
+        else bool(op_cfg.user_assistant_ai_enabled)
+    )
+    if not user_ai_enabled:
+        db.commit()
+        db.refresh(user_msg)
+        return {
+            "user_message": user_msg,
+            "assistant_message": None,
+            "ai_enabled": False,
+        }
+
     # Gather live grounded context (all phone-scrubbed) BEFORE releasing DB lock
     active_cases = list_workflow_cases(
         db, tenant_id=tenant_id, bucket="active", provider_id=provider_id
@@ -2939,6 +2958,7 @@ async def handle_user_enquiry_message(
     return {
         "user_message": user_msg,
         "assistant_message": assistant_msg,
+        "ai_enabled": True,
     }
 
 

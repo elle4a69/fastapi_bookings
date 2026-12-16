@@ -16,7 +16,7 @@ The Assistant Studio owns:
   4. *Example Library*: Live CRUD operations on `MessageStyleExample` via `GET`, `POST`, `PUT`, `DELETE` `/api/admin/assistant-studio/examples`. Platform seeds (`tenant_id === null`) are locked system-wide with read-only badges and disabled mutation controls. Tenant-owned examples support full edit, active toggle, and deletion.
   5. *Knowledge Review & Curator*: Human-in-the-loop review queue, real OpenAI 1536-dim embedding status & backfill, inline proposal editing & AI redraft, bulk approval, historical SMS pair mining modal, 11-check Knowledge Integrity Audit with 409 stale-revision protection, and tenant-scoped Knowledge Files (CRUD, search, line purge, 2 MiB cap).
   6. *Import Centre*: Dataset import via `POST /api/admin/assistant-studio/import` calling `import_approved_style_examples` with cryptographic SHA-256 validation.
-  7. *Variables & Tools*: Live variable registry resolution (`GET /api/admin/assistant-studio/variables`) and server-enforced tool schemas (`GET /api/admin/assistant-studio/tools`).
+  7. *Variables & Tools*: Editable tenant business variables (`GET/PUT /api/admin/assistant-studio/variables`) including `Tenant.website` (`information_url`), custom tenant key/value variables, built-in relative time & line/booking context tokens (`{when}`, `{when_day_part}`, `{clock_time}`, `{line_information_url}`, `{line_provider_name}`, `{service_addons}`, `{booking_arrival_notes}`), and server-enforced tool schemas (`GET /api/admin/assistant-studio/tools`).
   8. *Evaluation & Safety*: Live benchmark suite execution via `POST /api/admin/assistant-studio/evaluate` verifying 6 safety, availability, travel radius, and multi-tenant invariants.
 
 This module deliberately avoids direct SQL execution by LLM models, exposure of raw tenant credentials in client responses, or treating client-side browser state as authoritative ground truth.
@@ -93,7 +93,8 @@ This module deliberately avoids direct SQL execution by LLM models, exposure of 
 | `POST` | `/api/admin/assistant-studio/curator/integrity/issues/{id}/resolve` | Resolve issue with optimistic `409 Conflict` revision guard |
 | `GET/POST/PUT/DELETE` | `/api/admin/assistant-studio/curator/knowledge-files` | Tenant-scoped UTF-8 text asset CRUD + `/search` and `/purge` (2 MiB cap) |
 | `POST` | `/api/admin/assistant-studio/import` | Execute SHA-256 verified asset importer into `MessageStyleExample` |
-| `GET` | `/api/admin/assistant-studio/variables` | Return registered variables with live resolved values |
+| `GET` | `/api/admin/assistant-studio/variables` | Return registered & custom tenant variables with live resolved values and `editable` flags |
+| `PUT` | `/api/admin/assistant-studio/variables` | Persist tenant `custom_variables` (up to 50 snake_case keys) and `information_url` (`Tenant.website`) |
 | `GET` | `/api/admin/assistant-studio/tools` | Return 5 server-enforced live tool definitions |
 | `POST` | `/api/admin/assistant-studio/evaluate` | Execute 6 live safety benchmark scenarios against database |
 

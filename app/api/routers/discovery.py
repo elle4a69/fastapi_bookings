@@ -96,6 +96,7 @@ def _availability_status(tenant: Tenant, db: Session) -> tuple[str, str]:
                     service=svc,
                     start_time=start_dt,
                     end_time=end_dt,
+                    enforce_min_notice=True,
                 )
             except Exception:
                 logger.exception("Error computing availability for tenant %d service %d", tenant.id, svc.id)

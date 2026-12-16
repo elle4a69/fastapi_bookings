@@ -41,11 +41,18 @@ from ...services.sms.arrival_service import (
 from ...services.sms.operational_settings_service import (
     DEFAULT_ARRIVAL_SMS_KEYWORDS,
     build_webrtc_ice_servers,
+    evaluate_audio_quiet_rules,
     get_or_create_operational_settings,
     normalize_quick_replies,
     redact_phone_numbers,
     sanitize_mobile_payload,
     save_voice_trigger_settings,
+)
+from ...services.sms.user_presence_service import (
+    UserPresenceStorageError,
+    record_session_event,
+    register_connection,
+    unregister_connection,
 )
 
 router = APIRouter(tags=["mobile-app"])
@@ -133,6 +140,11 @@ class MobileAppConfigResponse(BaseModel):
     voiceTriggerMessage2: str
     voiceGuardActive: bool = False
     voiceGuardUntil: Optional[str] = None
+    userAssistantAiEnabled: bool = True
+    notifyOnlyDuringScheduledHours: bool = True
+    audioNotifyBeforeShiftMinutes: int = 30
+    muteAudioDuringActiveBooking: bool = True
+    showMessageAvatars: bool = True
     defaultStartPath: str
     androidLatestVersionCode: int
     androidLatestVersionName: str
@@ -285,6 +297,19 @@ def build_declarative_alert_envelope(
             "category": "system",
             "configVersion": int(config_version) if config_version is not None else None,
             "voiceTriggerEnabled": clean_data.get("voiceTriggerEnabled"),
+            "globalAiEnabled": clean_data.get("globalAiEnabled"),
+            "trainingModeEnabled": clean_data.get("trainingModeEnabled"),
+            "userAssistantAiEnabled": clean_data.get("userAssistantAiEnabled"),
+            "notifyOnlyDuringScheduledHours": clean_data.get(
+                "notifyOnlyDuringScheduledHours"
+            ),
+            "audioNotifyBeforeShiftMinutes": clean_data.get(
+                "audioNotifyBeforeShiftMinutes"
+            ),
+            "muteAudioDuringActiveBooking": clean_data.get(
+                "muteAudioDuringActiveBooking"
+            ),
+            "showMessageAvatars": clean_data.get("showMessageAvatars"),
             "frontendBuildId": clean_data.get("frontendBuildId")
             or _resolve_frontend_build_id(),
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -322,6 +347,7 @@ def build_declarative_alert_envelope(
         "arrival",
         "incoming_call",
         "booking_end_warning",
+        "manual_user_alarm",
     ):
         behavior = "continuous_until_ack"
     elif wire_event_type == "call_signal":
@@ -348,6 +374,7 @@ def build_declarative_alert_envelope(
         "arrival_closed",
         "booking_end_warning_acked",
         "appointment_workflow_alert_acked",
+        "manual_user_alarm_silenced",
         "silence",
     ):
         behavior = "silence"
@@ -366,6 +393,8 @@ def build_declarative_alert_envelope(
             category = "new_booking"
         elif wire_event_type in ("booking_end_warning", "booking_end_warning_acked"):
             category = "booking_end_warning"
+        elif wire_event_type in ("manual_user_alarm", "manual_user_alarm_silenced"):
+            category = "manual_user_alarm"
         elif wire_event_type in (
             "appointment_workflow_alert",
             "appointment_workflow_alert_acked",
@@ -456,6 +485,7 @@ def build_declarative_alert_envelope(
         "new_booking": "New Booking Confirmed",
         "incoming_call": "Incoming Customer Call",
         "booking_end_warning": "Booking Ending Soon",
+        "manual_user_alarm": "Admin Attention Alert",
         "appointment_workflow": "Appointment Assistant Alert",
         "sms_delivery": (
             "SMS Delivery Stalled"
@@ -557,6 +587,11 @@ def build_declarative_alert_envelope(
         "callId": call_id_str,
         "status": str(status_val).strip().lower() if status_val is not None else None,
         "configVersion": int(config_version) if config_version is not None else None,
+        "tone": str(clean_data["tone"]).strip().lower()
+        if clean_data.get("tone")
+        else None,
+        "audioSuppressed": bool(clean_data.get("audioSuppressed", False)),
+        "audioSuppressReason": clean_data.get("audioSuppressReason"),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     return envelope
@@ -732,6 +767,21 @@ async def mobile_login(
         path="/",
     )
 
+    try:
+        record_session_event(
+            tenant.id,
+            "login",
+            user_id=user.id,
+            username=user.login or user.email,
+            client_type="mobile",
+        )
+    except UserPresenceStorageError as exc:
+        logger.warning(
+            "Presence login event recording failed for tenant %s: %s",
+            tenant.id,
+            exc,
+        )
+
     return MobileLoginResponse(
         authenticated=True,
         access_token=token,
@@ -741,8 +791,30 @@ async def mobile_login(
 
 @router.post("/api/mobile/auth/logout", response_model=MobileLogoutResponse)
 @router.post("/api/auth/logout", response_model=MobileLogoutResponse)
-async def mobile_logout(response: Response) -> MobileLogoutResponse:
-    """Clear the mobile session cookie."""
+async def mobile_logout(
+    request: Request,
+    response: Response,
+) -> MobileLogoutResponse:
+    """Clear the mobile session cookie and record logout presence activity if authenticated."""
+    raw_token = _extract_raw_token(
+        request,
+        request.headers.get("X-Token"),
+        request.headers.get("Authorization"),
+    )
+    if raw_token:
+        payload = decode_access_token(raw_token)
+        if payload and payload.get("tenant_id") is not None:
+            try:
+                uid = int(payload["sub"]) if payload.get("sub") is not None else None
+                record_session_event(
+                    int(payload["tenant_id"]),
+                    "logout",
+                    user_id=uid,
+                    client_type="mobile",
+                )
+            except (TypeError, ValueError, UserPresenceStorageError) as exc:
+                logger.warning("Presence logout event recording failed: %s", exc)
+
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         path="/",
@@ -828,6 +900,27 @@ async def get_mobile_app_config(
         voiceTriggerMessage2=cfg.voice_trigger_message_2,
         voiceGuardActive=voice_guard_until is not None,
         voiceGuardUntil=voice_guard_until.isoformat() if voice_guard_until else None,
+        userAssistantAiEnabled=bool(
+            True if cfg.user_assistant_ai_enabled is None else cfg.user_assistant_ai_enabled
+        ),
+        notifyOnlyDuringScheduledHours=bool(
+            True
+            if cfg.notify_only_during_scheduled_hours is None
+            else cfg.notify_only_during_scheduled_hours
+        ),
+        audioNotifyBeforeShiftMinutes=int(
+            30
+            if cfg.audio_notify_before_shift_minutes is None
+            else cfg.audio_notify_before_shift_minutes
+        ),
+        muteAudioDuringActiveBooking=bool(
+            True
+            if cfg.mute_audio_during_active_booking is None
+            else cfg.mute_audio_during_active_booking
+        ),
+        showMessageAvatars=bool(
+            True if cfg.show_message_avatars is None else cfg.show_message_avatars
+        ),
         defaultStartPath="/admin/calendar",
         androidLatestVersionCode=1,
         androidLatestVersionName="1.0.0",
@@ -906,6 +999,10 @@ async def stream_mobile_events(
     ``DeclarativeAlertEnvelope.kt``-compatible frames.
     """
     tenant_id = tenant.id
+    db_bind = db.get_bind()
+    user_id = _user.id
+    username = _user.login or _user.email or f"user-{_user.id}"
+    client_type = "android" if "android" in (request.headers.get("user-agent") or "").lower() else "web"
     snapshot_payload = _build_tenant_snapshot(db, tenant_id)
     db.commit()
 
@@ -929,40 +1026,84 @@ async def stream_mobile_events(
     ]
 
     async def event_generator():
-        async with arrival_event_broker.subscribe_tenant(tenant_id) as queue:
-            yield format_sse_event(
-                "snapshot",
-                snapshot_payload,
-                event_id=str(snapshot_seq),
+        conn_id: Optional[str] = None
+        try:
+            conn_id = register_connection(
+                tenant_id,
+                user_id=user_id,
+                username=username,
+                client_type=client_type,
             )
-            for replay_envelope in replay_envelopes:
-                replay_event = replay_envelope.get("eventType") or "alert"
-                replay_seq = await _next_sse_event_id(tenant_id)
-                yield format_sse_event(
-                    replay_event,
-                    replay_envelope,
-                    event_id=str(replay_seq),
-                )
+        except UserPresenceStorageError as exc:
+            logger.warning(
+                "Presence register failed for tenant %s SSE stream: %s",
+                tenant_id,
+                exc,
+            )
 
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    event_type, data = await asyncio.wait_for(
-                        queue.get(), timeout=_SSE_KEEPALIVE_SECONDS
+        try:
+            async with arrival_event_broker.subscribe_tenant(tenant_id) as queue:
+                yield format_sse_event(
+                    "snapshot",
+                    snapshot_payload,
+                    event_id=str(snapshot_seq),
+                )
+                for replay_envelope in replay_envelopes:
+                    replay_event = replay_envelope.get("eventType") or "alert"
+                    replay_seq = await _next_sse_event_id(tenant_id)
+                    yield format_sse_event(
+                        replay_event,
+                        replay_envelope,
+                        event_id=str(replay_seq),
                     )
-                except asyncio.TimeoutError:
-                    yield format_sse_keepalive()
-                    continue
 
-                envelope = build_declarative_alert_envelope(event_type, data)
-                wire_event = envelope.get("eventType") or event_type
-                seq = await _next_sse_event_id(tenant_id)
-                yield format_sse_event(
-                    wire_event,
-                    envelope,
-                    event_id=str(seq),
-                )
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event_type, data = await asyncio.wait_for(
+                            queue.get(), timeout=_SSE_KEEPALIVE_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        yield format_sse_keepalive()
+                        continue
+
+                    envelope = build_declarative_alert_envelope(event_type, data)
+                    wire_event = envelope.get("eventType") or event_type
+                    if (
+                        wire_event not in ("config_updated", "calendar_refresh", "ui_reload")
+                        and envelope.get("behavior") != "silence"
+                    ):
+                        with Session(bind=db_bind) as alert_db:
+                            quiet = evaluate_audio_quiet_rules(
+                                alert_db,
+                                tenant_id,
+                                str(envelope.get("category") or ""),
+                            )
+                        envelope["audioSuppressed"] = bool(quiet["suppressed"])
+                        envelope["audioSuppressReason"] = quiet["reason"]
+                    seq = await _next_sse_event_id(tenant_id)
+                    yield format_sse_event(
+                        wire_event,
+                        envelope,
+                        event_id=str(seq),
+                    )
+        finally:
+            if conn_id:
+                try:
+                    unregister_connection(
+                        tenant_id,
+                        conn_id,
+                        user_id=user_id,
+                        username=username,
+                        client_type=client_type,
+                    )
+                except UserPresenceStorageError as exc:
+                    logger.warning(
+                        "Presence unregister failed for tenant %s SSE stream: %s",
+                        tenant_id,
+                        exc,
+                    )
 
     return StreamingResponse(
         event_generator(),

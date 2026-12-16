@@ -19,6 +19,7 @@ export interface IncomingAlarmSettings {
 let audioContext: AudioContext | null = null;
 let activeSirens: Array<{ stop: () => void }> = [];
 let activeContinuousSiren: { stop: () => void } | null = null;
+let activePiezoSqueal: { stop: () => void } | null = null;
 let activeBookingEndRingtoneStop: (() => void) | null = null;
 let activeBookingEndRingtoneTimer: number | null = null;
 
@@ -200,14 +201,130 @@ export function startBookingEndRingtone(durationMs = 30_000): () => void {
   return stop;
 }
 
+export function stopPiercingPiezoSqueal(): void {
+  if (activePiezoSqueal) {
+    activePiezoSqueal.stop();
+    activePiezoSqueal = null;
+  }
+}
+
 export function stopIncomingAlarm(): void {
+  if (activeContinuousSiren) {
+    activeContinuousSiren.stop();
+    activeContinuousSiren = null;
+  }
+  stopPiercingPiezoSqueal();
+  activeSirens.forEach((siren) => siren.stop());
+  activeSirens = [];
+  stopBookingEndRingtone();
+}
+
+export function startPiercingPiezoSqueal(volume?: number): void {
+  if (typeof window === "undefined") return;
+  if (activePiezoSqueal) return;
+
   if (activeContinuousSiren) {
     activeContinuousSiren.stop();
     activeContinuousSiren = null;
   }
   activeSirens.forEach((siren) => siren.stop());
   activeSirens = [];
-  stopBookingEndRingtone();
+
+  let stopped = false;
+  let activeCycle: { oscillators: OscillatorNode[]; master: GainNode } | null = null;
+
+  const stopActiveCycle = () => {
+    if (!activeCycle) return;
+    activeCycle.oscillators.forEach((oscillator) => {
+      try {
+        oscillator.stop();
+      } catch {
+        /* already stopped */
+      }
+      try {
+        oscillator.disconnect();
+      } catch {
+        /* already disconnected */
+      }
+    });
+    try {
+      activeCycle.master.disconnect();
+    } catch {
+      /* already disconnected */
+    }
+    activeCycle = null;
+  };
+
+  const playPulseCycle = () => {
+    if (stopped) return;
+    navigator.vibrate?.([350, 100, 350, 100, 350]);
+    try {
+      const context = getAudioContext();
+      if (context.state === "suspended") {
+        void context.resume().catch(() => {});
+      }
+      stopActiveCycle();
+
+      const selectedVolume = volume ?? getIncomingAlarmSettings().volume;
+      const level = Math.min(1, Math.max(0, selectedVolume / 100));
+      if (level === 0) return;
+
+      const now = context.currentTime;
+      const cycleDuration = 1.2;
+      const peakGain = Math.max(0.0001, level * 0.28);
+      const master = context.createGain();
+      master.gain.setValueAtTime(0.0001, now);
+
+      // 3 rapid piercing pulses per 1.2s cycle
+      [0, 0.34, 0.68].forEach((offset) => {
+        const start = now + offset;
+        const end = start + 0.24;
+        master.gain.setValueAtTime(0.0001, start);
+        master.gain.linearRampToValueAtTime(peakGain, start + 0.015);
+        master.gain.setValueAtTime(peakGain, end - 0.02);
+        master.gain.linearRampToValueAtTime(0.0001, end);
+      });
+      master.connect(context.destination);
+
+      const specs: Array<{ type: OscillatorType; baseFreq: number; peakFreq: number }> = [
+        { type: "square", baseFreq: 2850, peakFreq: 3550 },
+        { type: "sawtooth", baseFreq: 3150, peakFreq: 3750 },
+      ];
+
+      const oscillators = specs.map(({ type, baseFreq, peakFreq }) => {
+        const oscillator = context.createOscillator();
+        oscillator.type = type;
+        oscillator.frequency.setValueAtTime(baseFreq, now);
+        [0, 0.34, 0.68].forEach((offset) => {
+          const start = now + offset;
+          oscillator.frequency.setValueAtTime(baseFreq, start);
+          oscillator.frequency.exponentialRampToValueAtTime(peakFreq, start + 0.12);
+          oscillator.frequency.exponentialRampToValueAtTime(baseFreq, start + 0.24);
+        });
+        oscillator.connect(master);
+        oscillator.start(now);
+        oscillator.stop(now + cycleDuration + 0.05);
+        return oscillator;
+      });
+
+      activeCycle = { oscillators, master };
+    } catch {
+      // Ignore Web Audio errors when autoplay is blocked before gesture unlock.
+    }
+  };
+
+  playPulseCycle();
+  const intervalId = window.setInterval(playPulseCycle, 1250);
+
+  activePiezoSqueal = {
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      window.clearInterval(intervalId);
+      stopActiveCycle();
+      navigator.vibrate?.(0);
+    },
+  };
 }
 
 export function startContinuousArrivalSiren(volume?: number): void {

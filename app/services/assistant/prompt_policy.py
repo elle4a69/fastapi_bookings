@@ -277,7 +277,7 @@ class PromptPolicyAssembler:
             "- If a tool output contradicts memory, history, or customer statements, the tool output PREVAILS.\n"
             "- Available authoritative tools: get_current_time, list_booking_services, get_times_today, "
             "get_times_tomorrow, get_next_available, check_exact_time, check_availability, quote_travel, "
-            "service_lookup, provider_lookup, address_validation, signal_customer_arrival, propose_booking.\n"
+            "service_lookup, provider_lookup, address_validation, signal_customer_arrival, propose_booking, send_ai_photos.\n"
             f"{tool_results_block}"
         ).strip()
         sections["tier_2_tool_truth"] = tier2_text
@@ -296,7 +296,25 @@ class PromptPolicyAssembler:
         tier3_interpolated = self.variable_registry.interpolate(
             raw_t3, context, db=db, unresolved_vars=unresolved_vars
         )
-        tier3_text = f"=== TIER 3: TENANT / BUSINESS POLICY ===\n{tier3_interpolated}".strip()
+        daily_note = ""
+        if isinstance(conversation_state, dict) and conversation_state.get("daily_agent_note"):
+            daily_note = str(conversation_state["daily_agent_note"]).strip()
+        elif db is not None and getattr(context, "tenant_id", None):
+            from ..sms.operational_settings_service import get_active_daily_agent_note
+
+            fetched_note = get_active_daily_agent_note(db, context.tenant_id)
+            if fetched_note:
+                daily_note = fetched_note.strip()
+        if daily_note:
+            daily_note_interp = self.variable_registry.interpolate(
+                daily_note, context, db=db, unresolved_vars=unresolved_vars
+            )
+            tier3_text = (
+                f"=== TIER 3: TENANT / BUSINESS POLICY ===\n{tier3_interpolated}\n\n"
+                f"DAILY AGENT NOTE (ACTIVE TODAY):\n{daily_note_interp}"
+            ).strip()
+        else:
+            tier3_text = f"=== TIER 3: TENANT / BUSINESS POLICY ===\n{tier3_interpolated}".strip()
         sections["tier_3_tenant_policy"] = tier3_text
 
         # -------------------------------------------------------------------

@@ -67,11 +67,14 @@ def create_public_booking(
             detail="Booking start time must be before end time.",
         )
 
+    from ...services.sms.operational_settings_service import get_min_booking_notice_minutes
+
     now_utc = datetime.now(timezone.utc)
-    if start_time < now_utc + timedelta(minutes=30):
+    min_notice = get_min_booking_notice_minutes(db, tenant.id)
+    if min_notice > 0 and start_time < now_utc + timedelta(minutes=min_notice):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Bookings must be made at least 30 minutes in advance.",
+            detail=f"Bookings must be made at least {min_notice} minutes in advance.",
         )
 
     # 2. Verify service belongs to active tenant

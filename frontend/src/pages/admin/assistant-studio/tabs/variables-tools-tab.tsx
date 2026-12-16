@@ -2,16 +2,39 @@ import { useState, useEffect } from 'react';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import {
   Wrench,
   Lock,
   Copy,
   Zap,
   RefreshCw,
+  Plus,
+  Save,
+  Trash2,
+  Globe,
+  Loader2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiClient } from '@/lib/api';
 import type { LiveToolItem, ProviderItem, VariableItem } from '../types';
+
+const CUSTOM_VAR_KEY_PATTERN = /^[a-z][a-z0-9_]{1,48}$/;
+
+function stripBraces(token: string): string {
+  return token.replace(/^\{+/, '').replace(/\}+$/, '').trim();
+}
+
+const BUILTIN_CONTEXT_TOKENS = [
+  '{when}',
+  '{when_day_part}',
+  '{clock_time}',
+  '{line_information_url}',
+  '{line_provider_name}',
+  '{service_addons}',
+  '{booking_arrival_notes}',
+];
 
 interface VariablesToolsTabProps {
   selectedProvider: ProviderItem | null;
@@ -25,6 +48,25 @@ export const VariablesToolsTab: React.FC<VariablesToolsTabProps> = ({ selectedPr
   const [tools, setTools] = useState<LiveToolItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
+  // Editable Business Variables & information_url (Tenant.website) state
+  const [informationUrl, setInformationUrl] = useState('');
+  const [customVars, setCustomVars] = useState<Array<{ key: string; value: string }>>([]);
+  const [newVarKey, setNewVarKey] = useState('');
+  const [newVarValue, setNewVarValue] = useState('');
+  const [isSavingVars, setIsSavingVars] = useState(false);
+
+  const hydrateEditableState = (varsList: VariableItem[]) => {
+    const infoItem = varsList.find((v) => stripBraces(v.name) === 'information_url');
+    setInformationUrl(infoItem?.resolved_value ?? '');
+    const customItems = varsList
+      .filter((v) => v.source === 'custom')
+      .map((v) => ({
+        key: stripBraces(v.name),
+        value: v.resolved_value ?? '',
+      }));
+    setCustomVars(customItems);
+  };
+
   const loadData = () => {
     setIsLoading(true);
     const params = selectedProvider?.id ? `?provider_id=${selectedProvider.id}` : '';
@@ -34,7 +76,10 @@ export const VariablesToolsTab: React.FC<VariablesToolsTabProps> = ({ selectedPr
       apiClient.get<LiveToolItem[]>('/api/admin/assistant-studio/tools'),
     ])
       .then(([varsData, toolsData]) => {
-        if (Array.isArray(varsData)) setVariables(varsData);
+        if (Array.isArray(varsData)) {
+          setVariables(varsData);
+          hydrateEditableState(varsData);
+        }
         if (Array.isArray(toolsData)) setTools(toolsData);
       })
       .catch((err) => {
@@ -49,6 +94,60 @@ export const VariablesToolsTab: React.FC<VariablesToolsTabProps> = ({ selectedPr
   useEffect(() => {
     loadData();
   }, [selectedProvider?.id]);
+
+  const handleAddCustomVariable = () => {
+    const normalizedKey = newVarKey.trim().toLowerCase();
+    const trimmedVal = newVarValue.trim();
+    if (!CUSTOM_VAR_KEY_PATTERN.test(normalizedKey)) {
+      toast.error(
+        'Variable key must start with a lowercase letter and use only lowercase letters, numbers, or underscores (2–49 chars).',
+      );
+      return;
+    }
+    if (customVars.length >= 50) {
+      toast.error('Maximum of 50 custom business variables reached.');
+      return;
+    }
+    if (customVars.some((item) => item.key === normalizedKey)) {
+      toast.error(`Custom variable "${normalizedKey}" already exists.`);
+      return;
+    }
+    setCustomVars((prev) => [...prev, { key: normalizedKey, value: trimmedVal.slice(0, 500) }]);
+    setNewVarKey('');
+    setNewVarValue('');
+  };
+
+  const handleSaveVariables = async () => {
+    const trimmedUrl = informationUrl.trim();
+    if (trimmedUrl && !/^https?:\/\//i.test(trimmedUrl)) {
+      toast.error('Website / Information URL must start with http:// or https://');
+      return;
+    }
+    const customPayload: Record<string, string> = {};
+    for (const entry of customVars) {
+      const k = entry.key.trim().toLowerCase();
+      if (!CUSTOM_VAR_KEY_PATTERN.test(k)) {
+        toast.error(`Invalid custom variable key: "${entry.key}"`);
+        return;
+      }
+      customPayload[k] = entry.value.trim().slice(0, 500);
+    }
+
+    setIsSavingVars(true);
+    try {
+      await apiClient.put('/api/admin/assistant-studio/variables', {
+        custom_variables: customPayload,
+        information_url: trimmedUrl,
+      });
+      toast.success('Business variables saved.');
+      loadData();
+    } catch (err: any) {
+      const detail = err?.data?.detail || err?.message || 'Failed to save business variables.';
+      toast.error(typeof detail === 'string' ? detail : 'Failed to save business variables.');
+    } finally {
+      setIsSavingVars(false);
+    }
+  };
 
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
@@ -104,15 +203,174 @@ export const VariablesToolsTab: React.FC<VariablesToolsTabProps> = ({ selectedPr
       ) : activeSection === 'variables' ? (
         /* Variables View */
         <div className="space-y-4">
+          {/* Editable Business Variables & Information URL */}
+          <Card className="border-border/60">
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-base font-semibold">
+                    Editable Business Variables &amp; Website URL
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Customize your tenant website (<code>{'{information_url}'}</code>) and define custom key/value template variables persisted for this tenant.
+                  </CardDescription>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isSavingVars}
+                  onClick={() => void handleSaveVariables()}
+                  className="h-8 gap-1.5 text-xs"
+                >
+                  {isSavingVars ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Save Variables
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {/* Tenant.website / information_url */}
+              <div className="space-y-1.5">
+                <Label htmlFor="studio-info-url" className="text-xs flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5 text-primary" />
+                  Business Website / Information URL (<code>{'{{information_url}}'}</code>)
+                </Label>
+                <Input
+                  id="studio-info-url"
+                  type="url"
+                  value={informationUrl}
+                  placeholder="https://yourbusiness.com"
+                  onChange={(e) => setInformationUrl(e.target.value)}
+                  className="text-xs"
+                />
+              </div>
+
+              {/* Custom Key/Value Variables */}
+              <div className="space-y-2.5 border-t border-border/60 pt-3">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-semibold">
+                    Custom Business Variables ({customVars.length}/50)
+                  </Label>
+                  <span className="text-[11px] text-muted-foreground">
+                    Use as <code>{'{{key}}'}</code> or <code>{'{key}'}</code> in prompts
+                  </span>
+                </div>
+
+                {customVars.length > 0 && (
+                  <div className="space-y-2">
+                    {customVars.map((item, idx) => (
+                      <div
+                        key={item.key}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center rounded-md border border-border/70 bg-muted/20 p-2"
+                      >
+                        <div className="sm:col-span-4 flex items-center gap-1.5 font-mono text-xs font-semibold text-primary truncate">
+                          <span>{`{{${item.key}}}`}</span>
+                        </div>
+                        <div className="sm:col-span-7">
+                          <Input
+                            maxLength={500}
+                            value={item.value}
+                            placeholder="Variable value..."
+                            className="h-8 text-xs"
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setCustomVars((prev) =>
+                                prev.map((entry, i) =>
+                                  i === idx ? { ...entry, value: nextVal } : entry,
+                                ),
+                              );
+                            }}
+                          />
+                        </div>
+                        <div className="sm:col-span-1 flex justify-end">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              setCustomVars((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="h-7 px-2 text-destructive"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Add new custom variable row */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end pt-1">
+                  <div className="sm:col-span-4 space-y-1">
+                    <Label htmlFor="new-var-key" className="text-[11px]">
+                      New Key (snake_case)
+                    </Label>
+                    <Input
+                      id="new-var-key"
+                      maxLength={49}
+                      value={newVarKey}
+                      placeholder="e.g. parking_code"
+                      className="h-8 text-xs font-mono"
+                      onChange={(e) => setNewVarKey(e.target.value)}
+                    />
+                  </div>
+                  <div className="sm:col-span-6 space-y-1">
+                    <Label htmlFor="new-var-value" className="text-[11px]">
+                      Value (max 500 chars)
+                    </Label>
+                    <Input
+                      id="new-var-value"
+                      maxLength={500}
+                      value={newVarValue}
+                      placeholder="e.g. Gate #4821"
+                      className="h-8 text-xs"
+                      onChange={(e) => setNewVarValue(e.target.value)}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleAddCustomVariable}
+                      className="h-8 w-full gap-1 text-xs"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Built-in Relative Time, Line Profile & Booking Context Tokens */}
           <Card className="border-border/60">
             <CardHeader className="pb-3">
               <CardTitle className="text-base font-semibold">Registered Template Variables</CardTitle>
               <CardDescription className="text-xs">
-                Tokens recognized and interpolated by the PromptPolicyAssembler.
+                Tokens recognized and interpolated by the PromptPolicyAssembler, including relative time, line profile, and booking context tokens.
               </CardDescription>
+              <div className="flex flex-wrap gap-1.5 pt-2">
+                {BUILTIN_CONTEXT_TOKENS.map((tok) => (
+                  <button
+                    key={tok}
+                    type="button"
+                    onClick={() => copyToClipboard(tok)}
+                    className="rounded border border-primary/30 bg-primary/5 px-2 py-0.5 font-mono text-[11px] font-semibold text-primary hover:bg-primary/10 transition-colors cursor-pointer"
+                    title={`Click to copy ${tok}`}
+                  >
+                    {tok}
+                  </button>
+                ))}
+              </div>
             </CardHeader>
             <CardContent>
-              <div className="rounded-lg border overflow-hidden">
+              <div className="rounded-lg border overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-muted/60 text-muted-foreground border-b font-mono">
                     <tr>
@@ -126,7 +384,21 @@ export const VariablesToolsTab: React.FC<VariablesToolsTabProps> = ({ selectedPr
                   <tbody className="divide-y divide-border/60">
                     {variables.map((v) => (
                       <tr key={v.name} className="hover:bg-muted/20 transition-colors">
-                        <td className="p-3 font-mono font-semibold text-primary">{v.name}</td>
+                        <td className="p-3">
+                          <div className="font-mono font-semibold text-primary flex items-center gap-1.5">
+                            <span>{v.name}</span>
+                            {v.editable && (
+                              <Badge variant="secondary" className="text-[9px] font-sans">
+                                Editable
+                              </Badge>
+                            )}
+                          </div>
+                          {v.description && (
+                            <p className="text-[11px] text-muted-foreground mt-0.5">
+                              {v.description}
+                            </p>
+                          )}
+                        </td>
                         <td className="p-3">
                           <Badge variant="outline" className="text-[10px] uppercase font-mono">
                             {v.scope}

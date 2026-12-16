@@ -253,8 +253,89 @@ def identical_ai_reply_exists_for_customer_turn(
 
 
 def is_outbound_body_safe(body: str) -> bool:
-    normalized = body.strip().lower()
+    normalized = (body or "").strip().lower()
     return bool(normalized) and not any(term in normalized for term in OUTBOUND_SAFETY_BLOCKLIST)
+
+
+ANTI_BANTER_BOOKING_INTENT_RE = re.compile(
+    r"\b(?:book|booking|appointment|appt|slot|available|availability|tomorrow|today|tonight|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|reschedule|cancel|cancellation|"
+    r"price|pricing|rate|rates|cost|service|services|address|suburb|location|in-?call|out-?call|"
+    r"duration|hour|hours|mins|minutes|time|times|schedule|confirm|confirmed|deposit)\b"
+    r"|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
+    re.IGNORECASE,
+)
+
+ANTI_BANTER_WINDUP_REPLY = (
+    "I'd love to help get you booked in, but I need to keep things focused on appointments. "
+    "Let me know what day, time, and service you'd like to book whenever you're ready!"
+)
+
+
+def _extract_customer_turn_text(item: Any) -> Optional[str]:
+    """Normalize SMS (direction/body) and BootCamp (role/text) messages to customer text or None."""
+    if isinstance(item, dict):
+        direction = str(item.get("direction") or "").strip().lower()
+        role = str(item.get("role") or "").strip().lower()
+        is_customer = direction == "inbound" or role in ("persona", "user", "customer")
+        if not is_customer:
+            return None
+        text = item.get("body")
+        if text is None:
+            text = item.get("text")
+        if text is None:
+            text = item.get("content")
+        return str(text or "").strip()
+
+    direction = str(getattr(item, "direction", "") or "").strip().lower()
+    role = str(getattr(item, "role", "") or "").strip().lower()
+    is_customer = direction == "inbound" or role in ("persona", "user", "customer")
+    if not is_customer:
+        return None
+    text = getattr(item, "body", None)
+    if text is None:
+        text = getattr(item, "text", None)
+    if text is None:
+        text = getattr(item, "content", None)
+    return str(text or "").strip()
+
+
+def evaluate_anti_banter_windup(
+    messages: List[Any],
+    latest_customer_text: str,
+    *,
+    threshold_turns: int = 5,
+    has_active_booking_context: bool = False,
+) -> Optional[str]:
+    """Deterministic 5-turn anti-banter wind-up guardrail shared by live SMS and BootCamp.
+
+    Returns a polite, firm wind-up reply when the customer has sent >= ``threshold_turns``
+    consecutive messages without any booking/scheduling intent (and no active booking context).
+    """
+    if has_active_booking_context:
+        return None
+    latest = str(latest_customer_text or "").strip()
+    if latest and ANTI_BANTER_BOOKING_INTENT_RE.search(latest):
+        return None
+
+    customer_texts: List[str] = []
+    for item in messages or []:
+        extracted = _extract_customer_turn_text(item)
+        if extracted is not None and extracted != "":
+            customer_texts.append(extracted)
+
+    if latest and (not customer_texts or customer_texts[-1] != latest):
+        customer_texts.append(latest)
+
+    consecutive = 0
+    for txt in reversed(customer_texts):
+        if ANTI_BANTER_BOOKING_INTENT_RE.search(txt):
+            break
+        consecutive += 1
+
+    if consecutive >= max(1, int(threshold_turns)):
+        return ANTI_BANTER_WINDUP_REPLY
+    return None
 
 def enqueue_outbound_message_transactional(
     db: Session,
@@ -329,7 +410,15 @@ def enqueue_outbound_message_transactional(
             return existing_ai_reply
 
     # 3. Safety check on outbound body content to prevent leaks
-    if not is_outbound_body_safe(body):
+    # Allow empty caption when MMS attachments are present; still check blocklist if body is non-empty.
+    has_attachments = isinstance(ai_metadata, dict) and bool(ai_metadata.get("attachments"))
+    body_text = body or ""
+    if has_attachments and not body_text.strip():
+        body_is_safe = True
+    else:
+        body_is_safe = is_outbound_body_safe(body_text)
+
+    if not body_is_safe:
         # Create as a failed message and log a safety event, bypassing SMS outbox send
         message = SmsMessage(
             tenant_id=account.tenant_id if account else conversation.tenant_id,

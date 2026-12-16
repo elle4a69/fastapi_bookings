@@ -263,6 +263,7 @@ def get_available_slots(
     location_id: Optional[int] = None,
     exclude_booking_id: Optional[int] = None,
     ignore_buffers: bool = False,
+    enforce_min_notice: bool = False,
 ) -> List[dict]:
     """Return available time slots for a provider and/or location on a given date.
 
@@ -330,6 +331,7 @@ def get_available_slots(
         client_postcode=client_postcode,
         exclude_booking_id=exclude_booking_id,
         ignore_buffers=ignore_buffers,
+        enforce_min_notice=enforce_min_notice,
     )
 
     compatible_slots = []

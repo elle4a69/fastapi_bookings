@@ -146,9 +146,14 @@ async def post_assistant_message(
         user_message=AppointmentAssistantMessageResponse.model_validate(
             result["user_message"]
         ),
-        assistant_message=AppointmentAssistantMessageResponse.model_validate(
-            result["assistant_message"]
+        assistant_message=(
+            AppointmentAssistantMessageResponse.model_validate(
+                result["assistant_message"]
+            )
+            if result.get("assistant_message") is not None
+            else None
         ),
+        ai_enabled=bool(result.get("ai_enabled", True)),
     )
 
 

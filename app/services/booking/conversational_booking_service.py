@@ -423,11 +423,14 @@ def propose_sms_booking(
             "error": "service_address is required for out_call bookings.",
         }
 
+    from ..sms.operational_settings_service import get_min_booking_notice_minutes
+
     now_utc = datetime.now(timezone.utc)
-    if start_time_utc < now_utc + timedelta(minutes=30):
+    min_notice = get_min_booking_notice_minutes(db, tenant_id)
+    if min_notice > 0 and start_time_utc < now_utc + timedelta(minutes=min_notice):
         return {
             "success": False,
-            "error": "Bookings must be made at least 30 minutes in advance.",
+            "error": f"Bookings must be made at least {min_notice} minutes in advance.",
         }
 
     duration_minutes = int(service_obj.duration or 30)

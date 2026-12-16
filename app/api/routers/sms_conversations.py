@@ -85,6 +85,91 @@ DEFAULT_QUICK_TOOLS = [
 ]
 
 
+@router.post("/clear-pending-drafts")
+async def clear_pending_drafts(
+    cancel_ai_jobs: bool = True,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Bulk-discard all pending AI/staff draft messages for the active tenant."""
+    now = datetime.now(timezone.utc)
+    draft_rows = (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.tenant_id == tenant.id,
+            SmsMessage.status == "draft",
+        )
+        .all()
+    )
+    touched_conv_ids: set[int] = set()
+    for msg in draft_rows:
+        msg.status = "discarded"
+        if msg.conversation_id is not None:
+            touched_conv_ids.add(msg.conversation_id)
+
+    cancelled_jobs = 0
+    if cancel_ai_jobs and touched_conv_ids:
+        for cid in touched_conv_ids:
+            cancelled_jobs += int(cancel_pending_ai_jobs(db, cid) or 0)
+
+    for cid in touched_conv_ids:
+        record_event(
+            db,
+            conversation_id=cid,
+            event_type="bulk_pending_drafts_cleared",
+            actor_id=admin.id,
+            metadata={"cleared_at": now.isoformat()},
+        )
+
+    db.commit()
+    return {
+        "ok": True,
+        "cleared_drafts": len(draft_rows),
+        "cancelled_ai_jobs": cancelled_jobs,
+    }
+
+
+@router.post("/clear-review-tags")
+async def clear_review_tags(
+    tenant: Tenant = Depends(get_current_tenant),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Bulk-clear 'needs-review' tags on active, non-blocked conversations for the active tenant."""
+    now = datetime.now(timezone.utc)
+    review_convs = (
+        db.query(SmsConversation)
+        .filter(
+            SmsConversation.tenant_id == tenant.id,
+            SmsConversation.deleted_at.is_(None),
+            SmsConversation.is_blocked.is_(False),
+            SmsConversation.state == "needs-review",
+        )
+        .all()
+    )
+    for conv in review_convs:
+        next_state = "auto-reply" if getattr(conv, "ai_enabled", True) else "human-active"
+        conv.state = next_state
+        conv.updated_at = now
+        record_event(
+            db,
+            conversation_id=conv.id,
+            event_type="bulk_review_tag_cleared",
+            actor_id=admin.id,
+            metadata={
+                "new_state": next_state,
+                "cleared_at": now.isoformat(),
+            },
+        )
+
+    db.commit()
+    return {
+        "ok": True,
+        "cleared_conversations": len(review_convs),
+    }
+
+
 @router.get("", response_model=List[SmsConversationResponse])
 async def list_conversations(
     provider_id: Optional[int] = None,

@@ -421,6 +421,18 @@ class AssistantRuntimeService:
             runtime_context.get_flag("situational_modulation_active", False) or distress_detected
         )
 
+        effective_conversation_state: Optional[Dict[str, Any]] = (
+            dict(conversation_state) if isinstance(conversation_state, dict) else None
+        )
+        if db is not None and tenant_id:
+            from ..sms.operational_settings_service import get_active_daily_agent_note
+
+            active_daily_note = get_active_daily_agent_note(db, tenant_id)
+            if active_daily_note:
+                if effective_conversation_state is None:
+                    effective_conversation_state = {}
+                effective_conversation_state["daily_agent_note"] = active_daily_note
+
         assembled = assembler.assemble(
             context=runtime_context,
             tenant_policy=effective_tenant_policy,
@@ -428,7 +440,7 @@ class AssistantRuntimeService:
             style_profile=style_profile,
             curated_memories=curated_memories,
             style_examples=style_examples,
-            conversation_state=conversation_state,
+            conversation_state=effective_conversation_state,
             db=db,
             training_notes=custom_notes,
             learned_facts=learned_facts,

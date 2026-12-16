@@ -630,7 +630,8 @@ def checkout_commit(
         location=location_obj,
         start_time=payload.start_time,
         end_time=payload.end_time,
-        desired_duration=service_obj.duration
+        desired_duration=service_obj.duration,
+        enforce_min_notice=True,
     )
     req_start_iso = payload.start_time.isoformat()
     slot_is_available = any(slot["start_time"] == req_start_iso for slot in available_slots)

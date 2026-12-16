@@ -122,6 +122,7 @@ def get_available_slots(
         provider=provider,
         start_time=start,
         end_time=end,
+        enforce_min_notice=True,
     )
     return {"ok": True, "data": slots, "meta": {"count": len(slots)}}
 
@@ -165,7 +166,12 @@ def get_first_available_day(
         )
         day_end = datetime.combine(target_local_date, time.max, tzinfo=tenant_tz).astimezone(timezone.utc)
         slots = scheduling_service.compute_availability(
-            db, service=service, provider=provider, start_time=day_start, end_time=day_end
+            db,
+            service=service,
+            provider=provider,
+            start_time=day_start,
+            end_time=day_end,
+            enforce_min_notice=True,
         )
         if slots:
             return {"ok": True, "data": {"date": target_local_date.isoformat(), "slots": slots}}

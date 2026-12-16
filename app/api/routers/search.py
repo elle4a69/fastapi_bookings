@@ -118,6 +118,7 @@ def search_availability(
             location=location,
             start_time=start_time,
             end_time=end_time,
+            enforce_min_notice=True,
         )
         for slot in raw_results:
             slot_copy = dict(slot)
@@ -139,6 +140,7 @@ def search_availability(
                 location=location,
                 start_time=start_time,
                 end_time=end_time,
+                enforce_min_notice=True,
             )
             for slot in service_slots:
                 slot_copy = dict(slot)

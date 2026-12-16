@@ -52,28 +52,61 @@ class VariableRegistry:
         """Return all registered variable definitions."""
         return list(self._variables.values())
 
+    def _load_custom_variables(
+        self,
+        context: RuntimeContext,
+        db: Optional[Session],
+    ) -> Dict[str, str]:
+        if db is None or not getattr(context, "tenant_id", None):
+            return {}
+        try:
+            from ...models.operational_settings import TenantOperationalSettings
+            from ..sms.operational_settings_service import normalize_custom_variables
+
+            row = (
+                db.query(TenantOperationalSettings)
+                .filter(TenantOperationalSettings.tenant_id == context.tenant_id)
+                .first()
+            )
+            if row is None or not row.custom_variables_json:
+                return {}
+            return normalize_custom_variables(row.custom_variables_json)
+        except Exception as exc:
+            logger.warning("Failed to load custom variables for tenant %s: %s", context.tenant_id, exc)
+            return {}
+
     def resolve_variable(
         self,
         name: str,
         context: RuntimeContext,
         db: Optional[Session] = None,
+        *,
+        custom_vars: Optional[Dict[str, str]] = None,
     ) -> Tuple[bool, Any]:
-        """Resolve a variable value safely.
+        """Resolve a registered or tenant-custom variable value safely.
 
         Returns:
             Tuple of (is_resolved, value). If variable is unknown or resolution
             encounters an error, is_resolved is False.
         """
         var_def = self._variables.get(name)
-        if not var_def:
-            return False, None
+        if var_def is not None:
+            try:
+                val = var_def.resolver_func(context, db)
+                return True, val
+            except Exception as exc:
+                logger.warning("Failed to resolve variable '%s': %s", name, exc)
+                return False, None
 
-        try:
-            val = var_def.resolver_func(context, db)
-            return True, val
-        except Exception as exc:
-            logger.warning("Failed to resolve variable '%s': %s", name, exc)
-            return False, None
+        effective_custom = (
+            custom_vars
+            if custom_vars is not None
+            else self._load_custom_variables(context, db)
+        )
+        if name in effective_custom:
+            return True, effective_custom[name]
+
+        return False, None
 
     def interpolate(
         self,
@@ -82,23 +115,44 @@ class VariableRegistry:
         db: Optional[Session] = None,
         unresolved_vars: Optional[List[str]] = None,
     ) -> str:
-        """Interpolate all recognizable {{variable_name}} tokens in template.
+        """Interpolate ``{{variable_name}}`` and known single-brace ``{variable_name}`` tokens.
 
-        Unknown variables fail gracefully and are left untouched in the output.
-        Optionally records unresolvable variables into `unresolved_vars`.
+        - Unknown ``{{...}}`` tokens are left untouched and recorded in ``unresolved_vars``.
+        - Single-brace ``{...}`` tokens are ONLY substituted when the key matches a known
+          registered or tenant-custom variable; unknown ``{...}`` tokens (e.g. JSON snippets)
+          are never modified and never reported in ``unresolved_vars``.
         """
-        pattern = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+        custom_vars = self._load_custom_variables(context, db)
+        double_pattern = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+        single_pattern = re.compile(r"(?<!\{)\{\s*([a-zA-Z0-9_]+)\s*\}(?!\})")
 
-        def _replacer(match: re.Match) -> str:
+        def _double_replacer(match: re.Match) -> str:
             var_name = match.group(1)
-            is_resolved, val = self.resolve_variable(var_name, context, db)
+            is_resolved, val = self.resolve_variable(
+                var_name, context, db, custom_vars=custom_vars
+            )
             if is_resolved and val is not None:
                 return str(val)
             if unresolved_vars is not None:
                 unresolved_vars.append(var_name)
-            return match.group(0)  # leave untouched
+            return match.group(0)
 
-        return pattern.sub(_replacer, template)
+        rendered = double_pattern.sub(_double_replacer, template)
+
+        known_keys = set(self._variables.keys()) | set(custom_vars.keys())
+
+        def _single_replacer(match: re.Match) -> str:
+            var_name = match.group(1)
+            if var_name not in known_keys:
+                return match.group(0)
+            is_resolved, val = self.resolve_variable(
+                var_name, context, db, custom_vars=custom_vars
+            )
+            if is_resolved and val is not None:
+                return str(val)
+            return match.group(0)
+
+        return single_pattern.sub(_single_replacer, rendered)
 
 
 # Standard Resolvers with strict server-side tenant scoping
@@ -278,6 +332,129 @@ def _resolve_cancellation_window(context: RuntimeContext, db: Optional[Session])
     return f"{cutoff_minutes} minutes"
 
 
+def _get_tenant_datetime(context: RuntimeContext, db: Optional[Session]) -> datetime:
+    if context.location and context.location.timezone:
+        return _get_context_datetime(context)
+    if db is not None and context.tenant_id:
+        from ...models.tenant import Tenant
+
+        tenant = db.query(Tenant).filter(Tenant.id == context.tenant_id).first()
+        tz_str = (getattr(tenant, "timezone", None) or "UTC").strip() or "UTC"
+        try:
+            return datetime.now(ZoneInfo(tz_str))
+        except Exception:
+            pass
+    return _get_context_datetime(context)
+
+
+def _resolve_information_url(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve validated Tenant.website URL."""
+    if db is None:
+        return ""
+    from ...models.tenant import Tenant
+
+    tenant = db.query(Tenant).filter(Tenant.id == context.tenant_id).first()
+    if tenant is None:
+        return ""
+    return _validate_http_base_url(getattr(tenant, "website", None))
+
+
+def _resolve_when(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve relative date label in tenant timezone ('today', 'tomorrow', or weekday)."""
+    now_dt = _get_tenant_datetime(context, db)
+    extra = getattr(context, "extra", None) or {}
+    target_raw = extra.get("target_date") if isinstance(extra, dict) else None
+    if target_raw:
+        try:
+            target_dt = (
+                target_raw
+                if isinstance(target_raw, datetime)
+                else datetime.fromisoformat(str(target_raw))
+            )
+            delta_days = (target_dt.date() - now_dt.date()).days
+            if delta_days == 0:
+                return "today"
+            if delta_days == 1:
+                return "tomorrow"
+            return target_dt.strftime("%A, %B %d")
+        except Exception:
+            pass
+    return "today"
+
+
+def _resolve_when_day_part(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve local day part ('morning', 'afternoon', 'evening')."""
+    now_dt = _get_tenant_datetime(context, db)
+    if now_dt.hour < 12:
+        return "morning"
+    if now_dt.hour < 17:
+        return "afternoon"
+    return "evening"
+
+
+def _resolve_clock_time(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve local 12-hour clock time (e.g. '2:30 PM')."""
+    now_dt = _get_tenant_datetime(context, db)
+    formatted = now_dt.strftime("%I:%M %p").lstrip("0")
+    return formatted or now_dt.strftime("%I:%M %p")
+
+
+def _resolve_line_provider_name(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve active SMS account display name or assigned provider name."""
+    prov_name = _resolve_provider_name(context, db)
+    if prov_name and prov_name != "Our Provider":
+        return prov_name
+    if db is not None and context.tenant_id:
+        from ...models.sms_account import SmsAccount
+
+        acct = (
+            db.query(SmsAccount)
+            .filter(
+                SmsAccount.tenant_id == context.tenant_id,
+                SmsAccount.is_enabled.is_(True),
+            )
+            .order_by(SmsAccount.id.asc())
+            .first()
+        )
+        if acct is not None and getattr(acct, "display_name", None):
+            return str(acct.display_name).strip()
+    return prov_name
+
+
+def _resolve_service_addons(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve comma-separated active add-on names for the tenant."""
+    if db is None:
+        return ""
+    from ...models.addon import AddOn
+
+    addons = (
+        db.query(AddOn)
+        .filter(AddOn.tenant_id == context.tenant_id, AddOn.active.is_(True))
+        .order_by(AddOn.name.asc())
+        .all()
+    )
+    return ", ".join(a.name.strip() for a in addons if getattr(a, "name", None))
+
+
+def _resolve_booking_arrival_notes(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve tenant arrival parking instructions or welcome message."""
+    if db is None:
+        return ""
+    from ...models.operational_settings import TenantOperationalSettings
+
+    op_settings = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == context.tenant_id)
+        .first()
+    )
+    if op_settings is None:
+        return ""
+    parking = (op_settings.arrival_parking_instructions or "").strip()
+    if parking:
+        return parking
+    return (op_settings.arrival_welcome_message or "").strip()
+
+
 def create_default_variable_registry() -> VariableRegistry:
     """Instantiate and populate the central registry with standard variables."""
     reg = VariableRegistry()
@@ -369,6 +546,78 @@ def create_default_variable_registry() -> VariableRegistry:
             scope="tenant",
             resolver_func=_resolve_cancellation_window,
             description="Required advance cancellation notification window.",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="information_url",
+            source="database",
+            scope="tenant",
+            resolver_func=_resolve_information_url,
+            description="Tenant website / information URL.",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="line_information_url",
+            source="database",
+            scope="tenant",
+            resolver_func=_resolve_information_url,
+            description="Active line / tenant website information URL.",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="when",
+            source="system",
+            scope="system",
+            resolver_func=_resolve_when,
+            description="Relative date label in tenant timezone (e.g. today, tomorrow).",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="when_day_part",
+            source="system",
+            scope="system",
+            resolver_func=_resolve_when_day_part,
+            description="Local day part (morning, afternoon, evening).",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="clock_time",
+            source="system",
+            scope="system",
+            resolver_func=_resolve_clock_time,
+            description="Local 12-hour clock time (e.g. 2:30 PM).",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="line_provider_name",
+            source="database",
+            scope="provider",
+            resolver_func=_resolve_line_provider_name,
+            description="Active SMS line or assigned provider display name.",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="service_addons",
+            source="database",
+            scope="tenant",
+            resolver_func=_resolve_service_addons,
+            description="Comma-separated active service add-on names.",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="booking_arrival_notes",
+            source="database",
+            scope="tenant",
+            resolver_func=_resolve_booking_arrival_notes,
+            description="Arrival parking instructions or welcome message.",
         )
     )
     return reg

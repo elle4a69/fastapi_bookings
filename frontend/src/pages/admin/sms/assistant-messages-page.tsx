@@ -107,6 +107,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
   // Global Header Toggles (hydrated from GET /api/admin/operational-settings)
   const [globalAiActive, setGlobalAiActive] = useState(true);
   const [globalTrainActive, setGlobalTrainActive] = useState(false);
+  const [showMessageAvatars, setShowMessageAvatars] = useState(true);
   const [aiTogglesSaving, setAiTogglesSaving] = useState(false);
 
   // Action in-flight state
@@ -156,18 +157,22 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
     }
   }, []);
 
-  // Hydrate Global AI & Training Mode toggles from authoritative tenant operational settings
+  // Hydrate Global AI, Training Mode & avatar display toggles from authoritative tenant operational settings
   const loadAiToggles = useCallback(async () => {
     try {
       const cfg = await apiClient.get<{
         global_ai_enabled?: boolean;
         training_mode_enabled?: boolean;
+        show_message_avatars?: boolean;
       }>("/api/admin/operational-settings");
       if (typeof cfg.global_ai_enabled === "boolean") {
         setGlobalAiActive(cfg.global_ai_enabled);
       }
       if (typeof cfg.training_mode_enabled === "boolean") {
         setGlobalTrainActive(cfg.training_mode_enabled);
+      }
+      if (typeof cfg.show_message_avatars === "boolean") {
+        setShowMessageAvatars(cfg.show_message_avatars);
       }
     } catch (err: any) {
       toast.error(err?.message || "Failed to load AI toggle settings.");
@@ -802,9 +807,11 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
                       className="w-full flex items-start gap-3 p-3.5 text-left hover:bg-muted/50 transition-colors cursor-pointer group"
                     >
                       {/* Gradient Avatar */}
-                      <div className="h-11 w-11 shrink-0 rounded-full bg-gradient-to-tr from-indigo-500 to-violet-600 text-white font-bold flex items-center justify-center text-sm shadow-sm">
-                        {initials}
-                      </div>
+                      {showMessageAvatars && (
+                        <div className="h-11 w-11 shrink-0 rounded-full bg-gradient-to-tr from-indigo-500 to-violet-600 text-white font-bold flex items-center justify-center text-sm shadow-sm">
+                          {initials}
+                        </div>
+                      )}
 
                       {/* Thread Info */}
                       <div className="flex-1 min-w-0">
@@ -1120,6 +1127,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
                 onSubmitCorrection={handleSubmitCorrection}
                 bookingUrl={bookingUrl}
                 customerName={activeConv?.client_name}
+                showMessageAvatars={showMessageAvatars}
                 actionInFlight={actionInFlight}
               />
             </div>

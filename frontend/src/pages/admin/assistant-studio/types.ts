@@ -105,6 +105,7 @@ export interface VariableItem {
   source: string;
   resolved_value: string | null;
   description: string;
+  editable?: boolean;
 }
 
 export interface LiveToolItem {

@@ -216,6 +216,12 @@ class VariableItemResponse(BaseModel):
     source: str
     resolved_value: Optional[str]
     description: str
+    editable: bool = False
+
+
+class UpdateBusinessVariablesRequest(BaseModel):
+    custom_variables: Optional[Dict[str, str]] = None
+    information_url: Optional[str] = Field(None, max_length=2000)
 
 
 class LiveToolResponse(BaseModel):
@@ -1208,18 +1214,18 @@ def run_dataset_import(
 # 7. Variables & Server-Enforced Tools Registry
 # ===========================================================================
 
-@router.get("/variables", response_model=List[VariableItemResponse])
-def get_variables_registry(
-    provider_id: Optional[int] = Query(None),
-    tenant: Tenant = Depends(get_current_tenant),
-    _admin: User = Depends(get_current_admin),
-    db: Session = Depends(get_db),
+def _build_variables_response(
+    db: Session,
+    tenant_id: int,
+    provider_id: Optional[int] = None,
 ) -> List[VariableItemResponse]:
-    """Return registered prompt variables with live resolved values for this scope."""
-    validate_tenant_provider(db, tenant.id, provider_id)
+    from ...services.sms.operational_settings_service import (
+        get_or_create_operational_settings,
+        normalize_custom_variables,
+    )
 
     context = RuntimeContext(
-        tenant_id=tenant.id,
+        tenant_id=tenant_id,
         provider_id=provider_id,
         channel_type=ChannelType.SIMULATED.value,
     )
@@ -1234,8 +1240,95 @@ def get_variables_registry(
                 source=var_def.source,
                 resolved_value=str(val) if is_res and val is not None else None,
                 description=var_def.description,
+                editable=(var_def.name == "information_url"),
             )
         )
+
+    op_row = get_or_create_operational_settings(db, tenant_id)
+    custom_vars = normalize_custom_variables(op_row.custom_variables_json)
+    for key, val in sorted(custom_vars.items()):
+        items.append(
+            VariableItemResponse(
+                name=f"{{{{{key}}}}}",
+                scope="tenant",
+                source="custom",
+                resolved_value=val,
+                description="Custom tenant business variable.",
+                editable=True,
+            )
+        )
+    return items
+
+
+@router.get("/variables", response_model=List[VariableItemResponse])
+def get_variables_registry(
+    provider_id: Optional[int] = Query(None),
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> List[VariableItemResponse]:
+    """Return registered standard and custom prompt variables with live resolved values."""
+    validate_tenant_provider(db, tenant.id, provider_id)
+    items = _build_variables_response(db, tenant.id, provider_id=provider_id)
+    db.commit()
+    return items
+
+
+@router.put("/variables", response_model=List[VariableItemResponse])
+def update_business_variables(
+    payload: UpdateBusinessVariablesRequest,
+    provider_id: Optional[int] = Query(None),
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> List[VariableItemResponse]:
+    """Persist editable tenant custom business variables and/or Tenant.website (information_url)."""
+    from urllib.parse import urlparse
+    from ...services.sms.operational_settings_service import (
+        get_or_create_operational_settings,
+        validate_custom_variables_strict,
+    )
+
+    validate_tenant_provider(db, tenant.id, provider_id)
+    fields_set = payload.model_fields_set
+
+    if "custom_variables" in fields_set and payload.custom_variables is not None:
+        try:
+            validated = validate_custom_variables_strict(payload.custom_variables)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from None
+        reserved_names = {v.name for v in default_variable_registry.list_variables()}
+        collisions = sorted(set(validated.keys()) & reserved_names)
+        if collisions:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot override built-in system variables: {', '.join(collisions)}",
+            )
+        op_row = get_or_create_operational_settings(db, tenant.id)
+        op_row.custom_variables_json = validated
+        op_row.config_version = int(op_row.config_version or 1) + 1
+
+    if "information_url" in fields_set:
+        raw_url = (payload.information_url or "").strip()
+        if raw_url:
+            parsed = urlparse(raw_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or any(
+                ch.isspace() for ch in raw_url
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="information_url must be a valid http:// or https:// URL.",
+                )
+            tenant.website = raw_url.rstrip("/")
+        else:
+            tenant.website = None
+
+    db.flush()
+    items = _build_variables_response(db, tenant.id, provider_id=provider_id)
+    db.commit()
     return items
 
 

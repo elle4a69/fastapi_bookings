@@ -463,7 +463,13 @@ def _available_provider_slots(db: Session, form: BookingForm, resolved: dict, st
     by_time: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for provider in filter(None, providers):
         for slot in scheduling_service.compute_availability(
-            db, service=service, provider=provider, location=location, start_time=start, end_time=end
+            db,
+            service=service,
+            provider=provider,
+            location=location,
+            start_time=start,
+            end_time=end,
+            enforce_min_notice=True,
         ):
             key = (slot["start_time"], slot["end_time"])
             by_time[key].append({**slot, "provider_id": provider.id})
