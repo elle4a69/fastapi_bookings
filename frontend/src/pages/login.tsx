@@ -34,6 +34,7 @@ type AdminAuthResponse = {
 type PublicAuthConfig = {
   google_client_id: string
   google_sso_enabled: boolean
+  tenant_subdomain?: string
 }
 
 function requestedAdminPath(state: unknown): unknown {
@@ -83,10 +84,12 @@ export default function LoginPage() {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [authConfig, setAuthConfig] = useState<PublicAuthConfig | null>(null)
+  const [resolvedCompany, setResolvedCompany] = useState<string | null>(null)
   const [showTokenTester, setShowTokenTester] = useState(false)
   const [manualToken, setManualToken] = useState("")
   const [isGoogleSubmitting, setIsGoogleSubmitting] = useState(false)
   const returnPath = safePostLoginReturnPath(requestedAdminPath(location.state))
+  const effectiveCompany = resolvedCompany || tenant
 
   const handleAuthSuccess = useCallback(async (data?: AdminAuthResponse["data"]) => {
     if (!data?.access_token) {
@@ -97,14 +100,15 @@ export default function LoginPage() {
     navigate(returnPath, { replace: true })
   }, [navigate, refreshUser, returnPath])
 
-  const handleGoogleLogin = useCallback(async (idToken: string) => {
-    if (!tenant) return
+  const handleGoogleLogin = useCallback(async (idToken: string, companyOverride?: string) => {
+    const targetCompany = companyOverride || effectiveCompany
+    if (!targetCompany) return
     setError(null)
     setIsGoogleSubmitting(true)
     try {
       const response = await apiClient.post<AdminAuthResponse>("/api/admin/auth/google", {
         id_token: idToken.trim(),
-        company: tenant,
+        company: targetCompany,
       })
       if (!response.ok || !response.data?.access_token) {
         throw new Error("Google authentication rejected by server")
@@ -116,7 +120,7 @@ export default function LoginPage() {
     } finally {
       setIsGoogleSubmitting(false)
     }
-  }, [tenant, handleAuthSuccess])
+  }, [effectiveCompany, handleAuthSuccess])
 
   // Load public auth configuration from server
   useEffect(() => {
@@ -127,6 +131,13 @@ export default function LoginPage() {
         if (isMounted && res?.ok && res.data) {
           const effectiveClientId = res.data.google_client_id || (import.meta.env.VITE_GOOGLE_CLIENT_ID as string) || ""
           setAuthConfig({ ...res.data, google_client_id: effectiveClientId })
+          const resolvedSubdomain =
+            typeof res.data.tenant_subdomain === "string" && res.data.tenant_subdomain.trim()
+              ? res.data.tenant_subdomain.trim()
+              : undefined
+          if (resolvedSubdomain) {
+            setResolvedCompany(resolvedSubdomain)
+          }
           if (effectiveClientId) {
             // Dynamically load Google Identity Services if client ID is configured
             if (!document.getElementById("google-gsi-client")) {
@@ -143,7 +154,7 @@ export default function LoginPage() {
                     client_id: effectiveClientId,
                     callback: (response: { credential?: string }) => {
                       if (response?.credential) {
-                        handleGoogleLogin(response.credential)
+                        handleGoogleLogin(response.credential, resolvedSubdomain)
                       }
                     },
                   })
@@ -180,7 +191,7 @@ export default function LoginPage() {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!tenant || isSubmitting) {
+    if (!effectiveCompany || isSubmitting) {
       return
     }
 
@@ -189,7 +200,7 @@ export default function LoginPage() {
 
     try {
       const response = await apiClient.post<AdminAuthResponse>("/api/admin/auth", {
-        company: tenant,
+        company: effectiveCompany,
         login: login.trim(),
         password,
       })

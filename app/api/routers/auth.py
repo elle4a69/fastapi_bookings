@@ -254,7 +254,9 @@ def public_login(
 
 
 @router.get("/public/auth/config", tags=["auth"])
-def get_public_auth_config():
+def get_public_auth_config(
+    tenant: Tenant = Depends(get_current_tenant),
+):
     """Return public authentication configuration for frontend clients."""
     from ...core.config import Settings
     current_settings = Settings()
@@ -263,6 +265,7 @@ def get_public_auth_config():
         "data": {
             "google_client_id": current_settings.GOOGLE_CLIENT_ID or "",
             "google_sso_enabled": True,
+            "tenant_subdomain": tenant.subdomain,
         },
     }
 
