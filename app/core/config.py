@@ -353,6 +353,29 @@ class Settings(BaseSettings):
         description="Force ICE relay-only transport for Arrival WebRTC calls",
     )
 
+    # Android Companion APK OTA Metadata
+    ANDROID_APP_VERSION_CODE: int = Field(
+        1,
+        ge=1,
+        description="Latest Android companion APK versionCode for OTA updates",
+    )
+    ANDROID_APP_VERSION_NAME: str = Field(
+        "1.0.0",
+        description="Latest Android companion APK versionName for OTA updates",
+    )
+    ANDROID_APP_DOWNLOAD_URL: str = Field(
+        "",
+        description="HTTPS URL for downloading the latest Android companion APK",
+    )
+    ANDROID_APP_RELEASE_NOTES: str = Field(
+        "",
+        description="Optional release notes for the latest Android companion APK",
+    )
+    ANDROID_APP_SHA256: str = Field(
+        "",
+        description="Optional SHA-256 hex digest of the Android companion APK",
+    )
+
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
         if self.BUSINESS_ASSISTANT_ROLLOUT_STAGE not in ("disabled", "internal_synthetic", "owner_staging", "enabled"):

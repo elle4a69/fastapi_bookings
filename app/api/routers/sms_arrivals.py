@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -56,8 +56,10 @@ from ...services.sms.arrival_service import (
     mark_customer_arrived,
     serialize_arrival_message,
     serialize_call_session,
+    session_ids_with_customer_messages,
 )
 from ...services.sms.operational_settings_service import get_or_create_operational_settings
+from ...services.sms.operations_service import validate_and_save_mms_image
 
 router = APIRouter(prefix="/sms/arrivals", tags=["sms-arrivals"])
 
@@ -215,10 +217,18 @@ async def list_arrivals(
     """List structural arrival state without bearer tokens or customer PII."""
 
     now = datetime.now(timezone.utc)
+    scoped_items = list_tenant_arrivals(db, tenant_id=tenant.id)
+    customer_msg_session_ids = session_ids_with_customer_messages(
+        db, [s.session.id for s in scoped_items]
+    )
     results: list[ArrivalListItem] = []
-    for scoped in list_tenant_arrivals(db, tenant_id=tenant.id):
+    for scoped in scoped_items:
         expires_at = arrival_expires_at(scoped.session, scoped.booking)
         lifecycle_state = compute_arrival_state(scoped.session, scoped.booking, now=now)
+        confirmed_arrived = bool(
+            scoped.session.arrived_at is not None
+            and scoped.session.id in customer_msg_session_ids
+        )
         results.append(
             ArrivalListItem(
                 id=scoped.session.id,
@@ -229,6 +239,7 @@ async def list_arrivals(
                 service_id=scoped.booking.service_id,
                 location_id=scoped.booking.location_id,
                 state=lifecycle_state,
+                confirmed_arrived=confirmed_arrived,
                 arrived_at=scoped.session.arrived_at,
                 acknowledged_at=scoped.session.acknowledged_at,
                 created_at=scoped.session.created_at,
@@ -366,6 +377,94 @@ async def reply_to_arrival(
             body=payload.body,
             quick_reply_slot=payload.quick_reply_slot,
             is_room_details=payload.is_room_details,
+        )
+    except ArrivalNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session not found.",
+        ) from None
+    except ArrivalDeliveryError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from None
+    except ArrivalStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from None
+
+    db.commit()
+    db.refresh(message)
+    return AdminArrivalReplyResponse(
+        message=ArrivalMessageItem(**serialize_arrival_message(message)),
+        concierge_enabled=bool(scoped.session.concierge_enabled),
+        sms_dispatched=bool(meta["sms_dispatched"]),
+        room_details_triggered=bool(meta["room_details_triggered"]),
+        voice_guard_until=meta["voice_guard_until"],
+        booking_end_alarm_at=meta["booking_end_alarm_at"],
+    )
+
+
+@router.post(
+    "/{arrival_id}/messages/mms",
+    response_model=AdminArrivalReplyResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def reply_to_arrival_mms(
+    arrival_id: DatabaseId,
+    image: UploadFile = File(...),
+    body: str = Form(""),
+    is_room_details: bool = Form(False),
+    tenant: Tenant = Depends(get_current_tenant),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> AdminArrivalReplyResponse:
+    """Upload an ad-hoc MMS photo and post it as a staff arrival reply with fail-closed delivery."""
+
+    try:
+        scoped_check = get_tenant_arrival_detail(
+            db, tenant_id=tenant.id, arrival_id=arrival_id
+        )
+    except ArrivalNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arrival session not found.",
+        ) from None
+    if scoped_check.session.status == "closed" or scoped_check.session.closed_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot reply to a closed arrival session.",
+        )
+
+    raw_bytes = await image.read()
+    try:
+        saved_meta = validate_and_save_mms_image(raw_bytes)
+    except OverflowError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from None
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from None
+
+    saved_rel_path = saved_meta["media_rel_path"]
+    saved_content_type = saved_meta.get("content_type")
+
+    try:
+        scoped, message, meta = create_staff_arrival_message(
+            db,
+            tenant_id=tenant.id,
+            arrival_id=arrival_id,
+            actor_user_id=admin.id,
+            body=body,
+            is_room_details=is_room_details,
+            media_rel_path=saved_rel_path,
+            media_content_type=saved_content_type,
         )
     except ArrivalNotFoundError:
         raise HTTPException(

@@ -13,14 +13,18 @@ from ...models.sms_account import SmsAccount
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
 from ...models.sms_outbox import SmsOutboundJob, SmsConversationEvent, SmsAiJob, SmsNote
+from ...models.sms_receipt import SmsDeliveryReceipt
+from ...models.bulk_sms import SmsOptOut
 from ...models.sms_quick_tool import SmsQuickTool
 from ...models.curated_memory import KnowledgeProposal
 from ...models.learning_event import LearningEvent, compute_text_diff
 from ...models.client import Client
 from ...services.sms.pii_scrubber import scrub_pii
+from ...services.sms.transports.base import normalize_sms_destination
 from ...schemas.learning_event import LearningEventRead, LearningEventSummary
 from ...schemas.sms_conversation import (
     SmsConversationResponse,
+    SmsContactNameUpdate,
     SmsConversationControlsUpdate,
     SmsQuickToolItem,
     SmsQuickToolCreate,
@@ -170,6 +174,63 @@ async def clear_review_tags(
     }
 
 
+def _get_opted_out_set(db: Session, tenant_id: int) -> set[tuple[int, str]]:
+    rows = (
+        db.query(SmsOptOut.sms_account_id, SmsOptOut.phone_e164)
+        .filter(
+            SmsOptOut.tenant_id == tenant_id,
+            SmsOptOut.opted_out.is_(True),
+        )
+        .all()
+    )
+    opted_out: set[tuple[int, str]] = set()
+    for account_id, phone in rows:
+        if account_id is None or not phone:
+            continue
+        norm = normalize_sms_destination(phone) or phone
+        opted_out.add((int(account_id), norm))
+        opted_out.add((int(account_id), phone))
+    return opted_out
+
+
+def _is_conversation_opted_out(
+    conv: SmsConversation,
+    opted_out_set: set[tuple[int, str]],
+) -> bool:
+    if conv.sms_account_id is None or not conv.customer_address:
+        return False
+    norm = normalize_sms_destination(conv.customer_address) or conv.customer_address
+    return (
+        (int(conv.sms_account_id), norm) in opted_out_set
+        or (int(conv.sms_account_id), conv.customer_address) in opted_out_set
+    )
+
+
+def _serialize_conversation(
+    conv: SmsConversation,
+    *,
+    is_opted_out: bool = False,
+) -> SmsConversationResponse:
+    return SmsConversationResponse(
+        id=conv.id,
+        tenant_id=conv.tenant_id,
+        provider_id=conv.provider_id,
+        sms_account_id=conv.sms_account_id,
+        customer_address=conv.customer_address,
+        client_id=conv.client_id,
+        client_name=conv.client.name if conv.client else None,
+        state=conv.state,
+        unread_count=conv.unread_count,
+        is_pinned=bool(conv.is_pinned),
+        is_blocked=bool(conv.is_blocked),
+        is_opted_out=bool(is_opted_out),
+        ai_enabled=bool(conv.ai_enabled),
+        last_activity_at=conv.last_activity_at,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
 @router.get("", response_model=List[SmsConversationResponse])
 async def list_conversations(
     provider_id: Optional[int] = None,
@@ -199,11 +260,20 @@ async def list_conversations(
         query = query.filter(SmsConversation.is_pinned.is_(True))
     if search and search.strip():
         term = f"%{search.strip()}%"
-        query = query.outerjoin(Client, Client.id == SmsConversation.client_id).filter(
-            or_(
-                SmsConversation.customer_address.ilike(term),
-                Client.name.ilike(term),
+        matching_msg_conv_ids = db.query(SmsMessage.conversation_id).filter(
+            SmsMessage.tenant_id == tenant.id,
+            SmsMessage.body.ilike(term),
+        )
+        query = (
+            query.outerjoin(Client, Client.id == SmsConversation.client_id)
+            .filter(
+                or_(
+                    SmsConversation.customer_address.ilike(term),
+                    Client.name.ilike(term),
+                    SmsConversation.id.in_(matching_msg_conv_ids),
+                )
             )
+            .distinct()
         )
 
     # Sort pinned conversations first, then by last activity
@@ -212,30 +282,16 @@ async def list_conversations(
         SmsConversation.last_activity_at.desc(),
     ).all()
 
+    opted_out_set = _get_opted_out_set(db, tenant.id)
+
     # Map to response format
-    result = []
-    for conv in conversations:
-        client_name = conv.client.name if conv.client else None
-        result.append(
-            SmsConversationResponse(
-                id=conv.id,
-                tenant_id=conv.tenant_id,
-                provider_id=conv.provider_id,
-                sms_account_id=conv.sms_account_id,
-                customer_address=conv.customer_address,
-                client_id=conv.client_id,
-                client_name=client_name,
-                state=conv.state,
-                unread_count=conv.unread_count,
-                is_pinned=bool(conv.is_pinned),
-                is_blocked=bool(conv.is_blocked),
-                ai_enabled=bool(conv.ai_enabled),
-                last_activity_at=conv.last_activity_at,
-                created_at=conv.created_at,
-                updated_at=conv.updated_at,
-            )
+    return [
+        _serialize_conversation(
+            conv,
+            is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
         )
-    return result
+        for conv in conversations
+    ]
 
 
 @router.post("/catch-up")
@@ -1246,22 +1302,87 @@ async def get_conversation(
         conv.unread_count = 0
         db.commit()
 
-    return SmsConversationResponse(
-        id=conv.id,
-        tenant_id=conv.tenant_id,
-        provider_id=conv.provider_id,
-        sms_account_id=conv.sms_account_id,
-        customer_address=conv.customer_address,
-        client_id=conv.client_id,
-        client_name=conv.client.name if conv.client else None,
-        state=conv.state,
-        unread_count=conv.unread_count,
-        is_pinned=bool(conv.is_pinned),
-        is_blocked=bool(conv.is_blocked),
-        ai_enabled=bool(conv.ai_enabled),
-        last_activity_at=conv.last_activity_at,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
+    opted_out_set = _get_opted_out_set(db, tenant.id)
+    return _serialize_conversation(
+        conv,
+        is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
+    )
+
+
+@router.patch("/{conversation_id}/contact", response_model=SmsConversationResponse)
+async def update_conversation_contact(
+    conversation_id: DatabaseId,
+    payload: SmsContactNameUpdate,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Rename the linked Client for a conversation, reusing an existing non-deleted Client by phone when available."""
+    conv = get_scoped_conversation(
+        db, tenant_id=tenant.id, conversation_id=conversation_id
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    cleaned_name = payload.name.strip()
+    if not cleaned_name:
+        raise HTTPException(status_code=422, detail="Contact name must not be blank.")
+
+    client = None
+    if conv.client_id is not None:
+        client = (
+            db.query(Client)
+            .filter(
+                Client.id == conv.client_id,
+                Client.tenant_id == tenant.id,
+                Client.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if client is not None:
+            client.name = cleaned_name
+
+    if client is None:
+        norm_addr = normalize_sms_destination(conv.customer_address)
+        phone_candidates = [p for p in {conv.customer_address, norm_addr} if p]
+        if phone_candidates:
+            client = (
+                db.query(Client)
+                .filter(
+                    Client.tenant_id == tenant.id,
+                    Client.deleted_at.is_(None),
+                    Client.phone.in_(phone_candidates),
+                )
+                .order_by(Client.id.asc())
+                .first()
+            )
+        if client is not None:
+            client.name = cleaned_name
+            conv.client_id = client.id
+        else:
+            client = Client(
+                tenant_id=tenant.id,
+                name=cleaned_name,
+                phone=norm_addr or conv.customer_address,
+            )
+            db.add(client)
+            db.flush()
+            conv.client_id = client.id
+
+    record_event(
+        db,
+        conversation_id=conv.id,
+        event_type="contact_renamed",
+        actor_id=admin_user.id,
+        metadata={"client_id": client.id},
+    )
+    db.commit()
+    db.refresh(conv)
+
+    opted_out_set = _get_opted_out_set(db, tenant.id)
+    return _serialize_conversation(
+        conv,
+        is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
     )
 
 
@@ -2043,6 +2164,72 @@ async def get_message_mms_media(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.delete("/{conversation_id}/messages/{message_id}", status_code=status.HTTP_200_OK)
+async def delete_conversation_message(
+    conversation_id: DatabaseId,
+    message_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    admin_user: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """FK-safely delete a single message from a tenant-scoped SMS conversation."""
+    conv = get_scoped_conversation(
+        db, tenant_id=tenant.id, conversation_id=conversation_id
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    msg = (
+        db.query(SmsMessage)
+        .filter(
+            SmsMessage.id == message_id,
+            SmsMessage.conversation_id == conv.id,
+            SmsMessage.tenant_id == tenant.id,
+        )
+        .first()
+    )
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found.")
+
+    active_processing_job = (
+        db.query(SmsOutboundJob)
+        .filter(
+            SmsOutboundJob.message_id == msg.id,
+            SmsOutboundJob.status == "PROCESSING",
+        )
+        .first()
+    )
+    if active_processing_job is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete message while outbound delivery is actively processing.",
+        )
+
+    db.query(SmsOutboundJob).filter(SmsOutboundJob.message_id == msg.id).delete(
+        synchronize_session=False
+    )
+    db.query(SmsDeliveryReceipt).filter(SmsDeliveryReceipt.message_id == msg.id).delete(
+        synchronize_session=False
+    )
+    db.query(SmsMessage).filter(SmsMessage.parent_message_id == msg.id).update(
+        {SmsMessage.parent_message_id: None}, synchronize_session=False
+    )
+    db.query(SmsAiJob).filter(SmsAiJob.source_message_id == msg.id).update(
+        {SmsAiJob.source_message_id: None}, synchronize_session=False
+    )
+
+    db.delete(msg)
+    record_event(
+        db,
+        conversation_id=conv.id,
+        event_type="message_deleted",
+        actor_id=admin_user.id,
+        metadata={"message_id": message_id},
+    )
+    db.commit()
+    return {"ok": True, "deleted_message_id": message_id}
 
 
 @router.delete("/{conversation_id}", status_code=status.HTTP_200_OK)

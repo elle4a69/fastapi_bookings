@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { apiClient } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
-import { Plus, Clock, Save, Trash2, ChevronRight } from "lucide-react";
+import { Plus, Clock, Save, Trash2, ChevronRight, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { MobilePageShell, MobileBackButton } from "@/components/ui/mobile-page-shell";
 
@@ -20,6 +20,41 @@ interface ReminderRule {
   offset_minutes: number;
   template_id: string;
   active: boolean;
+  conditions_json: string | null;
+  min_lead_time_minutes: number;
+}
+
+const DEFAULT_MIN_LEAD_TIME_MINUTES = 120;
+
+function parseMinLeadTimeMinutes(raw: string | null | undefined): number {
+  if (!raw || typeof raw !== "string") return DEFAULT_MIN_LEAD_TIME_MINUTES;
+  try {
+    const parsed = JSON.parse(raw);
+    const val = Number(parsed?.min_lead_time_minutes);
+    if (Number.isFinite(val) && val >= 0) return Math.floor(val);
+  } catch {
+    // Ignore malformed JSON and use default
+  }
+  return DEFAULT_MIN_LEAD_TIME_MINUTES;
+}
+
+function buildConditionsJson(
+  existingRaw: string | null | undefined,
+  minLeadTimeMinutes: number,
+): string {
+  let obj: Record<string, unknown> = {};
+  if (existingRaw && typeof existingRaw === "string") {
+    try {
+      const parsed = JSON.parse(existingRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = { ...parsed };
+      }
+    } catch {
+      // Start fresh if existing string wasn't valid JSON
+    }
+  }
+  obj.min_lead_time_minutes = Math.max(0, Math.floor(minLeadTimeMinutes));
+  return JSON.stringify(obj);
 }
 
 interface Template {
@@ -48,27 +83,47 @@ export default function RemindersPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [seedingDefaults, setSeedingDefaults] = useState(false);
+  const hasAutoSeededRef = useRef(false);
 
-  const fetchData = useCallback(async (selectId?: string) => {
+  const normalizeRules = (rList: any[]): ReminderRule[] =>
+    rList.map((r: any) => ({
+      id: String(r.id),
+      name: r.name || "Untitled Rule",
+      channel: (r.channel === "sms" || r.channel === "push" ? r.channel : "email") as ReminderRule["channel"],
+      event_type: (r.event_type === "booking.confirmed" ? "booking.confirmed" : "booking.start") as ReminderRule["event_type"],
+      timing: (r.timing === "after" ? "after" : "before") as ReminderRule["timing"],
+      offset_minutes: Number(r.offset_minutes ?? 60),
+      template_id: r.template_id != null ? String(r.template_id) : "",
+      active: Boolean(r.active ?? true),
+      conditions_json: typeof r.conditions_json === "string" ? r.conditions_json : null,
+      min_lead_time_minutes: parseMinLeadTimeMinutes(r.conditions_json),
+    }));
+
+  const fetchData = useCallback(async (selectId?: string, allowInitialSeed = false) => {
     try {
       setLoading(true);
       const [rulesRes, templatesRes] = await Promise.all([
         apiClient.get<any>("/api/admin/reminder-rules"),
         apiClient.get<any>("/api/admin/notification-templates"),
       ]);
-      const rList = Array.isArray(rulesRes) ? rulesRes : rulesRes?.data || [];
+      let rList = Array.isArray(rulesRes) ? rulesRes : rulesRes?.data || [];
       const tList = Array.isArray(templatesRes) ? templatesRes : templatesRes?.data || [];
 
-      const normalizedRules: ReminderRule[] = rList.map((r: any) => ({
-        id: String(r.id),
-        name: r.name || "Untitled Rule",
-        channel: (r.channel === "sms" || r.channel === "push" ? r.channel : "email") as ReminderRule["channel"],
-        event_type: (r.event_type === "booking.confirmed" ? "booking.confirmed" : "booking.start") as ReminderRule["event_type"],
-        timing: (r.timing === "after" ? "after" : "before") as ReminderRule["timing"],
-        offset_minutes: Number(r.offset_minutes ?? 60),
-        template_id: r.template_id != null ? String(r.template_id) : "",
-        active: Boolean(r.active ?? true),
-      }));
+      if (allowInitialSeed && rList.length === 0 && !hasAutoSeededRef.current) {
+        hasAutoSeededRef.current = true;
+        try {
+          const seededRes = await apiClient.post<any>("/api/admin/reminder-rules/seed-defaults", {});
+          const seededList = Array.isArray(seededRes) ? seededRes : seededRes?.data || [];
+          if (seededList.length > 0) {
+            rList = seededList;
+          }
+        } catch {
+          // Non-fatal: user can still manually create or restore defaults
+        }
+      }
+
+      const normalizedRules = normalizeRules(rList);
 
       const normalizedTemplates: Template[] = tList.map((t: any) => ({
         id: String(t.id),
@@ -94,8 +149,22 @@ export default function RemindersPage() {
   }, []);
 
   useEffect(() => {
-    fetchData();
+    void fetchData(undefined, true);
   }, [fetchData]);
+
+  const handleSeedDefaults = async () => {
+    if (seedingDefaults) return;
+    setSeedingDefaults(true);
+    try {
+      await apiClient.post("/api/admin/reminder-rules/seed-defaults", {});
+      toast.success("Default reminder rules restored.");
+      await fetchData(undefined, false);
+    } catch {
+      toast.error("Failed to restore default reminder rules.");
+    } finally {
+      setSeedingDefaults(false);
+    }
+  };
 
   const handleSave = async () => {
     if (!selectedRule) return;
@@ -114,6 +183,12 @@ export default function RemindersPage() {
         offset_minutes: isConfirmation ? 0 : Math.max(1, Number(selectedRule.offset_minutes) || 60),
         template_id: selectedRule.template_id ? Number(selectedRule.template_id) : null,
         active: selectedRule.active,
+        conditions_json: isConfirmation
+          ? selectedRule.conditions_json
+          : buildConditionsJson(
+              selectedRule.conditions_json,
+              selectedRule.min_lead_time_minutes,
+            ),
       };
 
       let savedId: string | undefined;
@@ -169,6 +244,8 @@ export default function RemindersPage() {
       offset_minutes: 60,
       template_id: "",
       active: true,
+      conditions_json: JSON.stringify({ min_lead_time_minutes: DEFAULT_MIN_LEAD_TIME_MINUTES }),
+      min_lead_time_minutes: DEFAULT_MIN_LEAD_TIME_MINUTES,
     };
     setRules([newRule, ...rules]);
     setSelectedRule(newRule);
@@ -210,7 +287,20 @@ export default function RemindersPage() {
               {loading ? (
                 <div className="p-6 text-center text-xs text-muted-foreground">Loading rules...</div>
               ) : rules.length === 0 ? (
-                <div className="p-6 text-center text-xs text-muted-foreground">No reminder rules defined.</div>
+                <div className="p-6 text-center text-xs text-muted-foreground space-y-3">
+                  <p>No reminder rules defined.</p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={seedingDefaults}
+                    onClick={() => void handleSeedDefaults()}
+                    className="h-8 gap-1.5 text-xs"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {seedingDefaults ? "Restoring..." : "Restore Default Rules"}
+                  </Button>
+                </div>
               ) : (
                 <div className="flex flex-col p-2 space-y-1">
                   {rules.map((rule) => (
@@ -323,34 +413,59 @@ export default function RemindersPage() {
                 </div>
 
                 {selectedRule.event_type === "booking.start" && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                      <div className="space-y-1.5">
+                        <Label className="text-xs font-semibold">Offset (Minutes)</Label>
+                        <Input
+                          type="number"
+                          min={1}
+                          value={selectedRule.offset_minutes}
+                          onChange={(e) =>
+                            setSelectedRule({
+                              ...selectedRule,
+                              offset_minutes: Math.max(0, parseInt(e.target.value, 10) || 0),
+                            })
+                          }
+                          className="h-10 min-h-[44px] text-xs sm:text-sm"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label className="text-xs font-semibold">Timing</Label>
+                        <select
+                          className="flex h-10 min-h-[44px] w-full rounded-md border border-input bg-background px-3 py-2 text-xs sm:text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 touch-manipulation"
+                          value={selectedRule.timing}
+                          onChange={(e) =>
+                            setSelectedRule({ ...selectedRule, timing: e.target.value as "before" | "after" })
+                          }
+                        >
+                          <option value="before">Before Booking Start</option>
+                          <option value="after">After Booking Start</option>
+                        </select>
+                      </div>
+                    </div>
+
                     <div className="space-y-1.5">
-                      <Label className="text-xs font-semibold">Offset (Minutes)</Label>
+                      <Label htmlFor="min-lead-time-input" className="text-xs font-semibold">
+                        Minimum Lead Time (Minutes)
+                      </Label>
                       <Input
+                        id="min-lead-time-input"
                         type="number"
-                        min={1}
-                        value={selectedRule.offset_minutes}
+                        min={0}
+                        value={selectedRule.min_lead_time_minutes}
                         onChange={(e) =>
                           setSelectedRule({
                             ...selectedRule,
-                            offset_minutes: Math.max(0, parseInt(e.target.value, 10) || 0),
+                            min_lead_time_minutes: Math.max(0, parseInt(e.target.value, 10) || 0),
                           })
                         }
                         className="h-10 min-h-[44px] text-xs sm:text-sm"
                       />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs font-semibold">Timing</Label>
-                      <select
-                        className="flex h-10 min-h-[44px] w-full rounded-md border border-input bg-background px-3 py-2 text-xs sm:text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 touch-manipulation"
-                        value={selectedRule.timing}
-                        onChange={(e) =>
-                          setSelectedRule({ ...selectedRule, timing: e.target.value as "before" | "after" })
-                        }
-                      >
-                        <option value="before">Before Booking Start</option>
-                        <option value="after">After Booking Start</option>
-                      </select>
+                      <p className="text-[11px] text-muted-foreground">
+                        Skip sending this reminder if the booking was created fewer than this many
+                        minutes before the appointment start time (default 120 mins).
+                      </p>
                     </div>
                   </div>
                 )}

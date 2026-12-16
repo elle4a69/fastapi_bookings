@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, type FormEvent } from "react";
+import { useState, useEffect, useRef, useCallback, type ChangeEvent, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -10,21 +10,29 @@ import {
   Clock,
   DoorOpen,
   Image as ImageIcon,
+  ImagePlus,
   MessageSquare,
   Mic,
   MicOff,
+  Pencil,
   Phone,
   PhoneIncoming,
   PhoneOff,
   RefreshCw,
+  Save,
   Send,
   ShieldAlert,
+  Trash2,
   UserCheck,
   X,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient, getAuthenticatedAdminHeaders } from "@/lib/api";
+import { apiClient, authenticatedAdminFetch, getAuthenticatedAdminHeaders } from "@/lib/api";
+import {
+  arrivalBadgeClassName,
+  getArrivalStatusBadges,
+} from "@/lib/arrival-status-badges";
 import {
   enterCallAudioMode,
   exitCallAudioMode,
@@ -55,6 +63,7 @@ export interface ArrivalSessionItem {
   service_id: number;
   location_id: number | null;
   state: "invited" | "arrived" | "acknowledged" | "expired" | "closed";
+  confirmed_arrived?: boolean;
   arrived_at: string | null;
   acknowledged_at: string | null;
   created_at: string;
@@ -133,6 +142,14 @@ export function SmsArrivalsTab() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
+  const [uploadingMms, setUploadingMms] = useState(false);
+  const [editingQuickReplies, setEditingQuickReplies] = useState(false);
+  const [quickReplyDrafts, setQuickReplyDrafts] = useState<
+    Array<{ slot: number; label: string; message: string; has_image: boolean }>
+  >([]);
+  const [savingQuickReplies, setSavingQuickReplies] = useState(false);
+  const [quickReplyImageBusySlot, setQuickReplyImageBusySlot] = useState<number | null>(null);
+  const mmsFileInputRef = useRef<HTMLInputElement | null>(null);
   const [closingSession, setClosingSession] = useState(false);
   const [ackingEndWarning, setAckingEndWarning] = useState(false);
   const [pushSupported] = useState<boolean>(() => isWebPushSupported());
@@ -747,6 +764,155 @@ export function SmsArrivalsTab() {
     await sendStaffMessagePayload({ body: trimmed });
   };
 
+  // Ad-hoc photo MMS upload in manual arrival composer
+  const handleSendArrivalMms = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || selectedArrivalId === null || uploadingMms || sendingReply) return;
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error("Photo must be 5 MB or smaller.");
+      return;
+    }
+    setUploadingMms(true);
+    try {
+      const formData = new FormData();
+      formData.append("body", replyDraft.trim());
+      formData.append("image", file);
+      formData.append("is_room_details", "false");
+
+      const response = await authenticatedAdminFetch(
+        `/api/admin/sms/arrivals/${selectedArrivalId}/messages/mms`,
+        {
+          method: "POST",
+          body: formData,
+        },
+      );
+      if (!response.ok) {
+        let detail = `Failed to send photo (${response.status})`;
+        try {
+          const errData = await response.json();
+          if (errData?.detail) detail = String(errData.detail);
+        } catch {
+          // Keep status message
+        }
+        throw new Error(detail);
+      }
+      setReplyDraft("");
+      toast.success("Photo sent via arrival chat & MMS.");
+      await loadArrivalDetail(selectedArrivalId, true);
+      void loadArrivals();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to send arrival photo");
+    } finally {
+      setUploadingMms(false);
+    }
+  };
+
+  // Open inline quick-reply editor populated from current detail
+  const handleStartEditQuickReplies = () => {
+    if (!selectedDetail) return;
+    setQuickReplyDrafts(
+      selectedDetail.quick_replies.map((qr) => ({
+        slot: qr.slot,
+        label: qr.label,
+        message: qr.message,
+        has_image: qr.has_image,
+      })),
+    );
+    setEditingQuickReplies(true);
+  };
+
+  const handleSaveQuickReplies = async () => {
+    if (savingQuickReplies || quickReplyDrafts.length === 0) return;
+    for (const item of quickReplyDrafts) {
+      if (!item.label.trim() || !item.message.trim()) {
+        toast.error(`Slot ${item.slot + 1} requires both a label and message.`);
+        return;
+      }
+    }
+    setSavingQuickReplies(true);
+    try {
+      await apiClient.put("/api/admin/operational-settings", {
+        arrival_quick_replies: quickReplyDrafts.map((item) => ({
+          slot: item.slot,
+          label: item.label.trim().slice(0, 20),
+          message: item.message.trim().slice(0, 2000),
+        })),
+      });
+      toast.success("Quick replies saved.");
+      setEditingQuickReplies(false);
+      if (selectedArrivalId !== null) {
+        await loadArrivalDetail(selectedArrivalId, true);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save quick replies");
+    } finally {
+      setSavingQuickReplies(false);
+    }
+  };
+
+  const handleUploadQuickReplyPhoto = async (
+    slot: number,
+    event: ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || quickReplyImageBusySlot !== null) return;
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error("Quick-reply photo must be 5 MB or smaller.");
+      return;
+    }
+    setQuickReplyImageBusySlot(slot);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await authenticatedAdminFetch(
+        `/api/admin/operational-settings/quick-replies/${slot}/image`,
+        { method: "POST", body: formData },
+      );
+      if (!res.ok) {
+        let detail = `Failed to upload photo (${res.status})`;
+        try {
+          const data = await res.json();
+          if (data?.detail) detail = String(data.detail);
+        } catch {
+          // Keep status message
+        }
+        throw new Error(detail);
+      }
+      setQuickReplyDrafts((prev) =>
+        prev.map((item) => (item.slot === slot ? { ...item, has_image: true } : item)),
+      );
+      toast.success(`Slot ${slot + 1} photo attached.`);
+      if (selectedArrivalId !== null) {
+        void loadArrivalDetail(selectedArrivalId, true);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to upload quick-reply photo");
+    } finally {
+      setQuickReplyImageBusySlot(null);
+    }
+  };
+
+  const handleDeleteQuickReplyPhoto = async (slot: number) => {
+    if (quickReplyImageBusySlot !== null) return;
+    setQuickReplyImageBusySlot(slot);
+    try {
+      await apiClient.delete(`/api/admin/operational-settings/quick-replies/${slot}/image`);
+      setQuickReplyDrafts((prev) =>
+        prev.map((item) => (item.slot === slot ? { ...item, has_image: false } : item)),
+      );
+      toast.success(`Slot ${slot + 1} photo removed.`);
+      if (selectedArrivalId !== null) {
+        void loadArrivalDetail(selectedArrivalId, true);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to remove quick-reply photo");
+    } finally {
+      setQuickReplyImageBusySlot(null);
+    }
+  };
+
   const getElapsedMinutes = (arrivedAt: string | null) => {
     if (!arrivedAt) return 0;
     const diff = Date.now() - new Date(arrivedAt).getTime();
@@ -896,13 +1062,21 @@ export function SmsArrivalsTab() {
                       <div className="h-1 bg-amber-500 animate-pulse" />
                       <CardHeader className="pb-2 pt-3 px-4 flex flex-row items-start justify-between space-y-0">
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <CardTitle className="text-sm font-bold text-foreground">
                               Booking #{arr.booking_id}
                             </CardTitle>
-                            <Badge className="bg-amber-500 text-white font-bold text-[10px] animate-pulse">
-                              {arr.deferred_loud_alert_at ? "Deferred (In-Room)" : "I'm Here"}
-                            </Badge>
+                            {getArrivalStatusBadges(arr).map((b) => (
+                              <Badge
+                                key={b.key}
+                                variant="outline"
+                                className={`text-[10px] ${arrivalBadgeClassName(b.tone)} ${
+                                  b.pulse ? "animate-pulse" : ""
+                                }`}
+                              >
+                                {b.label}
+                              </Badge>
+                            ))}
                           </div>
                           <p className="text-[11px] text-muted-foreground mt-0.5">
                             Arrival Session #{arr.id}
@@ -981,13 +1155,19 @@ export function SmsArrivalsTab() {
                     className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-muted/30 transition-colors"
                   >
                     <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-semibold text-xs text-foreground">
                           Booking #{arr.booking_id}
                         </span>
-                        <Badge variant="outline" className="text-[10px]">
-                          Invited
-                        </Badge>
+                        {getArrivalStatusBadges(arr).map((b) => (
+                          <Badge
+                            key={b.key}
+                            variant="outline"
+                            className={`text-[10px] ${arrivalBadgeClassName(b.tone)}`}
+                          >
+                            {b.label}
+                          </Badge>
+                        ))}
                       </div>
                       <p className="text-[11px] text-muted-foreground">
                         Scheduled:{" "}
@@ -1026,20 +1206,19 @@ export function SmsArrivalsTab() {
                     className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-muted/30 transition-colors"
                   >
                     <div className="space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-semibold text-xs text-foreground">
                           Booking #{arr.booking_id}
                         </span>
-                        <Badge
-                          variant="outline"
-                          className={`text-[10px] ${
-                            arr.state === "closed"
-                              ? "text-muted-foreground border-border bg-muted/40"
-                              : "text-emerald-700 border-emerald-300 bg-emerald-50"
-                          }`}
-                        >
-                          {arr.state === "closed" ? "Closed" : "✓ Acknowledged"}
-                        </Badge>
+                        {getArrivalStatusBadges(arr).map((b) => (
+                          <Badge
+                            key={b.key}
+                            variant="outline"
+                            className={`text-[10px] ${arrivalBadgeClassName(b.tone)}`}
+                          >
+                            {b.label}
+                          </Badge>
+                        ))}
                         {arr.room_details_sent_at && arr.state !== "closed" && (
                           <Badge className="text-[10px] bg-blue-600 text-white">In Room</Badge>
                         )}
@@ -1094,13 +1273,18 @@ export function SmsArrivalsTab() {
           <Card className="lg:col-span-5 shadow-sm border-primary/20">
             <CardHeader className="pb-2.5 border-b flex flex-row items-start justify-between gap-2">
               <div className="space-y-1">
-                <CardTitle className="text-sm font-bold flex items-center gap-2">
+                <CardTitle className="text-sm font-bold flex flex-wrap items-center gap-1.5">
                   <span>{selectedDetail?.client_name || `Arrival #${selectedArrivalId}`}</span>
-                  {selectedDetail && (
-                    <Badge variant="outline" className="text-[10px] capitalize">
-                      {selectedDetail.state}
-                    </Badge>
-                  )}
+                  {selectedDetail &&
+                    getArrivalStatusBadges(selectedDetail).map((b) => (
+                      <Badge
+                        key={b.key}
+                        variant="outline"
+                        className={`text-[10px] ${arrivalBadgeClassName(b.tone)}`}
+                      >
+                        {b.label}
+                      </Badge>
+                    ))}
                 </CardTitle>
                 {selectedDetail && (
                   <p className="text-[11px] text-muted-foreground">
@@ -1282,34 +1466,146 @@ export function SmsArrivalsTab() {
                     selectedDetail.quick_replies.length > 0 &&
                     selectedDetail.state !== "closed" && (
                       <div className="space-y-1.5">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                          Quick Replies (SMS + Chat)
-                        </span>
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                          {selectedDetail.quick_replies.map((qr) => (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Quick Replies (SMS + Chat)
+                          </span>
+                          {!editingQuickReplies ? (
                             <Button
-                              key={qr.slot}
                               type="button"
                               size="xs"
-                              variant={qr.is_room_details ? "default" : "outline"}
-                              disabled={sendingReply}
-                              onClick={() =>
-                                void sendStaffMessagePayload({
-                                  quick_reply_slot: qr.slot,
-                                  is_room_details: qr.is_room_details,
-                                })
-                              }
-                              title={qr.message}
-                              className="h-7 text-[11px] justify-start gap-1 truncate px-2"
+                              variant="ghost"
+                              onClick={handleStartEditQuickReplies}
+                              className="h-6 px-2 text-[10px] gap-1 text-muted-foreground hover:text-foreground"
                             >
-                              {qr.is_room_details && <DoorOpen className="w-3 h-3 shrink-0" />}
-                              <span className="truncate">{qr.label}</span>
-                              {qr.has_image && (
-                                <ImageIcon className="w-3 h-3 shrink-0 opacity-80 ml-auto" />
-                              )}
+                              <Pencil className="w-3 h-3" /> Edit Quick Replies
                             </Button>
-                          ))}
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                disabled={savingQuickReplies}
+                                onClick={() => setEditingQuickReplies(false)}
+                                className="h-6 px-2 text-[10px]"
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                type="button"
+                                size="xs"
+                                disabled={savingQuickReplies}
+                                onClick={() => void handleSaveQuickReplies()}
+                                className="h-6 px-2 text-[10px] gap-1"
+                              >
+                                <Save className="w-3 h-3" />
+                                {savingQuickReplies ? "Saving..." : "Save"}
+                              </Button>
+                            </div>
+                          )}
                         </div>
+
+                        {editingQuickReplies ? (
+                          <div className="space-y-2 rounded-lg border bg-muted/20 p-2 max-h-64 overflow-y-auto">
+                            {quickReplyDrafts.map((draft, idx) => (
+                              <div
+                                key={draft.slot}
+                                className="rounded-md border bg-card p-2 space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10px] font-semibold text-muted-foreground">
+                                    Slot {draft.slot + 1}
+                                    {draft.slot === 2 ? " (Room Details)" : ""}
+                                  </span>
+                                  <div className="flex items-center gap-1">
+                                    <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] hover:bg-muted">
+                                      <ImagePlus className="w-3 h-3" />
+                                      <span>{draft.has_image ? "Replace Photo" : "Add Photo"}</span>
+                                      <input
+                                        type="file"
+                                        accept="image/jpeg,image/png,image/webp"
+                                        disabled={quickReplyImageBusySlot !== null}
+                                        onChange={(e) =>
+                                          void handleUploadQuickReplyPhoto(draft.slot, e)
+                                        }
+                                        className="hidden"
+                                      />
+                                    </label>
+                                    {draft.has_image && (
+                                      <button
+                                        type="button"
+                                        disabled={quickReplyImageBusySlot !== null}
+                                        onClick={() =>
+                                          void handleDeleteQuickReplyPhoto(draft.slot)
+                                        }
+                                        title="Remove photo"
+                                        aria-label={`Remove slot ${draft.slot + 1} photo`}
+                                        className="inline-flex items-center rounded border border-red-300 bg-red-50 px-1.5 py-0.5 text-[10px] text-red-700 hover:bg-red-100 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                                <input
+                                  type="text"
+                                  maxLength={20}
+                                  value={draft.label}
+                                  onChange={(e) =>
+                                    setQuickReplyDrafts((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, label: e.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  placeholder="Short button label (max 20 chars)"
+                                  className="h-7 w-full rounded border border-input bg-background px-2 text-xs font-medium"
+                                />
+                                <textarea
+                                  rows={2}
+                                  maxLength={2000}
+                                  value={draft.message}
+                                  onChange={(e) =>
+                                    setQuickReplyDrafts((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, message: e.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  placeholder="Quick reply message text..."
+                                  className="w-full rounded border border-input bg-background p-1.5 text-xs resize-none"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                            {selectedDetail.quick_replies.map((qr) => (
+                              <Button
+                                key={qr.slot}
+                                type="button"
+                                size="xs"
+                                variant={qr.is_room_details ? "default" : "outline"}
+                                disabled={sendingReply}
+                                onClick={() =>
+                                  void sendStaffMessagePayload({
+                                    quick_reply_slot: qr.slot,
+                                    is_room_details: qr.is_room_details,
+                                  })
+                                }
+                                title={qr.message}
+                                className="h-7 text-[11px] justify-start gap-1 truncate px-2"
+                              >
+                                {qr.is_room_details && <DoorOpen className="w-3 h-3 shrink-0" />}
+                                <span className="truncate">{qr.label}</span>
+                                {qr.has_image && (
+                                  <ImageIcon className="w-3 h-3 shrink-0 opacity-80 ml-auto" />
+                                )}
+                              </Button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1359,8 +1655,27 @@ export function SmsArrivalsTab() {
                     )}
                   </div>
 
-                  {/* Staff Reply Composer */}
+                  {/* Staff Reply Composer + Ad-Hoc MMS Photo Upload */}
                   <form onSubmit={(e) => void handleSendStaffReply(e)} className="flex gap-2">
+                    <input
+                      ref={mmsFileInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={(e) => void handleSendArrivalMms(e)}
+                      className="hidden"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={sendingReply || uploadingMms || selectedDetail.state === "closed"}
+                      onClick={() => mmsFileInputRef.current?.click()}
+                      title="Attach photo (JPEG, PNG, WebP up to 5 MB)"
+                      aria-label="Attach photo"
+                      className="h-9 px-2.5 shrink-0"
+                    >
+                      <ImagePlus className="w-4 h-4" />
+                    </Button>
                     <input
                       type="text"
                       value={replyDraft}
@@ -1371,19 +1686,22 @@ export function SmsArrivalsTab() {
                           ? "Session is closed"
                           : "Reply to arriving guest..."
                       }
-                      disabled={sendingReply || selectedDetail.state === "closed"}
+                      disabled={sendingReply || uploadingMms || selectedDetail.state === "closed"}
                       className="flex-1 h-9 rounded-lg border bg-background px-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary/40"
                     />
                     <Button
                       type="submit"
                       size="sm"
                       disabled={
-                        sendingReply || !replyDraft.trim() || selectedDetail.state === "closed"
+                        sendingReply ||
+                        uploadingMms ||
+                        !replyDraft.trim() ||
+                        selectedDetail.state === "closed"
                       }
                       className="h-9 px-3 gap-1.5 text-xs"
                     >
                       <Send className="w-3.5 h-3.5" />
-                      <span>{sendingReply ? "Sending" : "Reply"}</span>
+                      <span>{uploadingMms ? "Uploading" : sendingReply ? "Sending" : "Reply"}</span>
                     </Button>
                   </form>
                 </>

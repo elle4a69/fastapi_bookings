@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Optional, Literal
 from pydantic import ConfigDict, BaseModel, Field
 
+
 class SmsConversationResponse(BaseModel):
     id: int
     tenant_id: int
@@ -14,12 +15,17 @@ class SmsConversationResponse(BaseModel):
     unread_count: int
     is_pinned: bool = False
     is_blocked: bool = False
+    is_opted_out: bool = False
     ai_enabled: bool = True
     last_activity_at: datetime
     created_at: datetime
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class SmsContactNameUpdate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
 
 
 class SmsConversationControlsUpdate(BaseModel):

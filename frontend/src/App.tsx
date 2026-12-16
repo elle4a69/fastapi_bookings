@@ -18,6 +18,7 @@ const DashboardPage = lazy(() => import("@/pages/admin/dashboard"))
 const WorkdaysPage = lazy(() => import("@/pages/admin/schedule/workdays"))
 const ExceptionsPage = lazy(() => import("@/pages/admin/schedule/exceptions"))
 const BookingsPage = lazy(() => import("@/pages/admin/bookings"))
+const DailyTallyPage = lazy(() => import("@/pages/admin/daily-tally"))
 const CalendarPage = lazy(() => import("@/pages/admin/calendar"))
 const BookingFormsPage = lazy(() => import("@/pages/admin/booking-forms"))
 const BookingFormEditorPage = lazy(() => import("@/pages/admin/booking-form-editor"))
@@ -193,6 +194,7 @@ function App() {
                       route.path === '/admin/clients' ? <ClientsPage /> :
                       route.path === '/admin/schedule/workdays' ? <WorkdaysPage /> :
                       route.path === '/admin/bookings' ? <BookingsPage /> :
+                      route.path === '/admin/daily-tally' ? <DailyTallyPage /> :
                       route.path === '/admin/calendar' ? <CalendarPage /> :
                       route.path === '/admin/booking-forms' ? <BookingFormsPage /> :
                       route.path === '/admin/catalog/add-ons' ? <AddOnsPage /> :

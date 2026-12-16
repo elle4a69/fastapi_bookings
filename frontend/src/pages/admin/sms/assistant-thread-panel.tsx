@@ -16,6 +16,9 @@ import {
   ImagePlus,
   RotateCcw,
   Trash2,
+  Pencil,
+  Check,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { authenticatedAdminFetch } from "@/lib/api";
@@ -149,6 +152,7 @@ export interface AssistantThreadPanelProps {
   subtitle?: string;
   isPinned?: boolean;
   isBlocked?: boolean;
+  isOptedOut?: boolean;
   aiActive?: boolean;
   statusBadge?: string;
   messages: ThreadMessage[];
@@ -161,6 +165,8 @@ export interface AssistantThreadPanelProps {
   onSendMessage: (text: string) => Promise<void>;
   onSendMms?: (file: File, caption: string) => Promise<void>;
   onRetryMessage?: (msgId: string | number) => Promise<void>;
+  onDeleteMessage?: (msgId: string | number) => Promise<void>;
+  onRenameContact?: (name: string) => Promise<void>;
   onDeleteThread?: () => Promise<void>;
   onToggleAi?: () => Promise<void>;
   onTogglePin?: () => Promise<void>;
@@ -196,6 +202,7 @@ export function AssistantThreadPanel({
   subtitle,
   isPinned = false,
   isBlocked = false,
+  isOptedOut = false,
   aiActive = true,
   statusBadge,
   messages,
@@ -205,6 +212,8 @@ export function AssistantThreadPanel({
   onSendMessage,
   onSendMms,
   onRetryMessage,
+  onDeleteMessage,
+  onRenameContact,
   onDeleteThread,
   onToggleAi,
   onTogglePin,
@@ -226,6 +235,11 @@ export function AssistantThreadPanel({
   const [uploadingMms, setUploadingMms] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deletingThread, setDeletingThread] = useState(false);
+  const [deleteMessageTarget, setDeleteMessageTarget] = useState<string | number | null>(null);
+  const [deletingMessage, setDeletingMessage] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
+  const [savingName, setSavingName] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -258,6 +272,9 @@ export function AssistantThreadPanel({
     setEditingDraftBody("");
     setInfoStaffAnswer("");
     setCorrectionTarget(null);
+    setDeleteMessageTarget(null);
+    setEditingName(false);
+    setNameDraft("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
@@ -321,6 +338,35 @@ export function AssistantThreadPanel({
       // Error toast already shown by handler
     } finally {
       setUploadingMms(false);
+    }
+  };
+
+  // Confirm delete single message
+  const handleConfirmDeleteMessage = async () => {
+    if (deleteMessageTarget === null || !onDeleteMessage || deletingMessage) return;
+    setDeletingMessage(true);
+    try {
+      await onDeleteMessage(deleteMessageTarget);
+      setDeleteMessageTarget(null);
+    } catch {
+      // Error toast shown by handler
+    } finally {
+      setDeletingMessage(false);
+    }
+  };
+
+  // Save inline contact name rename
+  const handleSaveContactName = async () => {
+    const cleaned = nameDraft.trim();
+    if (!cleaned || !onRenameContact || savingName) return;
+    setSavingName(true);
+    try {
+      await onRenameContact(cleaned);
+      setEditingName(false);
+    } catch {
+      // Error toast shown by handler
+    } finally {
+      setSavingName(false);
     }
   };
 
@@ -453,13 +499,75 @@ export function AssistantThreadPanel({
                   <Ban className="h-2.5 w-2.5 mr-0.5" /> Blocked
                 </span>
               )}
+              {isOptedOut && (
+                <span className="inline-flex items-center rounded bg-orange-500/15 border border-orange-500/30 px-1.5 py-0 text-[9.5px] font-bold text-orange-700 dark:text-orange-400">
+                  Opted-Out
+                </span>
+              )}
               {statusBadge && (
                 <span className="inline-flex items-center text-primary font-bold">
                   · {statusBadge}
                 </span>
               )}
             </div>
-            <div className="text-sm font-bold text-foreground truncate">{title || "Conversation"}</div>
+            {editingName ? (
+              <div className="flex items-center gap-1 mt-0.5">
+                <input
+                  type="text"
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveContactName();
+                    } else if (e.key === "Escape") {
+                      setEditingName(false);
+                    }
+                  }}
+                  maxLength={160}
+                  autoFocus
+                  disabled={savingName}
+                  placeholder="Contact name..."
+                  className="h-6 min-w-0 flex-1 rounded border border-primary/50 bg-background px-2 text-xs font-semibold text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveContactName()}
+                  disabled={!nameDraft.trim() || savingName}
+                  aria-label="Save contact name"
+                  className="grid h-6 w-6 shrink-0 place-items-center rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingName(false)}
+                  disabled={savingName}
+                  aria-label="Cancel rename"
+                  className="grid h-6 w-6 shrink-0 place-items-center rounded border border-border bg-muted text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="text-sm font-bold text-foreground truncate">{title || "Conversation"}</div>
+                {onRenameContact && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameDraft(customerName || title || "");
+                      setEditingName(true);
+                    }}
+                    title="Edit contact name"
+                    aria-label="Edit contact name"
+                    className="grid h-5 w-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -778,6 +886,18 @@ export function AssistantThreadPanel({
                           >
                             <Flag className="h-3 w-3" />
                           </button>
+                          {onDeleteMessage && Number(msg.id) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteMessageTarget(msg.id)}
+                              disabled={actionInFlight}
+                              title="Delete message"
+                              aria-label="Delete message"
+                              className="text-primary-foreground/75 hover:text-red-200 p-0.5 rounded cursor-pointer transition-colors"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                       <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
@@ -846,6 +966,18 @@ export function AssistantThreadPanel({
                           >
                             · {formatOutboundStatusLabel(msg.status)}
                           </span>
+                          {onDeleteMessage && Number(msg.id) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteMessageTarget(msg.id)}
+                              disabled={actionInFlight}
+                              title="Delete message"
+                              aria-label="Delete message"
+                              className="text-slate-400 hover:text-red-300 p-0.5 rounded cursor-pointer transition-colors ml-0.5"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                       <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
@@ -919,9 +1051,23 @@ export function AssistantThreadPanel({
                       <span className="font-semibold uppercase tracking-wider text-muted-foreground/90">
                         {msg.authorName || "Customer"}
                       </span>
-                      <span className="font-mono text-[10px] shrink-0">
-                        {formatOccurredAt(msg.occurredAt)}
-                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="font-mono text-[10px]">
+                          {formatOccurredAt(msg.occurredAt)}
+                        </span>
+                        {onDeleteMessage && Number(msg.id) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteMessageTarget(msg.id)}
+                            disabled={actionInFlight}
+                            title="Delete message"
+                            aria-label="Delete message"
+                            className="text-muted-foreground/70 hover:text-red-600 p-0.5 rounded cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <p className="leading-snug whitespace-pre-wrap">{msg.body}</p>
                   </div>
@@ -1187,6 +1333,43 @@ export function AssistantThreadPanel({
               className="px-3 py-1.5 text-xs font-bold text-primary-foreground bg-primary hover:bg-primary/90 disabled:opacity-50 rounded-md shadow-xs transition-colors cursor-pointer"
             >
               {submittingCorrection ? "Submitting..." : "Save Correction"}
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Single Message Confirmation Dialog */}
+      <Dialog
+        open={deleteMessageTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingMessage) setDeleteMessageTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-sm bg-card text-card-foreground border-border">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-bold flex items-center gap-1.5 text-foreground">
+              <Trash2 className="h-4 w-4 text-red-500" /> Delete Message
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Permanently remove this message from the thread and cancel any pending outbound job linked to it?
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-1">
+            <button
+              type="button"
+              onClick={() => setDeleteMessageTarget(null)}
+              disabled={deletingMessage}
+              className="px-3 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground bg-card dark:bg-muted/20 border border-border rounded-md hover:bg-muted transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deletingMessage}
+              onClick={() => void handleConfirmDeleteMessage()}
+              className="px-3 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md shadow-xs transition-colors cursor-pointer"
+            >
+              {deletingMessage ? "Deleting..." : "Delete"}
             </button>
           </DialogFooter>
         </DialogContent>

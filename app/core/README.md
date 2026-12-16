@@ -44,6 +44,7 @@ Key environment variables in `.env`:
 - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`: VAPID credentials for authenticated Web Push arrival alerts (fail-closed HTTP `503` when unset).
 - `ARRIVAL_WEBRTC_ICE_SERVERS_JSON`: Optional JSON array of `RTCIceServer` entries for anonymized Arrival v2 audio calls.
 - `APPOINTMENT_WORKFLOW_WORKER_ENABLED`, `APPOINTMENT_WORKFLOW_INTERVAL_SECONDS`: Opt-in (`false` default) background worker toggle and polling interval (default `60.0`s) for autonomous appointment monitoring workflows.
+- `ANDROID_APP_VERSION_CODE`, `ANDROID_APP_VERSION_NAME`, `ANDROID_APP_DOWNLOAD_URL`, `ANDROID_APP_RELEASE_NOTES`, `ANDROID_APP_SHA256`: Configurable Android companion APK OTA update metadata served by `GET /api/user/app-config` and `GET /api/mobile/app-config` (defaults: `1`, `"1.0.0"`, `""`, `""`, `""`).
 
 ---
 

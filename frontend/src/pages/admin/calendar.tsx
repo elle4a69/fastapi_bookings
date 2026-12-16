@@ -16,11 +16,22 @@ import {
   RotateCcw,
   Edit2,
   AlertTriangle,
-  Car
+  Car,
+  MessageSquare,
+  BellRing,
+  Check,
+  X
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, fetchAllPaginated } from "@/lib/api";
 import { isAndroidApp } from "@/lib/android-bridge";
+import {
+  ADMIN_BOOKING_STATUS_OPTIONS,
+  computeBookingAmounts,
+  deriveAdminBookingStatus,
+  formatAudAmount,
+  type AdminBookingStatus,
+} from "@/lib/booking-totals";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -53,6 +64,11 @@ interface ApiBooking {
   chargeable_travel_fee?: number;
   has_itinerary_conflict?: boolean;
   itinerary_conflict?: string;
+  arrived?: boolean;
+  arrived_at?: string | null;
+  admin_status?: string;
+  arrival_session_id?: number | null;
+  conversation_id?: number | null;
   client?: { id: number; name: string; email?: string; phone?: string } | null;
   provider?: { id: number; name: string; email?: string; color?: string } | null;
   service?: { id: number; name: string; duration: number; price?: number } | null;
@@ -74,6 +90,12 @@ interface CalendarBooking {
   duration: number;
   status: string;
   price: string;
+  basePriceNumber: number;
+  arrived?: boolean;
+  arrived_at?: string | null;
+  admin_status: AdminBookingStatus;
+  arrival_session_id?: number | null;
+  conversation_id?: number | null;
   location: string;
   locationId?: number;
   notes: string;
@@ -445,6 +467,10 @@ export default function CalendarPage() {
   // Dialog States
   const [selectedBooking, setSelectedBooking] = useState<CalendarBooking | null>(null);
   const [viewDialogOpen, setViewDialogOpen] = useState(false);
+  const [editingAmount, setEditingAmount] = useState(false);
+  const [extrasDraft, setExtrasDraft] = useState("");
+  const [savingExtras, setSavingExtras] = useState(false);
+  const [updatingAdminStatus, setUpdatingAdminStatus] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [createBookingOpen, setCreateBookingOpen] = useState(false);
   const [createNoteOpen, setCreateNoteOpen] = useState(false);
@@ -516,6 +542,16 @@ export default function CalendarPage() {
           duration: dur,
           status: (b.status || "confirmed").toLowerCase(),
           price: b.service?.price ? `$${Number(b.service.price).toFixed(2)}` : "$0.00",
+          basePriceNumber: Number(b.service?.price || 0),
+          arrived: Boolean(b.arrived),
+          arrived_at: b.arrived_at ?? null,
+          admin_status: deriveAdminBookingStatus({
+            admin_status: b.admin_status,
+            status: b.status,
+            arrived: b.arrived,
+          }),
+          arrival_session_id: b.arrival_session_id ?? null,
+          conversation_id: b.conversation_id ?? null,
           location: b.location?.name || "Main Branch",
           locationId: b.location_id || undefined,
           notes: b.notes || "",
@@ -699,6 +735,65 @@ export default function CalendarPage() {
       loadAllData();
     } catch (err: any) {
       toast.error(err.message || "Failed to update duration.");
+    }
+  };
+
+  const handleUpdateAdminStatus = async (
+    booking: CalendarBooking,
+    nextAdminStatus: AdminBookingStatus,
+  ) => {
+    if (updatingAdminStatus) return;
+    setUpdatingAdminStatus(true);
+    try {
+      const updated = await apiClient.patch<ApiBooking>(
+        `/api/bookings/${booking.id}/admin-status`,
+        { status: nextAdminStatus },
+      );
+      const nextStatus = (updated?.status || booking.status).toLowerCase();
+      setSelectedBooking((prev) =>
+        prev && prev.id === booking.id
+          ? {
+              ...prev,
+              status: nextStatus,
+              admin_status: nextAdminStatus,
+              arrived: Boolean(updated?.arrived ?? nextAdminStatus === "arrived"),
+              arrived_at: updated?.arrived_at ?? prev.arrived_at,
+            }
+          : prev,
+      );
+      toast.success(`Status updated to ${nextAdminStatus.replace("_", " ")}.`);
+      void loadAllData();
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update booking status.");
+    } finally {
+      setUpdatingAdminStatus(false);
+    }
+  };
+
+  const handleSaveInlineExtras = async (booking: CalendarBooking) => {
+    if (savingExtras) return;
+    const parsed = Number(extrasDraft);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      toast.error("Extras amount must be a valid non-negative number.");
+      return;
+    }
+    setSavingExtras(true);
+    try {
+      await apiClient.put(`/api/bookings/${booking.id}`, {
+        chargeable_travel_fee: Math.round(parsed * 100) / 100,
+      });
+      setSelectedBooking((prev) =>
+        prev && prev.id === booking.id
+          ? { ...prev, chargeable_travel_fee: Math.round(parsed * 100) / 100 }
+          : prev,
+      );
+      setEditingAmount(false);
+      toast.success("Booking amount updated.");
+      void loadAllData();
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update amount.");
+    } finally {
+      setSavingExtras(false);
     }
   };
 
@@ -1097,6 +1192,68 @@ export default function CalendarPage() {
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-xl border bg-card/60">
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">Admin Status</Label>
+                      <Select
+                        value={selectedBooking.admin_status}
+                        disabled={updatingAdminStatus}
+                        onValueChange={(val) =>
+                          void handleUpdateAdminStatus(
+                            selectedBooking,
+                            val as AdminBookingStatus,
+                          )
+                        }
+                      >
+                        <SelectTrigger className="h-8 text-xs font-medium" aria-label="Admin booking status">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {ADMIN_BOOKING_STATUS_OPTIONS.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">1-Tap Shortcuts</Label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-8 px-2.5 text-xs gap-1.5"
+                          onClick={() => {
+                            const url = selectedBooking.conversation_id
+                              ? `/admin/sms-assistant?conversation=${selectedBooking.conversation_id}`
+                              : "/admin/sms-assistant";
+                            window.location.href = url;
+                          }}
+                        >
+                          <MessageSquare className="w-3.5 h-3.5 text-primary" />
+                          SMS Thread
+                        </Button>
+                        {selectedBooking.arrival_session_id && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-8 px-2.5 text-xs gap-1.5 border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
+                            onClick={() => {
+                              window.location.href = `/admin/sms-assistant?tab=arrivals&session=${selectedBooking.arrival_session_id}`;
+                            }}
+                          >
+                            <BellRing className="w-3.5 h-3.5" />
+                            Arrival
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-4 p-4 rounded-xl border bg-card/60">
                     <div>
                       <Label className="text-xs text-muted-foreground">Location</Label>
@@ -1105,8 +1262,73 @@ export default function CalendarPage() {
                       </div>
                     </div>
                     <div>
-                      <Label className="text-xs text-muted-foreground">Amount</Label>
-                      <div className="font-semibold text-sm mt-0.5 text-emerald-600">{selectedBooking.price}</div>
+                      <div className="flex items-center justify-between gap-1">
+                        <Label className="text-xs text-muted-foreground">Amount (Base + Extras)</Label>
+                        {!editingAmount && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-5 px-1.5 text-[11px] text-primary"
+                            onClick={() => {
+                              setExtrasDraft(String(selectedBooking.chargeable_travel_fee ?? 0));
+                              setEditingAmount(true);
+                            }}
+                          >
+                            <Edit2 className="w-3 h-3 mr-1" /> Edit Extras
+                          </Button>
+                        )}
+                      </div>
+                      {(() => {
+                        const amounts = computeBookingAmounts({
+                          basePrice: selectedBooking.basePriceNumber,
+                          extras: selectedBooking.chargeable_travel_fee ?? 0,
+                        });
+                        return editingAmount ? (
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <Input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              value={extrasDraft}
+                              onChange={(e) => setExtrasDraft(e.target.value)}
+                              className="h-7 text-xs font-mono"
+                              aria-label="Extras amount"
+                              disabled={savingExtras}
+                            />
+                            <Button
+                              type="button"
+                              size="icon"
+                              className="h-7 w-7 shrink-0"
+                              disabled={savingExtras}
+                              aria-label="Save extras"
+                              onClick={() => void handleSaveInlineExtras(selectedBooking)}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </Button>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="outline"
+                              className="h-7 w-7 shrink-0"
+                              disabled={savingExtras}
+                              aria-label="Cancel extras edit"
+                              onClick={() => setEditingAmount(false)}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="mt-0.5">
+                            <div className="font-semibold text-sm text-emerald-600">
+                              {formatAudAmount(amounts.gross)}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground font-mono">
+                              Base {formatAudAmount(amounts.basePrice)} + Extras {formatAudAmount(amounts.extras)}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 </TabsContent>

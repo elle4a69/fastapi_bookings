@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
 import logging
+import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -59,6 +60,44 @@ OPT_OUT_FOOTER = "Reply STOP to opt out."
 
 _PUNCT_EDGE_RE = re.compile(r"^[\s.!?,]+|[\s.!?,]+$")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
+_OPT_OUT_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"stop\s+(?:texting|messaging|sms|contacting|sending)(?:\s+me)?"
+    r"|(?:don'?t|do\s+not|never)\s+(?:text|message|sms|contact)(?:\s+me)?"
+    r"|no\s+more\s+(?:messages?|texts?|sms)"
+    r"|unsubscribe(?:\s+me)?"
+    r"|opt[\s-]*(?:me\s+)?out"
+    r"|take\s+me\s+off(?:\s+(?:your|the|this)\s+list)?"
+    r"|(?:remove|delete)\s+(?:me|my\s+number)"
+    r"|leave\s+me\s+alone"
+    r"|do\s+not\s+disturb"
+    r"|do\s+not\s+call\s+list"
+    r"|put\s+me\s+on\s+(?:the\s+)?dnc"
+    r"|dnc\s+list"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_bulk_sms_opt_out_message(text: Optional[str]) -> bool:
+    """Return True if an inbound SMS body contains an explicit opt-out phrase.
+
+    Never matches bare 'cancel' (which is used for booking cancellations).
+    """
+    if not text:
+        return False
+    cleaned = _MULTI_SPACE_RE.sub(" ", str(text).translate(_APOSTROPHE_TRANS)).strip()
+    if not cleaned:
+        return False
+    return _OPT_OUT_PHRASE_RE.search(cleaned) is not None
+
+
+def _compute_jittered_interval_seconds(rate_per_minute: int) -> float:
+    """Compute per-message pacing interval with randomized +/-3s jitter."""
+    base = 60.0 / max(1, int(rate_per_minute))
+    max_jitter = min(3.0, base * 0.45)
+    return max(1.0, base + random.uniform(-max_jitter, max_jitter))
 
 
 class BulkSmsNotFoundError(Exception):
@@ -197,6 +236,21 @@ def _mark_pending_campaign_recipients_opted_out(
     db.flush()
     for cid in affected_campaign_ids:
         _recalculate_campaign_counters(db, cid)
+        camp = db.query(BulkSmsCampaign).filter(BulkSmsCampaign.id == cid).first()
+        if camp is not None and camp.status == "running":
+            remaining = (
+                db.query(BulkSmsRecipient.id)
+                .filter(
+                    BulkSmsRecipient.campaign_id == cid,
+                    BulkSmsRecipient.status.in_(["pending", "sending"]),
+                )
+                .count()
+            )
+            if remaining == 0:
+                camp.status = "completed"
+                camp.completed_at = now
+                camp.next_send_at = None
+                camp.updated_at = now
     return len(pending_recipients)
 
 
@@ -228,7 +282,10 @@ def handle_inbound_opt_out_keyword(
 
     now = datetime.now(timezone.utc)
 
-    if keyword in STOP_KEYWORDS:
+    is_exact_stop = keyword in STOP_KEYWORDS
+    is_phrase_stop = (not is_exact_stop) and is_bulk_sms_opt_out_message(inbound_body)
+    if is_exact_stop or is_phrase_stop:
+        recorded_keyword = keyword if is_exact_stop else "PHRASE_OPT_OUT"
         existing = (
             db.query(SmsOptOut)
             .filter(
@@ -241,7 +298,7 @@ def handle_inbound_opt_out_keyword(
         if existing:
             existing.opted_out = True
             existing.source = "inbound_stop"
-            existing.last_keyword = keyword
+            existing.last_keyword = recorded_keyword
             existing.opted_out_at = now
             existing.updated_at = now
         else:
@@ -252,7 +309,7 @@ def handle_inbound_opt_out_keyword(
                     phone_e164=phone,
                     opted_out=True,
                     source="inbound_stop",
-                    last_keyword=keyword,
+                    last_keyword=recorded_keyword,
                     opted_out_at=now,
                     created_at=now,
                     updated_at=now,
@@ -269,7 +326,11 @@ def handle_inbound_opt_out_keyword(
             SmsConversationEvent(
                 conversation_id=conversation.id,
                 type="sms_opt_out",
-                meta={"keyword": keyword, "skipped_campaign_recipients": skipped, "scope": "bulk_only"},
+                meta={
+                    "keyword": recorded_keyword,
+                    "skipped_campaign_recipients": skipped,
+                    "scope": "bulk_only",
+                },
             )
         )
 
@@ -287,7 +348,7 @@ def handle_inbound_opt_out_keyword(
 
         return {
             "action": "stop",
-            "keyword": keyword,
+            "keyword": recorded_keyword,
             "phone_e164": phone,
             "skipped_campaign_recipients": skipped,
         }
@@ -570,7 +631,7 @@ def start_campaign(
         campaign.started_at = now
     campaign.paused_at = None
     campaign.pause_reason = None
-    campaign.next_send_at = now
+    campaign.next_send_at = None
     campaign.updated_at = now
     db.commit()
     db.refresh(campaign)
@@ -677,7 +738,7 @@ def retry_failed_campaign(
     campaign.completed_at = None
     campaign.paused_at = None
     campaign.pause_reason = None
-    campaign.next_send_at = now
+    campaign.next_send_at = None
     campaign.updated_at = now
     db.flush()
     _recalculate_campaign_counters(db, campaign.id)
@@ -941,6 +1002,10 @@ async def process_bulk_sms_campaigns(
         if not in_window:
             continue
 
+        # Jittered pacing gate checked at campaign loop entry (before candidate batch)
+        if campaign.next_send_at is not None and _as_utc(campaign.next_send_at) > now_utc:
+            continue
+
         # Compute per-minute budget: min(campaign.rate_per_minute, account.throughput_limit)
         campaign_sent_last_min = (
             db.query(BulkSmsRecipient.id)
@@ -1009,6 +1074,7 @@ async def process_bulk_sms_campaigns(
 
         adapter = get_transport_adapter(account.transport_type)
         paused_mid_campaign = False
+        sent_in_tick = 0
 
         for rcpt in candidates:
             # 1. Dispatch-time opt-out & consent re-check
@@ -1135,6 +1201,7 @@ async def process_bulk_sms_campaigns(
 
                     db.commit()
                     summary["dispatched"] += 1
+                    sent_in_tick += 1
                 else:
                     rcpt.status = "failed"
                     rcpt.error_code = (
@@ -1170,7 +1237,7 @@ async def process_bulk_sms_campaigns(
                 db.commit()
                 summary["failed"] += 1
 
-        # 5. Finalize campaign if still running and 0 pending/sending remain
+        # 5. Finalize campaign if still running and 0 pending/sending remain; otherwise schedule jittered next_send_at
         if not paused_mid_campaign:
             remaining_after = (
                 db.query(BulkSmsRecipient.id)
@@ -1184,9 +1251,16 @@ async def process_bulk_sms_campaigns(
                 _recalculate_campaign_counters(db, campaign.id)
                 campaign.status = "completed"
                 campaign.completed_at = now_utc
+                campaign.next_send_at = None
                 campaign.updated_at = now_utc
                 db.commit()
                 summary["completed"] += 1
+            elif sent_in_tick > 0:
+                campaign.next_send_at = now_utc + timedelta(
+                    seconds=_compute_jittered_interval_seconds(campaign.rate_per_minute)
+                )
+                campaign.updated_at = now_utc
+                db.commit()
 
     return summary
 

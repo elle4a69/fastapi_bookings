@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { apiClient } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
@@ -422,10 +423,31 @@ export default function SmsAccountsTab() {
                 <Switch checked={autoresponderEnabled} onCheckedChange={setAutoresponderEnabled} />
               </div>
               {autoresponderEnabled && (
-                <div className="space-y-2">
-                  <div className="space-y-1">
-                    <Label>Autoresponder Text</Label>
-                    <Input placeholder="Hi {name}, thanks for contacting us! We'll reply soon." value={autoresponderText} onChange={e => setAutoresponderText(e.target.value)} />
+                <Card className="p-3 border space-y-3 bg-muted/20">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label htmlFor="autoresponder-textarea">Autoresponder Message</Label>
+                      <span className="text-[11px] font-mono text-muted-foreground">
+                        {autoresponderText.length} chars ·{" "}
+                        {autoresponderText.length === 0
+                          ? 0
+                          : autoresponderText.length <= 160
+                            ? 1
+                            : Math.ceil(autoresponderText.length / 153)}{" "}
+                        SMS {autoresponderText.length <= 160 ? "segment" : "segments"}
+                      </span>
+                    </div>
+                    <Textarea
+                      id="autoresponder-textarea"
+                      rows={4}
+                      placeholder={"Hi {name}, thanks for reaching out!\nWe'll reply as soon as possible."}
+                      value={autoresponderText}
+                      onChange={e => setAutoresponderText(e.target.value)}
+                      className="resize-y min-h-[96px] text-sm"
+                    />
+                    <p className="text-muted-foreground text-[11px]">
+                      Supports multi-line replies and <code className="font-mono text-foreground">{"{name}"}</code> placeholder.
+                    </p>
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
@@ -437,7 +459,7 @@ export default function SmsAccountsTab() {
                       <Input type="number" min={0} max={3600} value={autoresponderDelaySeconds} onChange={e => setAutoresponderDelaySeconds(parseInt(e.target.value, 10) || 0)} />
                     </div>
                   </div>
-                </div>
+                </Card>
               )}
             </div>
 

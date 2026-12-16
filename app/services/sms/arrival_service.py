@@ -10,7 +10,7 @@ import json
 import logging
 import random
 import secrets
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
@@ -40,7 +40,11 @@ from .operational_settings_service import (
     get_or_create_operational_settings,
     normalize_quick_replies,
 )
-from .operations_service import load_mms_image_bytes, resolve_mms_media_path
+from .operations_service import (
+    detect_mms_image_type,
+    load_mms_image_bytes,
+    resolve_mms_media_path,
+)
 from .outbound_service import enqueue_outbound_message_transactional
 
 logger = logging.getLogger(__name__)
@@ -429,6 +433,34 @@ def compute_arrival_state(
     if session.arrived_at is not None:
         return "arrived"
     return "invited"
+
+
+def session_ids_with_customer_messages(
+    db: Session,
+    session_ids: Sequence[int],
+) -> set[int]:
+    """Return the subset of arrival session IDs that have at least one non-empty customer message."""
+
+    ids = [int(sid) for sid in session_ids if sid is not None]
+    if not ids:
+        return set()
+    rows = (
+        db.query(
+            SmsArrivalMessage.arrival_session_id,
+            SmsArrivalMessage.body,
+            SmsArrivalMessage.media_rel_path,
+        )
+        .filter(
+            SmsArrivalMessage.arrival_session_id.in_(ids),
+            SmsArrivalMessage.sender_type == "customer",
+        )
+        .all()
+    )
+    return {
+        int(session_id)
+        for session_id, body, media_rel_path in rows
+        if (body and body.strip()) or (media_rel_path and media_rel_path.strip())
+    }
 
 
 def compute_arrival_window_info(
@@ -1702,6 +1734,8 @@ def create_staff_arrival_message(
     body: Optional[str] = None,
     quick_reply_slot: Optional[int] = None,
     is_room_details: bool = False,
+    media_rel_path: Optional[str] = None,
+    media_content_type: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> tuple[ScopedArrival, SmsArrivalMessage, dict[str, Any]]:
     """Persist a staff reply, dispatch fail-closed outbound SMS/MMS, and handle quick-reply / room-details triggers."""
@@ -1712,10 +1746,26 @@ def create_staff_arrival_message(
 
     current_time = _as_utc(now or datetime.now(timezone.utc))
     cfg = get_or_create_operational_settings(db, tenant_id)
-    media_rel_path: Optional[str] = None
+    resolved_media_rel_path: Optional[str] = None
     attachments: list[dict[str, Any]] = []
 
     resolved_body = (body or "").strip()
+    if media_rel_path is not None and media_rel_path.strip():
+        rel = media_rel_path.strip()
+        try:
+            raw_img_bytes = load_mms_image_bytes(rel)
+        except Exception as exc:
+            raise ArrivalDeliveryError(
+                f"MMS photo attachment could not be loaded: {exc}"
+            ) from exc
+        resolved_media_rel_path = rel
+        detected = detect_mms_image_type(raw_img_bytes)
+        att_content_type = media_content_type or (detected[0] if detected else None)
+        att_entry: dict[str, Any] = {"media_rel_path": rel}
+        if att_content_type:
+            att_entry["content_type"] = att_content_type
+        attachments.append(att_entry)
+
     if quick_reply_slot is not None:
         if quick_reply_slot < 0 or quick_reply_slot > 5:
             raise ArrivalStateError("quick_reply_slot must be between 0 and 5.")
@@ -1726,7 +1776,7 @@ def create_staff_arrival_message(
         if quick_reply_slot == 3:
             is_room_details = True
         raw_img = slot_item.get("image_rel_path")
-        if isinstance(raw_img, str) and raw_img.strip():
+        if resolved_media_rel_path is None and isinstance(raw_img, str) and raw_img.strip():
             rel = raw_img.strip()
             try:
                 # Validate image is readable on disk (fail-closed)
@@ -1735,8 +1785,11 @@ def create_staff_arrival_message(
                 raise ArrivalDeliveryError(
                     f"Quick reply photo attachment could not be loaded: {exc}"
                 ) from exc
-            media_rel_path = rel
+            resolved_media_rel_path = rel
             attachments.append({"media_rel_path": rel})
+
+    if not resolved_body and resolved_media_rel_path:
+        resolved_body = "[MMS Photo]"
 
     cleaned = _clean_message_body(resolved_body)
 
@@ -1772,7 +1825,7 @@ def create_staff_arrival_message(
         sender_type="staff",
         sender_user_id=actor_user_id,
         body=cleaned,
-        media_rel_path=media_rel_path,
+        media_rel_path=resolved_media_rel_path,
         created_at=current_time,
     )
     scoped.session.concierge_enabled = False
@@ -1855,7 +1908,11 @@ def create_staff_arrival_message(
             "created_at": message.created_at.isoformat(),
         },
     )
-    media_url = f"/api/public/arrival/media/{media_rel_path}" if media_rel_path else None
+    media_url = (
+        f"/api/public/arrival/media/{resolved_media_rel_path}"
+        if resolved_media_rel_path
+        else None
+    )
     arrival_event_broker.publish_session_event(
         scoped.session.id,
         "arrival_message",
@@ -2579,6 +2636,15 @@ def build_admin_arrival_detail(
             }
         )
 
+    has_customer_message = any(
+        m.sender_type == "customer"
+        and ((m.body and m.body.strip()) or (m.media_rel_path and m.media_rel_path.strip()))
+        for m in messages
+    )
+    confirmed_arrived = bool(
+        scoped.session.arrived_at is not None and has_customer_message
+    )
+
     return {
         "id": scoped.session.id,
         "booking_id": scoped.booking.id,
@@ -2588,6 +2654,7 @@ def build_admin_arrival_detail(
         "service_id": scoped.booking.service_id,
         "location_id": scoped.booking.location_id,
         "state": compute_arrival_state(scoped.session, scoped.booking, now=now),
+        "confirmed_arrived": confirmed_arrived,
         "arrived_at": scoped.session.arrived_at,
         "acknowledged_at": scoped.session.acknowledged_at,
         "created_at": scoped.session.created_at,

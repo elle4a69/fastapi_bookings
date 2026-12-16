@@ -48,6 +48,7 @@ class ArrivalListItem(BaseModel):
     service_id: int
     location_id: Optional[int]
     state: ArrivalLifecycleState
+    confirmed_arrived: bool = False
     arrived_at: Optional[datetime]
     acknowledged_at: Optional[datetime]
     created_at: datetime
@@ -213,6 +214,7 @@ class AdminArrivalDetailResponse(BaseModel):
     service_id: int
     location_id: Optional[int]
     state: ArrivalLifecycleState
+    confirmed_arrived: bool = False
     arrived_at: Optional[datetime]
     acknowledged_at: Optional[datetime]
     created_at: datetime

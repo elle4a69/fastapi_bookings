@@ -42,6 +42,7 @@ interface SmsConversation {
   unread_count: number;
   is_pinned: boolean;
   is_blocked: boolean;
+  is_opted_out?: boolean;
   ai_enabled: boolean;
   last_activity_at: string;
   created_at: string;
@@ -98,6 +99,14 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   // Client Context & Internal Notes drawer state
   const [notesDrawerOpen, setNotesDrawerOpen] = useState(false);
@@ -123,10 +132,12 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
   const selectedConvIdRef = useRef<number | null>(null);
   selectedConvIdRef.current = selectedConversationId;
 
-  // Load conversations
-  const loadConversations = useCallback(async (showToast = false) => {
+  // Load conversations (server-side search includes historical message bodies)
+  const loadConversations = useCallback(async (showToast = false, searchOverride?: string) => {
     try {
-      const res = await apiClient.get<SmsConversation[]>("/api/admin/sms/conversations");
+      const effectiveSearch = (searchOverride ?? debouncedSearch).trim();
+      const query = effectiveSearch ? `?search=${encodeURIComponent(effectiveSearch)}` : "";
+      const res = await apiClient.get<SmsConversation[]>(`/api/admin/sms/conversations${query}`);
       setConversations(res);
 
       if (selectedConvIdRef.current) {
@@ -144,7 +155,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [debouncedSearch]);
 
   // Load pending knowledge proposals for info requests
   const loadProposals = useCallback(async () => {
@@ -281,7 +292,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
     }
   }, [pendingProposals]);
 
-  const selectConversation = (convId: number | null) => {
+  const selectConversation = useCallback((convId: number | null) => {
     setSelectedConversationId(convId);
     selectedConvIdRef.current = convId;
     setMessages([]);
@@ -291,7 +302,22 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
     if (convId) {
       loadMessages(convId);
     }
-  };
+  }, [loadMessages]);
+
+  // Deep-link support: open ?conversation=<id> if present in URL
+  const deepLinkAppliedRef = useRef(false);
+  useEffect(() => {
+    if (deepLinkAppliedRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const convParam = params.get("conversation");
+    if (convParam) {
+      const parsed = Number(convParam);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        deepLinkAppliedRef.current = true;
+        selectConversation(parsed);
+      }
+    }
+  }, [selectConversation]);
 
   // Submit internal staff note
   const handleSubmitNote = async () => {
@@ -447,6 +473,47 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
       toast.error(err.message || "Catch-up failed.");
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  // Delete a single message from the active conversation
+  const handleDeleteMessage = async (msgId: string | number) => {
+    if (!selectedConversationId || actionInFlight) return;
+    const convId = selectedConversationId;
+    setActionInFlight(true);
+    try {
+      await apiClient.delete(`/api/admin/sms/conversations/${convId}/messages/${msgId}`);
+      toast.success("Message deleted.");
+      await loadMessages(convId);
+      await loadConversations();
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to delete message.");
+      throw err;
+    } finally {
+      setActionInFlight(false);
+    }
+  };
+
+  // Inline rename contact on the active conversation
+  const handleRenameContact = async (name: string) => {
+    if (!selectedConversationId || actionInFlight) return;
+    const cleaned = name.trim();
+    if (!cleaned) return;
+    const convId = selectedConversationId;
+    setActionInFlight(true);
+    try {
+      const updated = await apiClient.patch<SmsConversation>(
+        `/api/admin/sms/conversations/${convId}/contact`,
+        { name: cleaned }
+      );
+      setActiveConv(updated);
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      toast.success("Contact name updated.");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update contact name.");
+      throw err;
+    } finally {
+      setActionInFlight(false);
     }
   };
 
@@ -637,12 +704,13 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
     toast.success("Information request dismissed.");
   };
 
-  // Filtered & Sorted conversations
+  // Sorted conversations (server-side search handles name, phone, and historical message bodies)
   const filteredConversations = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
+    const serverSynced = q === debouncedSearch.toLowerCase();
     return conversations
       .filter((c) => {
-        if (!q) return true;
+        if (!q || serverSynced) return true;
         const name = (c.client_name || "").toLowerCase();
         const address = c.customer_address.toLowerCase();
         const preview = (c.last_message_preview || "").toLowerCase();
@@ -653,7 +721,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
         if (!a.is_pinned && b.is_pinned) return 1;
         return new Date(b.last_activity_at).getTime() - new Date(a.last_activity_at).getTime();
       });
-  }, [conversations, searchQuery]);
+  }, [conversations, searchQuery, debouncedSearch]);
 
   const isAiActive = Boolean(activeConv?.ai_enabled && activeConv?.state === "auto-reply");
 
@@ -854,6 +922,11 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
                             {conv.is_blocked && (
                               <span className="bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/30 text-[9.5px] font-bold px-1.5 py-0.5 rounded">
                                 Blocked
+                              </span>
+                            )}
+                            {conv.is_opted_out && (
+                              <span className="bg-orange-500/10 text-orange-700 dark:text-orange-400 border border-orange-500/30 text-[9.5px] font-bold px-1.5 py-0.5 rounded">
+                                Opted-Out
                               </span>
                             )}
                           </div>
@@ -1105,6 +1178,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
                 subtitle="SMS · Active Chat"
                 isPinned={activeConv?.is_pinned}
                 isBlocked={activeConv?.is_blocked}
+                isOptedOut={activeConv?.is_opted_out}
                 aiActive={isAiActive}
                 messages={threadMessages}
                 infoRequest={{
@@ -1116,6 +1190,8 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
                 onSendMessage={handleSend}
                 onSendMms={handleSendMms}
                 onRetryMessage={handleRetryMessage}
+                onDeleteMessage={handleDeleteMessage}
+                onRenameContact={handleRenameContact}
                 onDeleteThread={handleDeleteThread}
                 onToggleAi={handleToggleAi}
                 onTogglePin={handleTogglePin}

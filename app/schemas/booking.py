@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -98,6 +98,18 @@ class Booking(BookingInDBBase):
     provider: Optional[BookingProviderInfo] = None
     service: Optional[BookingServiceInfo] = None
     location: Optional[BookingLocationInfo] = None
+    arrived: bool = False
+    arrived_at: Optional[datetime] = None
+    admin_status: str = "scheduled"
+    arrival_session_id: Optional[int] = None
+    conversation_id: Optional[int] = None
+
+
+BookingAdminStatus = Literal["scheduled", "arrived", "not_arrived", "no_show", "cancelled"]
+
+
+class BookingAdminStatusUpdate(BaseModel):
+    status: BookingAdminStatus
 
 
 class BookingListResponse(BaseModel):

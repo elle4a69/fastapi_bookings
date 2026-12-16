@@ -16,10 +16,14 @@ from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...models.booking import Booking as BookingModel
 from ...models import Service, Provider, Client, Location, BlockedTime, ReservedTime
+from ...models.sms_arrival import SmsArrivalSession
+from ...models.sms_conversation import SmsConversation
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.arrival_event_broker import arrival_event_broker
+from ...services.sms.arrival_service import session_ids_with_customer_messages
 from ...schemas.booking import (
     Booking,
+    BookingAdminStatusUpdate,
     BookingCreate,
     BookingListResponse,
     BookingResponse,
@@ -29,6 +33,121 @@ from ...schemas.booking import (
 
 
 router = APIRouter()
+
+_ADMIN_STATUS_TO_BOOKING_STATUS: dict[str, BookingStatus] = {
+    "scheduled": BookingStatus.CONFIRMED,
+    "arrived": BookingStatus.IN_PROGRESS,
+    "not_arrived": BookingStatus.PENDING,
+    "no_show": BookingStatus.NO_SHOW,
+    "cancelled": BookingStatus.CANCELLED,
+}
+
+
+def _enrich_bookings(
+    db: Session,
+    tenant_id: int,
+    bookings: list[BookingModel],
+) -> list[Booking]:
+    """Attach computed operational arrival & conversation metadata to booking responses."""
+    if not bookings:
+        return []
+
+    booking_ids = [b.id for b in bookings]
+    client_ids = list({b.client_id for b in bookings if b.client_id is not None})
+
+    latest_session_by_booking: dict[int, SmsArrivalSession] = {}
+    session_rows = (
+        db.query(SmsArrivalSession)
+        .join(BookingModel, SmsArrivalSession.booking_id == BookingModel.id)
+        .filter(
+            BookingModel.tenant_id == tenant_id,
+            SmsArrivalSession.booking_id.in_(booking_ids),
+        )
+        .order_by(SmsArrivalSession.id.desc())
+        .all()
+    )
+    for sess in session_rows:
+        if sess.booking_id not in latest_session_by_booking:
+            latest_session_by_booking[sess.booking_id] = sess
+
+    confirmed_msg_session_ids = session_ids_with_customer_messages(
+        db, [s.id for s in latest_session_by_booking.values()]
+    )
+
+    latest_conv_by_client: dict[int, int] = {}
+    if client_ids:
+        conv_rows = (
+            db.query(SmsConversation.id, SmsConversation.client_id)
+            .filter(
+                SmsConversation.tenant_id == tenant_id,
+                SmsConversation.deleted_at.is_(None),
+                SmsConversation.client_id.in_(client_ids),
+            )
+            .order_by(SmsConversation.id.desc())
+            .all()
+        )
+        for conv_id, client_id in conv_rows:
+            if client_id is not None and client_id not in latest_conv_by_client:
+                latest_conv_by_client[client_id] = conv_id
+
+    enriched: list[Booking] = []
+    for b in bookings:
+        sess = latest_session_by_booking.get(b.id)
+        arrival_session_id = sess.id if sess is not None else None
+        conversation_id = (
+            sess.conversation_id
+            if sess is not None and sess.conversation_id is not None
+            else (latest_conv_by_client.get(b.client_id) if b.client_id is not None else None)
+        )
+        session_confirmed_arrived = bool(
+            sess is not None
+            and sess.arrived_at is not None
+            and sess.id in confirmed_msg_session_ids
+        )
+
+        b_status = b.status
+        if b_status == BookingStatus.CANCELLED:
+            admin_status = "cancelled"
+            arrived = False
+            arrived_at = None
+        elif b_status == BookingStatus.NO_SHOW:
+            admin_status = "no_show"
+            arrived = False
+            arrived_at = None
+        elif b_status == BookingStatus.PENDING:
+            admin_status = "not_arrived"
+            arrived = False
+            arrived_at = None
+        elif b_status in (BookingStatus.IN_PROGRESS, BookingStatus.COMPLETED):
+            admin_status = "arrived"
+            arrived = True
+            arrived_at = (
+                sess.arrived_at
+                if sess is not None and sess.arrived_at is not None
+                else b.updated_at
+            )
+        else:
+            arrived = session_confirmed_arrived
+            admin_status = "arrived" if arrived else "scheduled"
+            arrived_at = sess.arrived_at if (arrived and sess is not None) else None
+
+        dto = Booking.model_validate(b)
+        dto.arrived = arrived
+        dto.arrived_at = arrived_at
+        dto.admin_status = admin_status
+        dto.arrival_session_id = arrival_session_id
+        dto.conversation_id = conversation_id
+        enriched.append(dto)
+
+    return enriched
+
+
+def _enrich_booking(
+    db: Session,
+    tenant_id: int,
+    booking: BookingModel,
+) -> Booking:
+    return _enrich_bookings(db, tenant_id, [booking])[0]
 
 
 @router.get("/bookings", response_model=BookingListResponse, tags=["bookings"])
@@ -66,7 +185,7 @@ def list_bookings(
         query = query.filter(BookingModel.start_time <= date_to)
     query = query.order_by(BookingModel.id.desc())
     items, meta = paginate_query(query, params["page"], params["page_size"])
-    return {"ok": True, "data": items, "meta": meta}
+    return {"ok": True, "data": _enrich_bookings(db, current_user.tenant_id, items), "meta": meta}
 
 
 @router.post("/bookings", response_model=BookingResponse, tags=["bookings"])
@@ -324,7 +443,7 @@ def get_booking(booking_id: DatabaseId, db: Session = Depends(get_db), current_u
     booking = query.first()
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    return {"ok": True, "data": booking}
+    return {"ok": True, "data": _enrich_booking(db, current_user.tenant_id, booking)}
 
 
 @router.put("/bookings/{booking_id}", response_model=BookingResponse, tags=["bookings"])
@@ -486,7 +605,125 @@ def update_booking(
         "calendar_refresh",
         {"booking_id": booking.id},
     )
-    return {"ok": True, "data": booking}
+    return {"ok": True, "data": _enrich_booking(db, current_user.tenant_id, booking)}
+
+
+@router.patch("/bookings/{booking_id}/admin-status", response_model=BookingResponse, tags=["bookings"])
+def update_booking_admin_status(
+    booking_id: DatabaseId,
+    payload: BookingAdminStatusUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_admin),
+) -> dict:
+    """Admin-only operational status override mapping directly onto BookingStatus."""
+    booking = (
+        db.query(BookingModel)
+        .filter(
+            BookingModel.id == booking_id,
+            BookingModel.tenant_id == current_user.tenant_id,
+        )
+        .first()
+    )
+    if not booking:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
+
+    if booking.provider_id is not None:
+        (
+            db.query(Provider)
+            .filter(
+                Provider.id == booking.provider_id,
+                Provider.tenant_id == current_user.tenant_id,
+            )
+            .with_for_update()
+            .first()
+        )
+
+    orig_status = booking.status
+    target_status = _ADMIN_STATUS_TO_BOOKING_STATUS[payload.status]
+    booking.status = target_status
+
+    try:
+        db.flush()
+        if target_status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW):
+            slot_allocation_service.release_allocations_for_booking(db, booking.id)
+            scheduling_service.release_resources(db, booking=booking, commit=False)
+        elif orig_status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW) and booking.start_time and booking.end_time:
+            service_obj = (
+                db.query(Service)
+                .filter(
+                    Service.id == booking.service_id,
+                    Service.tenant_id == current_user.tenant_id,
+                )
+                .first()
+            )
+            buf_before, buf_after = resolve_effective_buffers(
+                service_obj, getattr(booking, "service_mode", "in_call")
+            )
+            slot_allocation_service.create_allocations_for_booking(
+                db,
+                booking=booking,
+                buffer_before=buf_before,
+                buffer_after=buf_after,
+            )
+            scheduling_service.allocate_resources(db, booking=booking, commit=False)
+            db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        err_lower = str(exc).lower()
+        if slot_allocation_service.is_slot_allocation_conflict(exc) or (
+            "provider_id" in err_lower and "start_time" in err_lower
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The requested time slot is no longer available.",
+            ) from None
+        raise
+    except HTTPException:
+        db.rollback()
+        raise
+
+    if booking.start_time and booking.provider_id is not None:
+        recalculate_provider_itinerary(
+            db,
+            provider_id=booking.provider_id,
+            target_date=booking.start_time.date(),
+        )
+
+    event_payload = {
+        "id": booking.id,
+        "client_id": booking.client_id,
+        "provider_id": booking.provider_id,
+        "service_id": booking.service_id,
+        "start_time": booking.start_time.isoformat() if booking.start_time else None,
+        "end_time": booking.end_time.isoformat() if booking.end_time else None,
+        "status": booking.status,
+        "admin_status": payload.status,
+    }
+    create_outbox_event(
+        db,
+        f"booking.{target_status.value}",
+        event_payload,
+        tenant_id=booking.tenant_id,
+    )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if slot_allocation_service.is_slot_allocation_conflict(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The requested time slot is no longer available.",
+            ) from None
+        raise
+
+    db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
+    return {"ok": True, "data": _enrich_booking(db, current_user.tenant_id, booking)}
 
 
 @router.post("/bookings/{booking_id}/confirm", response_model=BookingResponse, tags=["bookings"])

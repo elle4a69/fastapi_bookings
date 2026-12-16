@@ -1,22 +1,26 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   Ban,
   CheckCircle2,
   Clock,
+  Download,
   Megaphone,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldBan,
   Trash2,
+  Upload,
+  UserPlus,
   Users,
   X,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { apiClient, authenticatedAdminFetch, fetchAllPaginated } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -102,7 +106,17 @@ interface SmsOptOutItem {
   updated_at: string;
 }
 
+interface BulkAudiencePreviewItem {
+  phone_e164: string;
+  client_id: number | null;
+  name: string | null;
+  last_message_at: string | null;
+  sample_snippet: string | null;
+  sms_account_id: number;
+}
+
 const COMMON_TIMEZONES = [
+  "Australia/Hobart",
   "Australia/Sydney",
   "Australia/Melbourne",
   "Australia/Brisbane",
@@ -161,7 +175,7 @@ function statusBadgeVariant(
 }
 
 export function CampaignsTab() {
-  const [section, setSection] = useState<"campaigns" | "opt-outs">("campaigns");
+  const [section, setSection] = useState<"campaigns" | "audience" | "opt-outs">("campaigns");
   const [accounts, setAccounts] = useState<SmsAccountOption[]>([]);
   const [clients, setClients] = useState<ClientOption[]>([]);
   const [campaigns, setCampaigns] = useState<BulkSmsCampaign[]>([]);
@@ -192,6 +206,19 @@ export function CampaignsTab() {
   const [selectedClientIds, setSelectedClientIds] = useState<number[]>([]);
   const [clientSearch, setClientSearch] = useState("");
   const [manualPhonesText, setManualPhonesText] = useState("");
+  const csvFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Historical Audience Preview & CSV Export state
+  const [audienceAccountId, setAudienceAccountId] = useState<string>("all");
+  const [audienceDateFrom, setAudienceDateFrom] = useState("");
+  const [audienceDateTo, setAudienceDateTo] = useState("");
+  const [audienceKeyword, setAudienceKeyword] = useState("");
+  const [audienceExcludeKeyword, setAudienceExcludeKeyword] = useState("");
+  const [audienceExcludeOptedOut, setAudienceExcludeOptedOut] = useState(true);
+  const [exportDirection, setExportDirection] = useState<string>("all");
+  const [audienceResults, setAudienceResults] = useState<BulkAudiencePreviewItem[]>([]);
+  const [audienceLoading, setAudienceLoading] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   // Opt-Outs filter & manual add state
   const [optOutAccountFilter, setOptOutAccountFilter] = useState<string>("all");
@@ -229,15 +256,9 @@ export function CampaignsTab() {
         setManualOptOutAccountId((prev) => prev || firstId);
       }
 
-      // Load clients for recipient picker (non-fatal if empty)
+      // Load all clients for recipient picker via pagination helper (no 100-client cap)
       try {
-        const clientRes = await apiClient.get<{
-          ok?: boolean;
-          data?: ClientOption[];
-        }>("/api/admin/clients?page=1&page_size=100");
-        const rawClients = Array.isArray(clientRes?.data)
-          ? clientRes.data
-          : [];
+        const rawClients = await fetchAllPaginated<ClientOption>("/api/admin/clients", 100);
         setClients(rawClients.filter((c) => Boolean(c.phone)));
       } catch {
         setClients([]);
@@ -412,6 +433,163 @@ export function CampaignsTab() {
     }
   };
 
+  // Historical audience preview query
+  const handleSearchAudience = async (e: FormEvent) => {
+    e.preventDefault();
+    setAudienceLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (audienceAccountId !== "all") params.set("sms_account_id", audienceAccountId);
+      if (audienceDateFrom) params.set("date_from", new Date(`${audienceDateFrom}T00:00:00`).toISOString());
+      if (audienceDateTo) params.set("date_to", new Date(`${audienceDateTo}T23:59:59`).toISOString());
+      if (audienceKeyword.trim()) params.set("keyword", audienceKeyword.trim());
+      params.set("exclude_opted_out", String(audienceExcludeOptedOut));
+
+      const res = await apiClient.get<BulkAudiencePreviewItem[]>(
+        `/api/admin/bulk-sms/audience-preview?${params.toString()}`
+      );
+      const excludeTerm = audienceExcludeKeyword.trim().toLowerCase();
+      const filtered = (Array.isArray(res) ? res : []).filter((item) => {
+        if (!excludeTerm) return true;
+        const snippet = (item.sample_snippet || "").toLowerCase();
+        const name = (item.name || "").toLowerCase();
+        return !snippet.includes(excludeTerm) && !name.includes(excludeTerm);
+      });
+      setAudienceResults(filtered);
+      toast.success(`Found ${filtered.length} matching historical recipient${filtered.length === 1 ? "" : "s"}.`);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Failed to search historical audience."));
+    } finally {
+      setAudienceLoading(false);
+    }
+  };
+
+  // Transfer previewed audience into Create Campaign modal recipients
+  const handleLoadAudienceIntoRecipients = () => {
+    if (audienceResults.length === 0) return;
+    const knownClientIds = new Set(clients.map((c) => c.id));
+    const nextClientIds = new Set(selectedClientIds);
+    const existingLines = manualPhonesText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const existingPhones = new Set(
+      existingLines.map((line) => line.split(",")[0]?.trim() || "")
+    );
+    const addedManual: string[] = [];
+
+    for (const item of audienceResults) {
+      if (item.client_id && knownClientIds.has(item.client_id)) {
+        nextClientIds.add(item.client_id);
+      } else if (item.phone_e164 && !existingPhones.has(item.phone_e164)) {
+        existingPhones.add(item.phone_e164);
+        addedManual.push(
+          item.name ? `${item.phone_e164}, ${item.name}` : item.phone_e164
+        );
+      }
+    }
+
+    setSelectedClientIds(Array.from(nextClientIds));
+    if (addedManual.length > 0) {
+      setManualPhonesText(
+        [...existingLines, ...addedManual].join("\n")
+      );
+    }
+    if (audienceAccountId !== "all") {
+      setFormAccountId(audienceAccountId);
+    }
+    setCreateOpen(true);
+    toast.success(`Loaded ${audienceResults.length} recipient${audienceResults.length === 1 ? "" : "s"} into campaign.`);
+  };
+
+  // Filtered CSV message export via authenticatedAdminFetch -> blob download
+  const handleExportMessagesCsv = async () => {
+    setExportingCsv(true);
+    try {
+      const params = new URLSearchParams();
+      if (audienceAccountId !== "all") params.set("sms_account_id", audienceAccountId);
+      if (audienceDateFrom) params.set("date_from", new Date(`${audienceDateFrom}T00:00:00`).toISOString());
+      if (audienceDateTo) params.set("date_to", new Date(`${audienceDateTo}T23:59:59`).toISOString());
+      if (audienceKeyword.trim()) params.set("keyword", audienceKeyword.trim());
+      if (exportDirection !== "all") params.set("direction", exportDirection);
+
+      const response = await authenticatedAdminFetch(
+        `/api/admin/bulk-sms/messages/export.csv?${params.toString()}`
+      );
+      if (!response.ok) {
+        let msg = `CSV export failed (${response.status})`;
+        try {
+          const data = await response.json();
+          if (data?.detail) msg = String(data.detail);
+        } catch {
+          // Keep status message
+        }
+        throw new Error(msg);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `sms-messages-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      toast.success("Messages CSV downloaded.");
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Failed to export messages CSV."));
+    } finally {
+      setExportingCsv(false);
+    }
+  };
+
+  // Client-side CSV / TXT recipient file upload into manualPhonesText
+  const handleCsvRecipientsUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const rawLines = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const existingLines = manualPhonesText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const seenPhones = new Set(
+        existingLines.map((l) => l.split(",")[0]?.trim() || "")
+      );
+      const imported: string[] = [];
+
+      for (let i = 0; i < rawLines.length; i++) {
+        const cols = rawLines[i]
+          .split(",")
+          .map((c) => c.trim().replace(/^["']|["']$/g, ""));
+        const first = cols[0] || "";
+        // Skip header rows like "phone,name" or "mobile,client"
+        if (i === 0 && /^(phone|mobile|number|tel)/i.test(first)) {
+          continue;
+        }
+        if (!first || !/[0-9]{6,}/.test(first)) continue;
+        if (seenPhones.has(first)) continue;
+        seenPhones.add(first);
+        const name = cols[1] || "";
+        imported.push(name ? `${first}, ${name}` : first);
+      }
+
+      if (imported.length === 0) {
+        toast.info("No new valid phone numbers found in CSV file.");
+        return;
+      }
+      setManualPhonesText([...existingLines, ...imported].join("\n"));
+      toast.success(`Imported ${imported.length} recipient${imported.length === 1 ? "" : "s"} from CSV.`);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Failed to read CSV file."));
+    }
+  };
+
   const filteredClients = useMemo(() => {
     const q = clientSearch.trim().toLowerCase();
     if (!q) return clients;
@@ -449,6 +627,16 @@ export function CampaignsTab() {
               onClick={() => setSection("campaigns")}
             >
               Campaigns ({campaigns.length})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={section === "audience" ? "default" : "ghost"}
+              className="h-7 px-2.5 text-xs"
+              onClick={() => setSection("audience")}
+            >
+              <Search className="mr-1 h-3.5 w-3.5" />
+              Audience &amp; Export
             </Button>
             <Button
               type="button"
@@ -778,6 +966,189 @@ export function CampaignsTab() {
               </CardContent>
             </Card>
           </div>
+        </div>
+      )}
+
+      {/* Historical Audience Preview & Message Export Section */}
+      {section === "audience" && (
+        <div className="space-y-4">
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-semibold">
+                Historical Audience Search &amp; Message CSV Export
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={handleSearchAudience} className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium">SMS Line</label>
+                    <select
+                      value={audienceAccountId}
+                      onChange={(e) => setAudienceAccountId(e.target.value)}
+                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    >
+                      <option value="all">All SMS Lines</option>
+                      {accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.display_name} ({acc.sender_address})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium">Date From</label>
+                    <input
+                      type="date"
+                      value={audienceDateFrom}
+                      onChange={(e) => setAudienceDateFrom(e.target.value)}
+                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium">Date To</label>
+                    <input
+                      type="date"
+                      value={audienceDateTo}
+                      onChange={(e) => setAudienceDateTo(e.target.value)}
+                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium">CSV Direction</label>
+                    <select
+                      value={exportDirection}
+                      onChange={(e) => setExportDirection(e.target.value)}
+                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    >
+                      <option value="all">All Directions</option>
+                      <option value="inbound">Inbound Only</option>
+                      <option value="outbound">Outbound Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium">
+                      Include Keyword (Message Body)
+                    </label>
+                    <input
+                      type="text"
+                      value={audienceKeyword}
+                      onChange={(e) => setAudienceKeyword(e.target.value)}
+                      placeholder="e.g. booking, massage, weekend..."
+                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium">
+                      Exclude Keyword (Client-Side Filter)
+                    </label>
+                    <input
+                      type="text"
+                      value={audienceExcludeKeyword}
+                      onChange={(e) => setAudienceExcludeKeyword(e.target.value)}
+                      placeholder="e.g. wrong number, cancel..."
+                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="flex items-center gap-1.5 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={audienceExcludeOptedOut}
+                      onChange={(e) => setAudienceExcludeOptedOut(e.target.checked)}
+                    />
+                    Exclude opted-out &amp; blocked contacts
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 gap-1.5 text-xs"
+                      disabled={exportingCsv}
+                      onClick={() => void handleExportMessagesCsv()}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {exportingCsv ? "Exporting…" : "Export Messages CSV"}
+                    </Button>
+                    <Button
+                      type="submit"
+                      size="sm"
+                      className="h-8 gap-1.5 text-xs"
+                      disabled={audienceLoading}
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                      {audienceLoading ? "Searching…" : "Preview Audience"}
+                    </Button>
+                  </div>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-sm font-semibold">
+                  Matched Recipients ({audienceResults.length})
+                </CardTitle>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 gap-1.5 text-xs"
+                  disabled={audienceResults.length === 0 || accounts.length === 0}
+                  onClick={handleLoadAudienceIntoRecipients}
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Load into Recipients
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              {audienceResults.length === 0 ? (
+                <p className="py-6 text-center text-xs text-muted-foreground">
+                  Run an audience search above to preview historical SMS contacts and load them into a new campaign.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-border text-[11px] text-muted-foreground">
+                        <th className="py-2 pr-3">Name</th>
+                        <th className="py-2 pr-3">Phone</th>
+                        <th className="py-2 pr-3">Last Message</th>
+                        <th className="py-2">Sample Snippet</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {audienceResults.map((item) => (
+                        <tr
+                          key={`${item.sms_account_id}-${item.phone_e164}`}
+                          className="border-b border-border/60"
+                        >
+                          <td className="py-2 pr-3 font-medium">
+                            {item.name || "Unknown"}
+                          </td>
+                          <td className="py-2 pr-3 font-mono">{item.phone_e164}</td>
+                          <td className="py-2 pr-3 text-muted-foreground whitespace-nowrap">
+                            {formatDateTime(item.last_message_at)}
+                          </td>
+                          <td className="py-2 text-muted-foreground max-w-xs truncate">
+                            {item.sample_snippet || "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </div>
       )}
 
@@ -1132,12 +1503,33 @@ export function CampaignsTab() {
                 )}
               </div>
 
-              {/* Manual Phones */}
+              {/* Manual Phones + CSV Upload */}
               <div>
-                <label className="mb-1 block text-[11px] font-medium">
-                  Manual Phone Numbers (one per line, optional{" "}
-                  <code>phone, Name</code>)
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="block text-[11px] font-medium">
+                    Manual Phone Numbers (one per line, optional{" "}
+                    <code>phone, Name</code>)
+                  </label>
+                  <div>
+                    <input
+                      ref={csvFileInputRef}
+                      type="file"
+                      accept=".csv,.txt"
+                      onChange={handleCsvRecipientsUpload}
+                      className="hidden"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 gap-1 px-2 text-[11px]"
+                      onClick={() => csvFileInputRef.current?.click()}
+                    >
+                      <Upload className="h-3 w-3" />
+                      Upload CSV
+                    </Button>
+                  </div>
+                </div>
                 <textarea
                   value={manualPhonesText}
                   onChange={(e) => setManualPhonesText(e.target.value)}

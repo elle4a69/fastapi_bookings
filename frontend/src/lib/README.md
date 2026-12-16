@@ -4,9 +4,11 @@
 
 This directory contains shared browser utilities: the authenticated API client
 and tenant-host resolver (`api.ts`), the privacy-safe frontend telemetry
-forwarder (`telemetry.ts`), and the Tailwind class-name merge helper
-(`utils.ts`). It does not own backend authentication, tenant membership,
-booking mutations, or Cloudflare configuration.
+forwarder (`telemetry.ts`), the Tailwind class-name merge helper (`utils.ts`),
+arrival status badge derivation (`arrival-status-badges.ts`), and multi-tenant
+booking totals & admin-status helpers (`booking-totals.ts`). It does not own
+backend authentication, tenant membership, booking mutations, or Cloudflare
+configuration.
 
 ## Architecture & Key Files
 
@@ -20,6 +22,13 @@ booking mutations, or Cloudflare configuration.
   stripping query strings, hashes, and PII.
 - `telemetry.test.ts`: unit tests verifying route sanitization and telemetry
   payload safety.
+- `arrival-status-badges.ts`: pure helper computing persistent `ARRIVED` badges
+  (`confirmed_arrived === true`) alongside session lifecycle badges
+  (`WAITING (IN-ROOM DEFERRED)`, `ACTIVE`, `ACKNOWLEDGED`, `INVITED`, `CLOSED`,
+  `EXPIRED`) for the Arrivals board.
+- `booking-totals.ts`: pure multi-tenant helper computing `Gross`, `Extras`,
+  `Net`, `40% Net`, `formatAudAmount()`, and `AdminBookingStatus` derivation for
+  the Calendar modal, Bookings list totals bar, and Daily Tally page.
 - `utils.ts`: exports `cn(...inputs)` combining `clsx` and `tailwind-merge` for
   deterministic Tailwind CSS class merging across Shadcn/Radix UI components.
 - The login page and client portal reuse `getActiveTenantFromHost`; admin requests

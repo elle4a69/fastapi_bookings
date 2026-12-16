@@ -65,6 +65,7 @@ export const navigation: NavSection[] = [
       { title: "Dashboard", url: "/admin", icon: LayoutDashboardIcon, moduleKey: "dashboard" },
       { title: "Calendar", url: "/admin/calendar", icon: CalendarDaysIcon, moduleKey: "calendar" },
       { title: "Bookings", url: "/admin/bookings", icon: ClipboardListIcon, moduleKey: "bookings" },
+      { title: "Daily Tally", url: "/admin/daily-tally", icon: ClipboardCheckIcon, moduleKey: "bookings" },
       { title: "SMS Assistant", url: "/admin/sms-assistant", icon: MessageSquareTextIcon, moduleKey: "sms_assistant" },
     ],
   },

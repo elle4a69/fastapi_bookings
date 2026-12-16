@@ -165,3 +165,12 @@ class SmsOptOutResponse(BaseModel):
     opted_in_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class BulkAudiencePreviewItem(BaseModel):
+    phone_e164: str
+    client_id: Optional[int] = None
+    name: Optional[str] = None
+    last_message_at: Optional[datetime] = None
+    sample_snippet: Optional[str] = None
+    sms_account_id: Optional[int] = None

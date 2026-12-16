@@ -195,6 +195,34 @@ def list_reminder_rules(
     return {"ok": True, "data": items, "meta": meta}
 
 
+@router.post("/reminder-rules/seed-defaults", tags=["reminder-rules"])
+def seed_default_reminder_rules(
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_admin),
+) -> dict:
+    """Idempotently seed default SMS confirmation and 1-hour reminder rules."""
+    from ...schemas.notification import ReminderRule as ReminderRuleSchema
+    from ...services.sms.booking_notification_service import ensure_default_reminder_rules
+
+    had_existing = (
+        db.query(RuleModel.id)
+        .filter(RuleModel.tenant_id == tenant.id)
+        .first()
+        is not None
+    )
+    rules = ensure_default_reminder_rules(db, tenant.id)
+    if not had_existing:
+        db.commit()
+        for rule in rules:
+            db.refresh(rule)
+    return {
+        "ok": True,
+        "data": [ReminderRuleSchema.model_validate(rule).model_dump(mode="json") for rule in rules],
+        "seeded": not had_existing,
+    }
+
+
 @router.post("/reminder-rules", response_model=ReminderRuleResponse, tags=["reminder-rules"])
 def create_reminder_rule(
     rule_in: ReminderRuleCreate,

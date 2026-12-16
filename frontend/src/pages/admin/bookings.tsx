@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { 
   Calendar as CalendarIcon, 
+  ClipboardCheck,
   Download, 
   MoreHorizontal, 
   Search,
@@ -17,6 +18,13 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, fetchAllPaginated } from "@/lib/api";
+import {
+  ADMIN_BOOKING_STATUS_OPTIONS,
+  deriveAdminBookingStatus,
+  formatAudAmount,
+  summarizeBookingTotals,
+  type AdminBookingStatus,
+} from "@/lib/booking-totals";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -42,7 +50,11 @@ interface BookingItem {
   clientPhone: string;
   duration: string;
   status: string;
+  admin_status: AdminBookingStatus;
+  arrived: boolean;
+  arrived_at?: string | null;
   price: string;
+  basePriceNumber: number;
   location: string;
   notes: string;
   service_mode?: string;
@@ -116,7 +128,15 @@ export default function BookingsAdminPage() {
           clientPhone: b.client?.phone || "",
           duration: `${durMinutes} min`,
           status: (b.status || "confirmed").toLowerCase(),
+          admin_status: deriveAdminBookingStatus({
+            admin_status: b.admin_status,
+            status: b.status,
+            arrived: b.arrived,
+          }),
+          arrived: Boolean(b.arrived),
+          arrived_at: b.arrived_at ?? null,
           price: b.service?.price ? `$${Number(b.service.price).toFixed(2)}` : "$0.00",
+          basePriceNumber: Number(b.service?.price || 0),
           location: b.location?.name || "Main Branch",
           notes: b.notes || "",
           service_mode: b.service_mode || "in_call",
@@ -149,6 +169,18 @@ export default function BookingsAdminPage() {
     }
   };
 
+  const handleUpdateAdminStatus = async (id: string, nextAdminStatus: AdminBookingStatus) => {
+    try {
+      await apiClient.patch(`/api/bookings/${id}/admin-status`, {
+        status: nextAdminStatus,
+      });
+      toast.success(`Booking status set to ${nextAdminStatus.replace("_", " ")}.`);
+      loadData();
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update booking status.");
+    }
+  };
+
   const filteredBookings = bookings.filter(b => {
     if (statusFilter !== "all" && b.status !== statusFilter) return false;
     if (searchQuery.trim() !== "") {
@@ -161,6 +193,19 @@ export default function BookingsAdminPage() {
     }
     return true;
   });
+
+  const arrivedTotals = useMemo(
+    () =>
+      summarizeBookingTotals(
+        filteredBookings
+          .filter((b) => b.arrived || b.status === "completed" || b.status === "in_progress")
+          .map((b) => ({
+            basePrice: b.basePriceNumber,
+            extras: b.chargeable_travel_fee ?? 0,
+          })),
+      ),
+    [filteredBookings],
+  );
 
   const columns: ColumnDef<BookingItem>[] = [
     {
@@ -220,7 +265,27 @@ export default function BookingsAdminPage() {
     {
       id: "status",
       header: "Status",
-      cell: (b) => getStatusBadge(b.status),
+      cell: (b) => (
+        <div onClick={(e) => e.stopPropagation()} className="w-[132px]">
+          <Select
+            value={b.admin_status}
+            onValueChange={(val) =>
+              void handleUpdateAdminStatus(b.id, val as AdminBookingStatus)
+            }
+          >
+            <SelectTrigger className="h-7 text-xs px-2" aria-label={`Status for booking ${b.id}`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {ADMIN_BOOKING_STATUS_OPTIONS.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      ),
     },
     {
       id: "price",
@@ -283,6 +348,15 @@ export default function BookingsAdminPage() {
           <Button 
             variant="outline" 
             size="sm" 
+            onClick={() => window.location.href = '/admin/daily-tally'}
+            className="h-8 sm:h-9 min-h-0 px-2.5 sm:px-3 flex-1 sm:flex-initial touch-manipulation gap-1.5 text-xs sm:text-sm"
+          >
+            <ClipboardCheck className="w-3.5 h-3.5 text-primary" />
+            <span>Daily Tally</span>
+          </Button>
+          <Button 
+            variant="outline" 
+            size="sm" 
             onClick={() => window.location.href = '/admin/calendar'}
             className="h-8 sm:h-9 min-h-0 px-2.5 sm:px-3 flex-1 sm:flex-initial touch-manipulation gap-1.5 text-xs sm:text-sm"
           >
@@ -329,6 +403,38 @@ export default function BookingsAdminPage() {
               <Download className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Export</span>
             </Button>
+          </div>
+        </div>
+
+        {/* Bookings Totals Bar (Arrived / Completed in current view) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-2 text-xs shadow-2xs">
+          <div className="flex items-center gap-2 text-muted-foreground">
+            <span className="font-semibold text-foreground">
+              Arrived / Completed Totals
+            </span>
+            <Badge variant="secondary" className="text-[10px] font-mono">
+              {arrivedTotals.count} booking{arrivedTotals.count === 1 ? "" : "s"}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+            <div>
+              <span className="text-muted-foreground mr-1.5">Total:</span>
+              <span className="font-mono font-bold text-foreground">
+                {formatAudAmount(arrivedTotals.gross)}
+              </span>
+            </div>
+            <div>
+              <span className="text-muted-foreground mr-1.5">Net:</span>
+              <span className="font-mono font-bold text-foreground">
+                {formatAudAmount(arrivedTotals.net)}
+              </span>
+            </div>
+            <div>
+              <span className="text-muted-foreground mr-1.5">40% Net:</span>
+              <span className="font-mono font-bold text-primary">
+                {formatAudAmount(arrivedTotals.fortyPercentNet)}
+              </span>
+            </div>
           </div>
         </div>
 

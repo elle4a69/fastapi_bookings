@@ -149,6 +149,7 @@ class MobileAppConfigResponse(BaseModel):
     androidLatestVersionCode: int
     androidLatestVersionName: str
     androidApkUrl: str
+    androidReleaseNotes: str = ""
     androidApkSha256: str
 
 
@@ -922,10 +923,11 @@ async def get_mobile_app_config(
             True if cfg.show_message_avatars is None else cfg.show_message_avatars
         ),
         defaultStartPath="/admin/calendar",
-        androidLatestVersionCode=1,
-        androidLatestVersionName="1.0.0",
-        androidApkUrl="",
-        androidApkSha256="",
+        androidLatestVersionCode=int(settings.ANDROID_APP_VERSION_CODE),
+        androidLatestVersionName=str(settings.ANDROID_APP_VERSION_NAME),
+        androidApkUrl=str(settings.ANDROID_APP_DOWNLOAD_URL),
+        androidReleaseNotes=str(settings.ANDROID_APP_RELEASE_NOTES),
+        androidApkSha256=str(settings.ANDROID_APP_SHA256),
     )
 
 

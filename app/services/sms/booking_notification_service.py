@@ -48,6 +48,50 @@ DEFAULT_REMINDER_TEMPLATE = (
 DEFAULT_MIN_LEAD_TIME_MINUTES = 120
 
 
+def ensure_default_reminder_rules(db: Session, tenant_id: int) -> list[ReminderRule]:
+    """Idempotently seed default SMS confirmation and 1-hour reminder rules for a tenant.
+
+    If the tenant already has at least one ``ReminderRule``, returns the existing rules
+    without modifying or duplicating them.
+    """
+    existing = (
+        db.query(ReminderRule)
+        .filter(ReminderRule.tenant_id == tenant_id)
+        .order_by(ReminderRule.id.asc())
+        .all()
+    )
+    if existing:
+        return existing
+
+    defaults = [
+        ReminderRule(
+            tenant_id=tenant_id,
+            name="Booking Confirmation SMS",
+            event_type="booking.confirmed",
+            channel="sms",
+            audience="client",
+            timing="after",
+            offset_minutes=0,
+            active=True,
+            conditions_json=None,
+        ),
+        ReminderRule(
+            tenant_id=tenant_id,
+            name="1-Hour Booking Reminder SMS",
+            event_type="booking.start",
+            channel="sms",
+            audience="client",
+            timing="before",
+            offset_minutes=60,
+            active=True,
+            conditions_json=json.dumps({"min_lead_time_minutes": DEFAULT_MIN_LEAD_TIME_MINUTES}),
+        ),
+    ]
+    db.add_all(defaults)
+    db.flush()
+    return defaults
+
+
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)

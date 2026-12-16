@@ -1,9 +1,11 @@
-import { BellIcon, BookOpenCheckIcon, Bot, Compass, Download, Menu, Mic } from "lucide-react"
+import { useState } from "react"
+import { BellIcon, BookOpenCheckIcon, Bot, Compass, Download, HelpCircle, Menu, Mic } from "lucide-react"
 import { Link, useLocation } from "react-router-dom"
 import { toast } from "sonner"
 
 import { navigation } from "@/components/navigation"
 import { UserMenu } from "@/components/user-menu"
+import { UserGuideModal } from "@/components/user-guide-modal"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -35,6 +37,7 @@ export function AppHeader({ unreadCount = 0 }: { unreadCount?: number }) {
   const { pathname } = useLocation()
   const { canInstall, isIOS, showIosInstructions, setShowIosInstructions, install } = usePwaInstall()
   const { toggleDrawer, drawerOpen, voiceState } = useBusinessAssistant()
+  const [guideOpen, setGuideOpen] = useState(false)
 
   const handleInstallClick = async () => {
     if (isIOS) {
@@ -132,6 +135,18 @@ export function AppHeader({ unreadCount = 0 }: { unreadCount?: number }) {
           </Button>
         )}
         <ThemeToggle />
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => setGuideOpen(true)}
+          aria-label="Open App Guide"
+          title="App Guide"
+          className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <HelpCircle className="h-4 w-4" />
+          <span className="hidden lg:inline">App Guide</span>
+        </Button>
         <Button variant="ghost" size="icon" aria-label="Notifications" className="relative h-8 w-8">
           <BellIcon className="h-4 w-4" />
           {unreadCount > 0 && (
@@ -146,6 +161,10 @@ export function AppHeader({ unreadCount = 0 }: { unreadCount?: number }) {
       <IosInstallDialog
         open={showIosInstructions}
         onOpenChange={setShowIosInstructions}
+      />
+      <UserGuideModal
+        open={guideOpen}
+        onOpenChange={setGuideOpen}
       />
     </header>
   )
