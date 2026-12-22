@@ -3,7 +3,7 @@ import logging
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..deps import get_current_admin, get_current_tenant, get_db, DatabaseId
@@ -207,10 +207,83 @@ def _is_conversation_opted_out(
     )
 
 
+def _format_message_preview(body: Optional[str], max_len: int = 140) -> Optional[str]:
+    if not body:
+        return None
+    collapsed = " ".join(body.split())
+    if not collapsed:
+        return None
+    if len(collapsed) <= max_len:
+        return collapsed
+    if max_len <= 1:
+        return "…"[:max_len]
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _load_conversation_previews(
+    db: Session,
+    tenant_id: int,
+    conversation_ids: List[int],
+) -> Dict[int, Optional[str]]:
+    if not conversation_ids:
+        return {}
+    ranked = (
+        db.query(
+            SmsMessage.conversation_id.label("conversation_id"),
+            SmsMessage.body.label("body"),
+            func.row_number()
+            .over(
+                partition_by=SmsMessage.conversation_id,
+                order_by=(SmsMessage.occurred_at.desc().nullslast(), SmsMessage.id.desc()),
+            )
+            .label("rn"),
+        )
+        .filter(
+            SmsMessage.tenant_id == tenant_id,
+            SmsMessage.conversation_id.in_(conversation_ids),
+            or_(SmsMessage.direction.is_(None), SmsMessage.direction != "draft"),
+            or_(SmsMessage.status.is_(None), SmsMessage.status.notin_(("draft", "discarded"))),
+        )
+        .subquery()
+    )
+    rows = (
+        db.query(ranked.c.conversation_id, ranked.c.body)
+        .filter(ranked.c.rn == 1)
+        .all()
+    )
+    return {
+        int(conv_id): _format_message_preview(body)
+        for conv_id, body in rows
+    }
+
+
+def _load_conversation_client_names(
+    db: Session,
+    tenant_id: int,
+    client_ids: List[int],
+) -> Dict[int, Optional[str]]:
+    if not client_ids:
+        return {}
+    rows = (
+        db.query(Client.id, Client.name)
+        .filter(
+            Client.tenant_id == tenant_id,
+            Client.id.in_(client_ids),
+        )
+        .all()
+    )
+    return {
+        int(client_id): (name.strip() if isinstance(name, str) and name.strip() else None)
+        for client_id, name in rows
+    }
+
+
 def _serialize_conversation(
     conv: SmsConversation,
     *,
     is_opted_out: bool = False,
+    client_name: Optional[str] = None,
+    last_message_preview: Optional[str] = None,
 ) -> SmsConversationResponse:
     return SmsConversationResponse(
         id=conv.id,
@@ -219,7 +292,8 @@ def _serialize_conversation(
         sms_account_id=conv.sms_account_id,
         customer_address=conv.customer_address,
         client_id=conv.client_id,
-        client_name=None,
+        client_name=client_name,
+        last_message_preview=last_message_preview,
         state=conv.state,
         unread_count=conv.unread_count,
         is_pinned=bool(conv.is_pinned),
@@ -230,6 +304,29 @@ def _serialize_conversation(
         created_at=conv.created_at,
         updated_at=conv.updated_at,
     )
+
+
+def _serialize_conversations(
+    db: Session,
+    tenant_id: int,
+    conversations: List[SmsConversation],
+) -> List[SmsConversationResponse]:
+    if not conversations:
+        return []
+    conv_ids = [int(conv.id) for conv in conversations]
+    client_ids = list({int(conv.client_id) for conv in conversations if conv.client_id is not None})
+    opted_out_set = _get_opted_out_set(db, tenant_id)
+    previews = _load_conversation_previews(db, tenant_id, conv_ids)
+    client_names = _load_conversation_client_names(db, tenant_id, client_ids)
+    return [
+        _serialize_conversation(
+            conv,
+            is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
+            client_name=client_names.get(int(conv.client_id)) if conv.client_id is not None else None,
+            last_message_preview=previews.get(int(conv.id)),
+        )
+        for conv in conversations
+    ]
 
 
 @router.get("", response_model=List[SmsConversationResponse])
@@ -282,16 +379,7 @@ async def list_conversations(
         SmsConversation.last_activity_at.desc(),
     ).all()
 
-    opted_out_set = _get_opted_out_set(db, tenant.id)
-
-    # Map to response format
-    return [
-        _serialize_conversation(
-            conv,
-            is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
-        )
-        for conv in conversations
-    ]
+    return _serialize_conversations(db, tenant.id, conversations)
 
 
 @router.post("/catch-up")
@@ -1310,11 +1398,7 @@ async def get_conversation(
         conv.unread_count = 0
         db.commit()
 
-    opted_out_set = _get_opted_out_set(db, tenant.id)
-    return _serialize_conversation(
-        conv,
-        is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
-    )
+    return _serialize_conversations(db, tenant.id, [conv])[0]
 
 
 @router.get("/{conversation_id}/website-contact")
@@ -1531,7 +1615,7 @@ async def _transition_endpoint(
     tenant: Tenant,
     admin_user: User,
     db: Session,
-) -> SmsConversation:
+) -> SmsConversationResponse:
     conversation = get_scoped_conversation(
         db, tenant_id=tenant.id, conversation_id=conversation_id
     )
@@ -1549,7 +1633,7 @@ async def _transition_endpoint(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.commit()
     db.refresh(conversation)
-    return conversation
+    return _serialize_conversations(db, tenant.id, [conversation])[0]
 
 
 @router.post("/{conversation_id}/escalate", response_model=SmsConversationResponse)
@@ -1687,23 +1771,7 @@ async def update_conversation_controls(
     db.commit()
     db.refresh(conv)
 
-    return SmsConversationResponse(
-        id=conv.id,
-        tenant_id=conv.tenant_id,
-        provider_id=conv.provider_id,
-        sms_account_id=conv.sms_account_id,
-        customer_address=conv.customer_address,
-        client_id=conv.client_id,
-        client_name=None,
-        state=conv.state,
-        unread_count=conv.unread_count,
-        is_pinned=bool(conv.is_pinned),
-        is_blocked=bool(conv.is_blocked),
-        ai_enabled=bool(conv.ai_enabled),
-        last_activity_at=conv.last_activity_at,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
-    )
+    return _serialize_conversations(db, tenant.id, [conv])[0]
 
 
 @router.post(
@@ -2250,8 +2318,9 @@ async def takeover_conversation(
         reason=None,
     )
     db.commit()
+    db.refresh(conv)
 
-    return conv
+    return _serialize_conversations(db, tenant.id, [conv])[0]
 
 
 @router.post("/{conversation_id}/auto-reply", response_model=SmsConversationResponse)
@@ -2278,5 +2347,6 @@ async def restore_auto_reply(
     except SmsOperationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.commit()
+    db.refresh(conv)
 
-    return conv
+    return _serialize_conversations(db, tenant.id, [conv])[0]
