@@ -1,5 +1,7 @@
 # Core Configuration, Security, Redis & Telemetry
 
+> **Google Calendar is outbound-only.** The application calendar, native working hours and manual blocks determine availability. Historical Google busy rows remain stored but are ignored; explicit user-initiated disconnect retains its existing cleanup behavior. New consent requests use the CalendarList read-only and events scopes; prior grants are not automatically revoked. Older inbound-import descriptions below are historical and do not describe current behavior.
+
 ## Purpose & Scope
 The `app/core/` package encapsulates cross-cutting concerns for the application:
 - Environment settings and secrets loading via Pydantic (`config.py`).
@@ -219,3 +221,17 @@ python -m pytest tests/test_telemetry_redaction.py -v
 # 4. Run Phase 5 governance, tenant resolution, and security isolation suite
 python -m pytest tests/test_tenant_resolution.py tests/test_security_isolation_remediation.py tests/test_auth_deactivated_and_config.py tests/test_wp5_fail_closed.py -v
 ```
+
+`PHONE_VERIFICATION_TRUSTED_PROXIES` is a comma-separated CIDR allowlist for reverse proxies whose forwarded client addresses may be trusted. Untrusted peers cannot choose their source address using forwarded headers. `PHONE_VERIFICATION_SOURCE_LIMIT` defaults to 100 requests per ten minutes per tenant/source. With no trusted-proxy configuration, all customers behind a shared proxy may share one limit; configure and test it against the actual deployment topology.
+
+
+## Google outbound staged delivery
+
+`GOOGLE_CALENDAR_OUTBOUND_DURABLE_ENABLED` defaults to false; enabling it starts the staged PostgreSQL-only booking-update worker. Leave it off until the migration, single-writer cutover and release checks are complete.
+
+SMS_USAGE_DISPATCH_ENABLED defaults to false. The dedicated sms-usage worker can reconcile stale local holds with dispatch off. Enable network submission only after verifying the target Flexprice environment, v1 ingest contract, deduplication and operator reconciliation.
+
+
+## Google outbound-only behavior
+
+The app never pulls Google events for availability. Google may mirror app booking create, update and cancellation when the staged outbound worker is enabled. The existing inbound worker flag is ignored. Legacy busy-block reads return an empty list; the former import action returns HTTP 410. No existing rows are deleted by this change.

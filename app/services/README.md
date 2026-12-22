@@ -64,3 +64,9 @@ python -m pytest tests/test_media_backend.py -v
 python -m pytest tests/test_website_initial_draft_service.py -v
 python -m pytest tests/test_generic_outbox_safety.py -v
 ```
+
+### Arrival stream worker isolation
+
+`python -m app.worker arrival-stream` dispatches only durable arrival.stream events; `python -m app.worker generic` excludes that type and retains its existing outbox ownership. Existing lease, retry and dead-letter settings apply. See app/services/sms/README.md for the privacy, delivery and rollout contract. Verify worker configuration and health in the actual deployment.
+
+Run python -m app.worker sms-usage for stale verification reservation recovery and conditional Flexprice submission. It runs independently of message delivery, with external submission paused by default. The platform billing README describes the claim, retry and reconciliation contract.

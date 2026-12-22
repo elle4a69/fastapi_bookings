@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ShieldCheck, ArrowRight, Sparkles, CheckCircle2, Lock, Smartphone, RefreshCw } from "lucide-react";
+import { ShieldCheck, ArrowRight, CheckCircle2, Lock, Smartphone, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 
 import { useClientPortal } from "@/context/client-portal-context";
@@ -10,24 +10,23 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 
-const IS_DEV = import.meta.env?.DEV === true;
-
-const DEMO_CLIENTS = [
-  { name: "Client 1 - Alice Walker", phone: "0411000001", role: "Regular Client" },
-  { name: "Client 2 - Bob Taylor", phone: "0411000002", role: "Follow-up Client" },
-  { name: "Client 3 - Charlie Evans", phone: "0411000003", role: "Wellness Client" },
-];
-
 export default function PortalLoginPage() {
   const navigate = useNavigate();
-  const { sendOtp, verifyOtp, isAuthenticated, tenantSlug } = useClientPortal();
+  const { sendOtp, verifyOtp, isAuthenticated, tenantSlug, clientApi } = useClientPortal();
 
   const [identifier, setIdentifier] = useState("");
   const [otpCode, setOtpCode] = useState("");
   const [step, setStep] = useState<"phone" | "otp">("phone");
   const [isSending, setIsSending] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
-  const [receivedOtpHint, setReceivedOtpHint] = useState<string | null>(null);
+  const [challengeId, setChallengeId] = useState("");
+  const [providers, setProviders] = useState<Array<{ id: number; name: string }>>([]);
+  const [providerId, setProviderId] = useState("");
+  React.useEffect(() => {
+    clientApi<{ data: Array<{ id: number; name: string }> }>("/api/portal/auth/providers")
+      .then((res) => { setProviders(res.data); if (res.data.length === 1) setProviderId(String(res.data[0].id)); })
+      .catch(() => toast.error("Phone verification is currently unavailable."));
+  }, [clientApi]);
 
   // Auto redirect if already signed in
   React.useEffect(() => {
@@ -39,17 +38,17 @@ export default function PortalLoginPage() {
   const handleSendOtp = async (targetPhoneOrEmail?: string) => {
     const target = targetPhoneOrEmail || identifier;
     if (!target.trim()) {
-      toast.error("Please enter a mobile phone number or email.");
+      toast.error("Please enter an Australian mobile number.");
       return;
     }
 
+    if (!providerId) { toast.error("Please select a provider."); return; }
     setIsSending(true);
     try {
-      const res = await sendOtp(target);
+      const res = await sendOtp(target, Number(providerId));
       if (res.ok) {
-        toast.success(`Verification code dispatched to ${target}!`);
-        const backendDevCode = IS_DEV ? (res.active_code || res.demo_code || null) : null;
-        setReceivedOtpHint(backendDevCode);
+        toast.message(res.message);
+        setChallengeId(res.challenge_id);
         setOtpCode("");
         setStep("otp");
       } else {
@@ -71,9 +70,9 @@ export default function PortalLoginPage() {
 
     setIsVerifying(true);
     try {
-      const res = await verifyOtp(identifier, otpCode);
+      const res = await verifyOtp(identifier, otpCode, challengeId, Number(providerId));
       if (res.ok) {
-        toast.success(`Welcome back, ${res.client?.name || "Client"}!`);
+        toast.success("Welcome back!");
         navigate("/portal", { replace: true });
       } else {
         toast.error(res.error || "Invalid verification code.");
@@ -83,11 +82,6 @@ export default function PortalLoginPage() {
     } finally {
       setIsVerifying(false);
     }
-  };
-
-  const handleQuickFill = (phone: string) => {
-    setIdentifier(phone);
-    handleSendOtp(phone);
   };
 
   return (
@@ -112,7 +106,7 @@ export default function PortalLoginPage() {
           <CardHeader className="space-y-1 pb-4">
             <div className="flex items-center justify-between">
               <CardTitle className="text-lg font-semibold">
-                {step === "phone" ? "Sign In with Mobile or Email" : "Enter Verification Code"}
+                {step === "phone" ? "Sign In with Mobile" : "Enter Verification Code"}
               </CardTitle>
               <Badge variant="outline" className="text-xs bg-muted/50">
                 Passwordless OTP
@@ -120,7 +114,7 @@ export default function PortalLoginPage() {
             </div>
             <CardDescription className="text-xs sm:text-sm">
               {step === "phone"
-                ? "Enter your mobile phone number or email address to receive a one-time code."
+                ? "Enter your Australian mobile number and select a provider to receive a one-time code."
                 : `Enter the 6-digit code sent to ${identifier}`}
             </CardDescription>
           </CardHeader>
@@ -136,14 +130,14 @@ export default function PortalLoginPage() {
               >
                 <div className="space-y-2">
                   <Label htmlFor="identifier" className="text-xs font-medium">
-                    Phone Number or Email Address
+                    Australian mobile number
                   </Label>
                   <div className="relative">
                     <Smartphone className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
                     <Input
                       id="identifier"
                       type="text"
-                      placeholder="Enter your phone number or email"
+                      placeholder="04xx xxx xxx"
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
                       className="pl-9 text-sm"
@@ -153,10 +147,19 @@ export default function PortalLoginPage() {
                   </div>
                 </div>
 
+                <div className="space-y-2">
+                  <Label htmlFor="portal-provider">Provider</Label>
+                  <select id="portal-provider" value={providerId} onChange={(e) => setProviderId(e.target.value)}
+                    className="w-full h-10 rounded-md border bg-background px-3 text-sm" required>
+                    <option value="">Select provider</option>
+                    {providers.map((provider) => <option value={provider.id} key={provider.id}>{provider.name}</option>)}
+                  </select>
+                  {providers.length === 0 && <p className="text-xs text-muted-foreground">Phone sign-in is unavailable. Please contact the business.</p>}
+                </div>
                 <Button
                   type="submit"
                   className="w-full font-medium"
-                  disabled={isSending}
+                  disabled={isSending || providers.length === 0}
                 >
                   {isSending ? (
                     <>
@@ -200,22 +203,7 @@ export default function PortalLoginPage() {
                       autoFocus
                     />
                   </div>
-                  {IS_DEV && receivedOtpHint && (
-                    <div className="rounded-md bg-amber-500/10 border border-amber-500/20 p-2.5 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between">
-                      <span>
-                        Dev OTP Code: <strong>{receivedOtpHint}</strong>
-                      </span>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-2 text-xs"
-                        onClick={() => setOtpCode(receivedOtpHint)}
-                      >
-                        Fill Code
-                      </Button>
-                    </div>
-                  )}
+
                 </div>
 
                 <Button
@@ -238,40 +226,11 @@ export default function PortalLoginPage() {
               </form>
             )}
 
-            {/* 1-Click Quick Fill Demo Clients (Development Only) */}
-            {IS_DEV && (
-              <div className="pt-3 border-t space-y-2">
-                <div className="flex items-center gap-1 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                  <Sparkles className="w-3.5 h-3.5 text-primary" />
-                  1-Click Quick-Fill Demo Clients (Dev Only)
-                </div>
-                <div className="grid grid-cols-1 gap-2">
-                  {DEMO_CLIENTS.map((c) => (
-                    <button
-                      key={c.phone}
-                      type="button"
-                      onClick={() => handleQuickFill(c.phone)}
-                      className="w-full flex items-center justify-between p-2.5 text-left rounded-lg border border-border bg-background hover:bg-muted/60 transition-colors text-xs"
-                    >
-                      <div className="font-medium text-foreground">
-                        {c.name}
-                        <span className="block text-[11px] text-muted-foreground font-mono">
-                          {c.phone}
-                        </span>
-                      </div>
-                      <Badge variant="secondary" className="text-[10px] font-normal">
-                        Quick Log In
-                      </Badge>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </CardContent>
 
           <CardFooter className="flex justify-center border-t py-3 bg-muted/20">
             <p className="text-[11px] text-muted-foreground text-center">
-              Secured with SMS/Email authentication token verification.
+              Secured with SMS verification.
             </p>
           </CardFooter>
         </Card>

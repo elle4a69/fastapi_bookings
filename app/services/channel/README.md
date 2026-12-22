@@ -158,3 +158,5 @@ To run the baseline SMS test suite and ensure no regressions occurred:
 ```bash
 .\.venv\Scripts\python -m pytest tests/test_sms_foundation.py -v
 ```
+
+The legacy SMS compatibility facade returns no shared contact name because a conversation can span multiple booking names.

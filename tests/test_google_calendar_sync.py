@@ -205,7 +205,7 @@ def test_unconfigured_oauth_returns_503(
     assert calendars_resp.status_code == 503
 
     sync_resp = client.post("/api/admin/integrations/google-calendar/sync-now", headers=headers)
-    assert sync_resp.status_code == 503
+    assert sync_resp.status_code == 410
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +234,10 @@ def test_state_csrf_and_open_redirect_rejection(
     auth_url = resp_good.json()["data"]["auth_url"]
     parsed_url = urlparse(auth_url)
     qs = parse_qs(parsed_url.query)
+    scopes = set(qs["scope"][0].split())
+    assert "https://www.googleapis.com/auth/calendar.calendarlist.readonly" in scopes
+    assert "https://www.googleapis.com/auth/calendar.events" in scopes
+    assert "https://www.googleapis.com/auth/calendar.readonly" not in scopes
     state_token = qs["state"][0]
     verified = gcal_svc.verify_oauth_state(state_token)
     assert verified["tenant_id"] == env["tenant"].id
@@ -376,81 +380,26 @@ def test_fernet_encryption_refresh_rotation_and_invalid_grant(
 # ---------------------------------------------------------------------------
 
 
-def test_outbound_booking_push_lifecycle(
-    db_session: Session,
-    configured_gcal,
-):
-    env = _seed_tenant_env(db_session, "gcal-outbound")
+def test_direct_outbound_booking_push_is_disabled(db_session: Session, configured_gcal):
+    """A legacy caller cannot bypass durable capture with an immediate Google write."""
+    env = _seed_tenant_env(db_session, "gcal-direct-disabled")
     db_session.commit()
-
-    conn = _create_connection(db_session, env["tenant"].id, calendar_id="team@group.calendar.google.com")
-
-    start_dt = datetime.now(timezone.utc) + timedelta(days=3)
-    end_dt = start_dt + timedelta(hours=1)
-    booking = Booking(
-        tenant_id=env["tenant"].id,
-        client_id=env["client"].id,
-        provider_id=env["provider"].id,
-        service_id=env["service"].id,
-        start_time=start_dt,
-        end_time=end_dt,
-        status=BookingStatus.CONFIRMED,
-    )
-    db_session.add(booking)
-    db_session.commit()
-    db_session.refresh(booking)
-
-    recorded: list[tuple[str, str, dict[str, Any] | None]] = []
-
-    def _outbound_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8")) if request.content else None
-        recorded.append((request.method, str(request.url), body))
-        if request.method == "POST":
-            return httpx.Response(200, json={"id": "gcal-evt-001", "etag": '"etag-v1"'})
-        if request.method == "PATCH":
-            return httpx.Response(200, json={"id": "gcal-evt-001", "etag": '"etag-v2"'})
-        if request.method == "DELETE":
-            return httpx.Response(204)
-        return httpx.Response(404)
-
-    with httpx.Client(transport=httpx.MockTransport(_outbound_handler)) as mock_client:
-        # 1. Create push
-        gcal_svc.sync_booking_to_google_calendar(db_session, booking, action="upsert", http_client=mock_client)
-
-        link = (
-            db_session.query(GoogleCalendarEventLink)
-            .filter(GoogleCalendarEventLink.booking_id == booking.id)
-            .first()
-        )
-        assert link is not None
-        assert link.google_event_id == "gcal-evt-001"
-        assert link.etag == '"etag-v1"'
-        assert recorded[0][0] == "POST"
-        priv = recorded[0][2]["extendedProperties"]["private"]
-        assert priv["fb_booking_id"] == str(booking.id)
-        assert priv["fb_tenant_id"] == str(env["tenant"].id)
-
-        # 2. Reschedule/update push -> PATCH
-        booking.start_time = start_dt + timedelta(hours=2)
-        booking.end_time = end_dt + timedelta(hours=2)
-        db_session.commit()
-        gcal_svc.sync_booking_to_google_calendar(db_session, booking, action="upsert", http_client=mock_client)
-
-        db_session.refresh(link)
-        assert link.etag == '"etag-v2"'
-        assert recorded[1][0] == "PATCH"
-        assert "gcal-evt-001" in recorded[1][1]
-
-        # 3. Cancel / no_show push -> DELETE & link removed
-        gcal_svc.sync_booking_to_google_calendar(db_session, booking, action="delete", http_client=mock_client)
-
-        assert recorded[2][0] == "DELETE"
-        assert (
-            db_session.query(GoogleCalendarEventLink)
-            .filter(GoogleCalendarEventLink.booking_id == booking.id)
-            .first()
-            is None
-        )
+    _create_connection(db_session, env["tenant"].id)
+    booking = Booking(tenant_id=env["tenant"].id, client_id=env["client"].id,
+        provider_id=env["provider"].id, service_id=env["service"].id,
+        start_time=datetime.now(timezone.utc)+timedelta(days=1),
+        end_time=datetime.now(timezone.utc)+timedelta(days=1,hours=1),
+        status=BookingStatus.CONFIRMED)
+    db_session.add(booking); db_session.commit()
+    calls=[]
+    def remote(request):
+        calls.append(request.method)
+        return httpx.Response(500)
+    with httpx.Client(transport=httpx.MockTransport(remote)) as client:
+        with pytest.raises(gcal_svc.GoogleCalendarSyncError):
+            gcal_svc.sync_booking_to_google_calendar(db_session,booking,http_client=client)
+        gcal_svc.safe_sync_booking_to_google_calendar(db_session,booking,http_client=client)
+    assert calls == []
 
 
 def test_booking_router_mutations_schedule_google_calendar_background_sync(
@@ -573,295 +522,59 @@ def test_booking_router_mutations_schedule_google_calendar_background_sync(
 # ---------------------------------------------------------------------------
 
 
-def test_inbound_pull_incremental_410_filtering_all_day_zero_pii_and_lease(
-    db_session: Session,
-    configured_gcal,
-):
-    env = _seed_tenant_env(db_session, "gcal-inbound", tz_name="Australia/Hobart")
-    db_session.commit()
-    conn = _create_connection(db_session, env["tenant"].id)
-
-    hobart_tz = ZoneInfo("Australia/Hobart")
-    all_day_start = date(2026, 11, 15)
-    all_day_end = date(2026, 11, 16)
-    expected_all_day_start_utc = datetime(2026, 11, 15, 0, 0, tzinfo=hobart_tz).astimezone(timezone.utc)
-    expected_all_day_end_utc = datetime(2026, 11, 16, 0, 0, tzinfo=hobart_tz).astimezone(timezone.utc)
-
-    # Step A: Initial full pull
-    initial_requests: list[dict[str, str]] = []
-
-    def _initial_handler(request: httpx.Request) -> httpx.Response:
-        initial_requests.append(dict(request.url.params))
-        return httpx.Response(
-            200,
-            json={
-                "nextSyncToken": "sync-token-1",
-                "items": [
-                    # Normal opaque event with sensitive PII summary -> stored as fixed safe summary
-                    {
-                        "id": "ext-busy-1",
-                        "status": "confirmed",
-                        "summary": "CONFIDENTIAL: Dr. Smith Oncology Visit - Jane Doe 0412345678",
-                        "start": {"dateTime": "2026-11-14T10:00:00+11:00"},
-                        "end": {"dateTime": "2026-11-14T11:30:00+11:00"},
-                    },
-                    # Echo-loop event pushed by FastAPI Bookings -> must be skipped
-                    {
-                        "id": "fb-echo-1",
-                        "status": "confirmed",
-                        "summary": "Booking #99",
-                        "start": {"dateTime": "2026-11-14T12:00:00+11:00"},
-                        "end": {"dateTime": "2026-11-14T13:00:00+11:00"},
-                        "extendedProperties": {"private": {"fb_booking_id": "99"}},
-                    },
-                    # Transparent ("free") event -> must be skipped
-                    {
-                        "id": "ext-free-1",
-                        "status": "confirmed",
-                        "transparency": "transparent",
-                        "summary": "Reminder only",
-                        "start": {"dateTime": "2026-11-14T14:00:00+11:00"},
-                        "end": {"dateTime": "2026-11-14T15:00:00+11:00"},
-                    },
-                    # All-day event -> parsed in tenant timezone (Australia/Hobart) to UTC
-                    {
-                        "id": "ext-allday-1",
-                        "status": "confirmed",
-                        "summary": "Personal Holiday PII",
-                        "start": {"date": all_day_start.isoformat()},
-                        "end": {"date": all_day_end.isoformat()},
-                    },
-                ],
-            },
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(_initial_handler)) as mock_client:
-        res1 = gcal_svc.pull_google_calendar_busy_blocks(db_session, conn, http_client=mock_client)
-
-    assert res1["full_resync"] is True
-    assert res1["pulled"] == 2
-    assert res1["skipped_locked"] is False
-    assert "timeMin" in initial_requests[0]
-    assert "syncToken" not in initial_requests[0]
-
+def test_inbound_pull_is_retired_without_network_or_data_loss(db_session: Session, configured_gcal):
+    env = _seed_tenant_env(db_session, "gcal-retired"); db_session.commit()
+    conn = _create_connection(db_session, env["tenant"].id, sync_token="historical-token")
+    historical = GoogleCalendarBusyBlock(tenant_id=env["tenant"].id, connection_id=conn.id,
+        provider_id=env["provider"].id, google_event_id="historical",
+        start_time=datetime.now(timezone.utc), end_time=datetime.now(timezone.utc)+timedelta(hours=1))
+    db_session.add(historical); db_session.commit(); calls=[]
+    def remote(request):
+        calls.append(request.method); return httpx.Response(500)
+    with httpx.Client(transport=httpx.MockTransport(remote)) as client:
+        with pytest.raises(gcal_svc.GoogleCalendarSyncError, match="no longer supported"):
+            gcal_svc.pull_google_calendar_busy_blocks(db_session,conn,http_client=client)
     db_session.refresh(conn)
-    assert conn.sync_token == "sync-token-1"
-    assert conn.sync_locked_until is None  # lease released
+    assert calls == [] and conn.sync_token == "historical-token"
+    assert db_session.query(GoogleCalendarBusyBlock).filter_by(id=historical.id).count()==1
 
-    blocks = (
-        db_session.query(GoogleCalendarBusyBlock)
-        .filter(GoogleCalendarBusyBlock.connection_id == conn.id)
-        .order_by(GoogleCalendarBusyBlock.google_event_id.asc())
-        .all()
-    )
-    assert [b.google_event_id for b in blocks] == ["ext-allday-1", "ext-busy-1"]
-    for b in blocks:
-        assert b.summary == gcal_svc.GCAL_BUSY_SUMMARY
-        assert "CONFIDENTIAL" not in (b.summary or "")
-        assert "Personal Holiday" not in (b.summary or "")
 
-    allday_block = blocks[0]
-    assert allday_block.is_all_day is True
-    assert allday_block.start_time.replace(tzinfo=timezone.utc) == expected_all_day_start_utc
-    assert allday_block.end_time.replace(tzinfo=timezone.utc) == expected_all_day_end_utc
-
-    # Step B: Incremental pull using syncToken -> cancels ext-busy-1
-    inc_params: list[dict[str, str]] = []
-
-    def _incremental_handler(request: httpx.Request) -> httpx.Response:
-        inc_params.append(dict(request.url.params))
-        return httpx.Response(
-            200,
-            json={
-                "nextSyncToken": "sync-token-2",
-                "items": [{"id": "ext-busy-1", "status": "cancelled"}],
-            },
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(_incremental_handler)) as mock_client:
-        res2 = gcal_svc.pull_google_calendar_busy_blocks(db_session, conn, http_client=mock_client)
-
-    assert res2["full_resync"] is False
-    assert res2["deleted"] == 1
-    assert inc_params[0].get("syncToken") == "sync-token-1"
-    db_session.refresh(conn)
-    assert conn.sync_token == "sync-token-2"
-    remaining_ids = [
-        b.google_event_id
-        for b in db_session.query(GoogleCalendarBusyBlock)
-        .filter(GoogleCalendarBusyBlock.connection_id == conn.id)
-        .all()
-    ]
-    assert remaining_ids == ["ext-allday-1"]
-
-    # Step C: 410 Gone -> clears stale blocks and performs full resync
-    call_count_410 = 0
-
-    def _gone_then_full_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal call_count_410
-        call_count_410 += 1
-        if request.url.params.get("syncToken") == "sync-token-2":
-            return httpx.Response(410, json={"error": {"code": 410, "message": "Sync token expired"}})
-        return httpx.Response(
-            200,
-            json={
-                "nextSyncToken": "sync-token-3",
-                "items": [
-                    {
-                        "id": "ext-fresh-after-410",
-                        "status": "confirmed",
-                        "summary": "Fresh Event",
-                        "start": {"dateTime": "2026-11-20T09:00:00Z"},
-                        "end": {"dateTime": "2026-11-20T10:00:00Z"},
-                    }
-                ],
-            },
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(_gone_then_full_handler)) as mock_client:
-        res3 = gcal_svc.pull_google_calendar_busy_blocks(db_session, conn, http_client=mock_client)
-
-    assert call_count_410 == 2
-    assert res3["full_resync"] is True
-    assert res3["pulled"] == 1
-    db_session.refresh(conn)
-    assert conn.sync_token == "sync-token-3"
-    remaining_after_410 = [
-        b.google_event_id
-        for b in db_session.query(GoogleCalendarBusyBlock)
-        .filter(GoogleCalendarBusyBlock.connection_id == conn.id)
-        .all()
-    ]
-    assert remaining_after_410 == ["ext-fresh-after-410"]
-
-    # Step D: Concurrent lease lock prevents overlapping pull
-    conn.sync_locked_until = datetime.now(timezone.utc) + timedelta(seconds=90)
+def test_google_history_does_not_block_native_availability(client: TestClient, db_session: Session):
+    from app.models.schedule import BlockedTime
+    env_a=_seed_tenant_env(db_session,"gcal-avail-a",tz_name="UTC")
+    env_b=_seed_tenant_env(db_session,"gcal-avail-b",tz_name="UTC")
+    target=(datetime.now(timezone.utc)+timedelta(days=10)).date()
+    for env in (env_a,env_b):
+        db_session.add(ProviderWorkDay(tenant_id=env["tenant"].id,provider_id=env["provider"].id,
+            weekday=target.weekday(),start_time="09:00",end_time="12:00",is_working=True))
     db_session.commit()
+    start=datetime(target.year,target.month,target.day,0,0,tzinfo=timezone.utc);end=start+timedelta(days=1)
+    def hours(env):
+        return {datetime.fromisoformat(slot["start_time"]).hour for slot in scheduling_service.compute_availability(
+            db_session,service=env["service"],provider=env["provider"],start_time=start,end_time=end)}
+    assert {9,10,11}.issubset(hours(env_a)) and {9,10,11}.issubset(hours(env_b))
+    conn=_create_connection(db_session,env_a["tenant"].id,sync_enabled=True)
+    historic=GoogleCalendarBusyBlock(tenant_id=env_a["tenant"].id,connection_id=conn.id,
+        provider_id=None,google_event_id="historic-10",start_time=start+timedelta(hours=10),
+        end_time=start+timedelta(hours=11))
+    native=BlockedTime(tenant_id=env_a["tenant"].id,provider_id=env_a["provider"].id,
+        start_time=start+timedelta(hours=11),end_time=start+timedelta(hours=12),active=True)
+    db_session.add_all([historic,native]);db_session.commit()
+    assert {9,10}.issubset(hours(env_a)) and 11 not in hours(env_a)
+    assert {9,10,11}.issubset(hours(env_b))
+    headers=_auth_headers(env_a["tenant"],env_a["admin"])
+    response=client.get("/api/admin/integrations/google-calendar/busy-blocks",headers=headers)
+    assert response.status_code==200 and response.json()["data"]==[]
+    response=client.get("/api/admin/integrations/google-calendar/status",headers=headers)
+    assert response.status_code==200 and response.json()["data"]["busy_block_count"]==0
+    response=client.post("/api/admin/integrations/google-calendar/sync-now",headers=headers)
+    assert response.status_code==410
+    response=client.put("/api/admin/integrations/google-calendar/settings",headers=headers,json={"calendar_id":"synthetic-new"})
+    assert response.status_code==200
+    assert db_session.query(GoogleCalendarBusyBlock).filter_by(id=historic.id).count()==1
+    assert db_session.query(BlockedTime).filter_by(id=native.id).count()==1
 
-    def _should_not_be_called(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("Google API must not be called while sync_locked_until lease is active")
 
-    with httpx.Client(transport=httpx.MockTransport(_should_not_be_called)) as mock_client:
-        res_locked = gcal_svc.pull_google_calendar_busy_blocks(db_session, conn, http_client=mock_client)
-
-    assert res_locked["skipped_locked"] is True
-    assert res_locked["pulled"] == 0
-
-
-# ---------------------------------------------------------------------------
-# 6. Availability integration + sync_enabled toggle + strict tenant isolation
-# ---------------------------------------------------------------------------
-
-
-def test_availability_blocks_google_calendar_busy_and_enforces_tenant_isolation(
-    client: TestClient,
-    db_session: Session,
-):
-    env_a = _seed_tenant_env(db_session, "gcal-avail-a", tz_name="UTC")
-    env_b = _seed_tenant_env(db_session, "gcal-avail-b", tz_name="UTC")
-
-    target_date = (datetime.now(timezone.utc) + timedelta(days=10)).date()
-    for env in (env_a, env_b):
-        db_session.add(
-            ProviderWorkDay(
-                tenant_id=env["tenant"].id,
-                provider_id=env["provider"].id,
-                weekday=target_date.weekday(),
-                start_time="09:00",
-                end_time="12:00",
-                is_working=True,
-            )
-        )
-    db_session.commit()
-
-    window_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, tzinfo=timezone.utc)
-    window_end = window_start + timedelta(days=1)
-
-    # Baseline: 09:00, 10:00, 11:00 available for both tenants
-    baseline_a = scheduling_service.compute_availability(
-        db_session,
-        service=env_a["service"],
-        provider=env_a["provider"],
-        start_time=window_start,
-        end_time=window_end,
-    )
-    baseline_hours_a = {datetime.fromisoformat(s["start_time"]).hour for s in baseline_a}
-    assert {9, 10, 11}.issubset(baseline_hours_a)
-
-    # Add busy block 10:00-11:00 UTC for Tenant A
-    conn_a = _create_connection(db_session, env_a["tenant"].id, sync_enabled=True)
-    block_a = GoogleCalendarBusyBlock(
-        tenant_id=env_a["tenant"].id,
-        connection_id=conn_a.id,
-        provider_id=None,
-        google_event_id="busy-10am-a",
-        summary=gcal_svc.GCAL_BUSY_SUMMARY,
-        start_time=datetime(target_date.year, target_date.month, target_date.day, 10, 0, tzinfo=timezone.utc),
-        end_time=datetime(target_date.year, target_date.month, target_date.day, 11, 0, tzinfo=timezone.utc),
-        is_all_day=False,
-    )
-    db_session.add(block_a)
-    db_session.commit()
-
-    # Tenant A: 10:00 slot is now blocked
-    blocked_a = scheduling_service.compute_availability(
-        db_session,
-        service=env_a["service"],
-        provider=env_a["provider"],
-        start_time=window_start,
-        end_time=window_end,
-    )
-    blocked_hours_a = {datetime.fromisoformat(s["start_time"]).hour for s in blocked_a}
-    assert 10 not in blocked_hours_a
-    assert 9 in blocked_hours_a
-    assert 11 in blocked_hours_a
-
-    # Tenant B: completely unaffected (strict tenant isolation)
-    avail_b = scheduling_service.compute_availability(
-        db_session,
-        service=env_b["service"],
-        provider=env_b["provider"],
-        start_time=window_start,
-        end_time=window_end,
-    )
-    hours_b = {datetime.fromisoformat(s["start_time"]).hour for s in avail_b}
-    assert {9, 10, 11}.issubset(hours_b)
-
-    # Admin busy-blocks API enforces tenant isolation
-    resp_blocks_a = client.get(
-        "/api/admin/integrations/google-calendar/busy-blocks",
-        headers=_auth_headers(env_a["tenant"], env_a["admin"]),
-    )
-    assert resp_blocks_a.status_code == 200
-    assert len(resp_blocks_a.json()["data"]) == 1
-
-    resp_blocks_b = client.get(
-        "/api/admin/integrations/google-calendar/busy-blocks",
-        headers=_auth_headers(env_b["tenant"], env_b["admin"]),
-    )
-    assert resp_blocks_b.status_code == 200
-    assert resp_blocks_b.json()["data"] == []
-
-    # Disabling sync_enabled ignores busy blocks in availability & busy-blocks endpoint
-    conn_a.sync_enabled = False
-    db_session.commit()
-
-    restored_a = scheduling_service.compute_availability(
-        db_session,
-        service=env_a["service"],
-        provider=env_a["provider"],
-        start_time=window_start,
-        end_time=window_end,
-    )
-    restored_hours_a = {datetime.fromisoformat(s["start_time"]).hour for s in restored_a}
-    assert 10 in restored_hours_a
-
-    resp_blocks_disabled = client.get(
-        "/api/admin/integrations/google-calendar/busy-blocks",
-        headers=_auth_headers(env_a["tenant"], env_a["admin"]),
-    )
-    assert resp_blocks_disabled.status_code == 200
-    assert resp_blocks_disabled.json()["data"] == []
 
 
 # ---------------------------------------------------------------------------

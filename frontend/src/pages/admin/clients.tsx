@@ -20,7 +20,7 @@ import { ResponsiveDataTable, type ColumnDef } from '@/components/ui/responsive-
 
 interface Client {
   id: string;
-  name: string;
+  name: string | null;
   email: string | null;
   phone: string | null;
   address_line1: string | null;
@@ -85,7 +85,6 @@ export default function ClientsPage() {
 
   const handleAddClient = () => {
     const newClient: Partial<Client> = {
-      name: '',
       email: '',
       phone: '',
       active: true,
@@ -99,13 +98,16 @@ export default function ClientsPage() {
 
   const handleSave = async () => {
     try {
+      // Names belong to bookings; never submit a client-wide profile name.
+      const { name: _legacyName, ...clientData } = formData;
+      void _legacyName;
       if (selectedClient?.id) {
-        const updated = await apiClient.put<Client>(`/api/admin/clients/${selectedClient.id}`, formData);
+        const updated = await apiClient.put<Client>(`/api/admin/clients/${selectedClient.id}`, clientData);
         setClients(clients.map(c => c.id === selectedClient.id ? updated : c));
         setSelectedClient(updated);
         toast.success('Client updated successfully');
       } else {
-        const created = await apiClient.post<Client>('/api/admin/clients', formData);
+        const created = await apiClient.post<Client>('/api/admin/clients', clientData);
         setClients([...clients, created]);
         setSelectedClient(created);
         toast.success('Client created successfully');
@@ -156,7 +158,7 @@ export default function ClientsPage() {
   const filteredClients = clients.filter(c => {
     const q = searchQuery.toLowerCase();
     return (
-      (c.name || '').toLowerCase().includes(q) ||
+      String(c.id).toLowerCase().includes(q) ||
       (c.email || '').toLowerCase().includes(q) ||
       (c.phone || '').toLowerCase().includes(q) ||
       (c.city || '').toLowerCase().includes(q)
@@ -180,12 +182,12 @@ export default function ClientsPage() {
       ),
     },
     {
-      id: 'name',
-      header: 'Name',
+      id: 'id',
+      header: 'Client ID',
       sortable: true,
       cell: (client) => (
         <div>
-          <span className="font-semibold text-foreground text-sm block">{client.name || 'Unnamed Client'}</span>
+          <span className="font-semibold text-foreground text-sm block">{`Client ${client.id}`}</span>
           <span className="text-xs text-muted-foreground block md:hidden">{client.email}</span>
         </div>
       ),
@@ -293,7 +295,7 @@ export default function ClientsPage() {
             <div className="relative">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
               <Input
-                placeholder="Search name, email, phone, city..."
+                placeholder="Search client ID, email, phone, city..."
                 className="pl-8 h-8 sm:h-9 min-h-0 text-xs sm:text-sm"
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
@@ -310,7 +312,7 @@ export default function ClientsPage() {
               renderMobileCard={(client) => (
                 <div className="p-3.5 rounded-lg border bg-card text-card-foreground shadow-xs space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-base text-foreground truncate">{client.name || 'Unnamed Client'}</span>
+                    <span className="font-bold text-base text-foreground truncate">{`Client ${client.id}`}</span>
                     <Badge variant={client.active ? "default" : "secondary"} className="text-xs">
                       {client.active ? "Active" : "Inactive"}
                     </Badge>
@@ -369,7 +371,7 @@ export default function ClientsPage() {
                     <MobileBackButton label={t("clients", "Clients")} onClick={handleClosePanel} />
                   </div>
                   <CardTitle className="text-lg sm:text-xl font-bold truncate">
-                    {selectedClient.id ? selectedClient.name : `New ${t("client", "Client")}`}
+                    {selectedClient.id ? `Client ${selectedClient.id}` : `New ${t("client", "Client")}`}
                   </CardTitle>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -393,12 +395,7 @@ export default function ClientsPage() {
                     <AccordionContent className="space-y-4 pt-2">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div className="space-y-1.5">
-                          <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Name</Label>
-                          {isEditing ? (
-                            <Input value={formData.name || ''} onChange={e => setFormData({...formData, name: e.target.value})} className="h-11 min-h-[44px]" />
-                          ) : (
-                            <p className="text-sm py-2 font-medium">{formData.name}</p>
-                          )}
+                          <p className="text-xs text-muted-foreground">Names are recorded separately on each booking.</p>
                         </div>
                         <div className="space-y-1.5">
                           <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Email</Label>

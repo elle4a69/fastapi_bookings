@@ -238,6 +238,7 @@ export function WebsiteChatWidget({
   const [visitorContact, setVisitorContact] = useState<string>("");
   const [showContactFields, setShowContactFields] = useState<boolean>(false);
   const [conversationId, setConversationId] = useState<number | null>(null);
+  const [chatSessionToken, setChatSessionToken] = useState<string | null>(null);
   const [isSending, setIsSending] = useState<boolean>(false);
   const [messages, setMessages] = useState<
     Array<{
@@ -318,6 +319,7 @@ export function WebsiteChatWidget({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          ...(chatSessionToken ? { "X-Chat-Session-Token": chatSessionToken } : {}),
           ...(tenantSubdomain ? { "X-Tenant": tenantSubdomain } : {}),
         },
         body: JSON.stringify({
@@ -335,6 +337,7 @@ export function WebsiteChatWidget({
       const data = await res.json();
       if (data.ok) {
         setConversationId(data.conversation_id);
+        setChatSessionToken(data.session_token);
         if (data.messages && data.messages.length > 0) {
           setMessages(data.messages);
         } else if (data.reply) {
@@ -355,7 +358,7 @@ export function WebsiteChatWidget({
         {
           direction: "outbound" as const,
           author_type: "system",
-          body: `Thanks for reaching out! We've noted your message. You can also reach us directly at ${tenantPhone || "our reception"}.`,
+          body: `Your message could not be sent. Please try again or contact ${tenantPhone || "our reception"}.`,
           occurred_at: new Date().toISOString(),
         },
       ]);

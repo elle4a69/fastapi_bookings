@@ -589,8 +589,8 @@ def test_supervisor_v2_auth_errors_are_safe_and_precede_ccc_access(
     )
     for method, path in operations:
         inactive = client.request(method, path, headers=inactive_headers, content=b"not-json")
-        assert inactive.status_code == 403
-        assert inactive.json()["error"]["code"] == "forbidden"
+        assert inactive.status_code == 401
+        assert inactive.json()["error"]["code"] == "authentication_required"
 
 
 def test_supervisor_v2_claim_and_exact_replay_are_mounted_end_to_end(

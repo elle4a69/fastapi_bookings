@@ -335,7 +335,8 @@ def test_public_website_chat_endpoint(client, website_test_env, db_session):
     conv = db_session.query(SmsConversation).filter(SmsConversation.id == conv_id).first()
     assert conv is not None
     assert conv.source == "web_chat"
-    assert conv.customer_address == "+15552349999"
+    assert conv.customer_address.startswith("web_")
+    assert conv.client_id is None
 
     # 2. Continue conversation: ask about pricing/services
     chat_payload_2 = {
@@ -343,7 +344,7 @@ def test_public_website_chat_endpoint(client, website_test_env, db_session):
         "visitor_name": "Sarah Connor",
         "message": "What are your prices and services?",
     }
-    resp2 = client.post("/api/public/website/chat", json=chat_payload_2, headers=public_headers)
+    resp2 = client.post("/api/public/website/chat", json=chat_payload_2, headers={**public_headers, "X-Chat-Session-Token": data1["session_token"]})
     assert resp2.status_code == status.HTTP_200_OK
     data2 = resp2.json()
     assert data2["conversation_id"] == conv_id
@@ -353,8 +354,8 @@ def test_public_website_chat_endpoint(client, website_test_env, db_session):
     # 3. Retrieve chat history via GET /api/public/website/chat/{conversation_id}
     session_token = data2.get("session_token")
     get_resp = client.get(
-        f"/api/public/website/chat/{conv_id}?token={session_token}",
-        headers=public_headers,
+        f"/api/public/website/chat/{conv_id}",
+        headers={**public_headers, "X-Chat-Session-Token": session_token},
     )
     assert get_resp.status_code == status.HTTP_200_OK
     assert len(get_resp.json()["messages"]) >= 4
@@ -443,7 +444,8 @@ def test_public_website_chat_handoff_and_error_fail_closed(
 
     err_conv = (
         db_session.query(SmsConversation)
-        .filter(SmsConversation.customer_address == "jordan@example.test")
+        .join(SmsConversationEvent, SmsConversationEvent.conversation_id == SmsConversation.id)
+        .filter(SmsConversationEvent.type == "web_chat_error")
         .first()
     )
     assert err_conv is not None
@@ -468,3 +470,48 @@ def test_public_website_chat_handoff_and_error_fail_closed(
         .first()
     )
     assert err_event is not None
+
+
+def test_website_chat_session_ownership(client, website_test_env, db_session):
+    from app.models.client import Client
+    from app.models.sms_conversation import SmsConversation
+    from app.models.sms_message import SmsMessage
+    from app.models.sms_outbox import SmsConversationEvent
+    tenant = website_test_env["tenant"]
+    existing = Client(tenant_id=tenant.id, phone="+61400111222", name="old alias")
+    db_session.add(existing)
+    db_session.commit()
+    headers = {"X-Tenant": tenant.subdomain}
+    payload = {"visitor_contact": existing.phone, "message": "What are your hours?"}
+    first = client.post("/api/public/website/chat", json=payload, headers=headers)
+    second = client.post("/api/public/website/chat", json=payload, headers=headers)
+    assert first.status_code == second.status_code == 200
+    one, two = first.json(), second.json()
+    assert one["conversation_id"] != two["conversation_id"]
+    assert db_session.get(SmsConversation, one["conversation_id"]).client_id is None
+    event = db_session.query(SmsConversationEvent).filter_by(conversation_id=one["conversation_id"], type="web_chat_message").one()
+    assert event.meta["visitor_contact_unverified"] == existing.phone
+    staff_path = f"/api/admin/sms/conversations/{one['conversation_id']}/website-contact"
+    assert client.get(staff_path, headers=headers).status_code in (401, 403)
+    staff_response = client.get(staff_path, headers=website_test_env["headers"])
+    assert staff_response.status_code == 200
+    assert staff_response.json() == {"contact_unverified": existing.phone}
+    before = db_session.query(SmsMessage).filter_by(conversation_id=one["conversation_id"]).count()
+    continuing = {"conversation_id": one["conversation_id"], "message": "What are your hours?"}
+    assert client.post("/api/public/website/chat", json=continuing, headers=headers).status_code == 403
+    assert client.post("/api/public/website/chat", json=continuing, headers={**headers, "X-Chat-Session-Token": two["session_token"]}).status_code == 403
+    assert client.get(f"/api/public/website/chat/{one['conversation_id']}", headers={**headers, "X-Chat-Session-Token": two["session_token"]}).status_code == 403
+    assert db_session.query(SmsMessage).filter_by(conversation_id=one["conversation_id"]).count() == before
+    ok = client.post("/api/public/website/chat", json=continuing, headers={**headers, "X-Chat-Session-Token": one["session_token"]})
+    assert ok.status_code == 200
+    assert len(ok.json()["messages"]) == before + 2
+    other = Tenant(name="Other synthetic tenant", subdomain="other-chat", email="other@example.test")
+    db_session.add(other)
+    db_session.commit()
+    other_user = User(tenant_id=other.id, login="other-chat-admin", password_hash="fake_hash", role="admin")
+    db_session.add(other_user)
+    db_session.commit()
+    other_headers = {"X-Tenant": other.subdomain, "X-Token": create_access_token({"sub": str(other_user.id)})}
+    assert client.get(staff_path, headers=other_headers).status_code == 404
+    assert client.post("/api/public/website/chat", json={**continuing, "tenant_id": other.id}, headers={"X-Chat-Session-Token": one["session_token"]}).status_code == 403
+    assert client.get(f"/api/public/website/chat/{one['conversation_id']}", headers={"X-Tenant": other.subdomain, "X-Chat-Session-Token": one["session_token"]}).status_code == 404

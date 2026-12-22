@@ -223,7 +223,7 @@ def test_widget_end_to_end_automatic_assignment_and_stale_slot(client, db_sessio
     db_session.add_all([tenant, other_tenant])
     db_session.flush()
     admin = User(tenant_id=tenant.id, login="forms-e2e-admin", password_hash="hash", role="admin")
-    customer = Client(tenant_id=tenant.id, name="Booking customer", email="e2e@example.com")
+    customer = Client(tenant_id=tenant.id, name="Booking customer", phone="+61400000992", email="e2e@example.com")
     service = Service(tenant_id=tenant.id, name="Automatic consult", duration=30, active=True)
     provider_a = Provider(tenant_id=tenant.id, name="Provider A", active=True)
     provider_b = Provider(tenant_id=tenant.id, name="Provider B", active=True)
@@ -292,25 +292,50 @@ def test_widget_end_to_end_automatic_assignment_and_stale_slot(client, db_sessio
         "start_time": slot_start.isoformat(),
         "end_time": slot_end.isoformat(),
     }
+    from app.api.routers.phone_verification import _phone_digest
+    def verified_headers(provider_id):
+        token = create_access_token({"sub": str(customer.id), "tenant_id": tenant.id, "provider_id": provider_id, "service_id": service.id, "phone_digest": _phone_digest(customer.phone.removeprefix("+")), "purpose": "booking_phone_verification"})
+        return {"X-Tenant": tenant.subdomain, "X-Booking-Verification": token}
+    client_headers = verified_headers(min(provider_a.id, provider_b.id))
+    unauthenticated = client.post(
+        "/api/public/booking-forms/automatic-widget/bookings",
+        headers={"X-Tenant": tenant.subdomain}, json=booking_payload,
+    )
+    assert unauthenticated.status_code == 401
+    wrong_headers = {"X-Tenant": tenant.subdomain, "X-Client-Token": create_access_token(
+        {"sub": "client:999999", "scope": "client", "tenant_id": tenant.id}
+    )}
+    assert client.post("/api/public/booking-forms/automatic-widget/bookings",
+                       headers=wrong_headers, json=booking_payload).status_code == 401
+    booking_payload["client_name"] = "First alias"
     first = client.post(
         "/api/public/booking-forms/automatic-widget/bookings",
-        headers=public_headers,
+        headers=client_headers,
         json=booking_payload,
     )
     assert first.status_code == 201, first.text
     assert first.json()["data"]["provider_id"] == min(provider_a.id, provider_b.id)
 
+    assert first.json()["data"]["client_name"] == "First alias"
+    booking_payload["client_name"] = "Second alias"
+    mismatch = client.post("/api/public/booking-forms/automatic-widget/bookings", headers=client_headers, json=booking_payload)
+    assert mismatch.status_code == 403
+    client_headers = verified_headers(max(provider_a.id, provider_b.id))
     second = client.post(
         "/api/public/booking-forms/automatic-widget/bookings",
-        headers=public_headers,
+        headers=client_headers,
         json=booking_payload,
     )
     assert second.status_code == 201, second.text
+    assert second.json()["data"]["client_name"] == "Second alias"
+    from app.models.booking import Booking
+    saved = db_session.query(Booking).filter(Booking.client_id == customer.id).order_by(Booking.id).all()
+    assert [b.client_name for b in saved] == ["First alias", "Second alias"]
     assert second.json()["data"]["provider_id"] == max(provider_a.id, provider_b.id)
 
     stale = client.post(
         "/api/public/booking-forms/automatic-widget/bookings",
-        headers=public_headers,
+        headers=client_headers,
         json=booking_payload,
     )
     assert stale.status_code == 409, stale.text

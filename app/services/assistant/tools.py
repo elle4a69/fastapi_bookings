@@ -815,113 +815,26 @@ def check_exact_time_tool(
 
 
 def signal_customer_arrival_tool(
-    context: RuntimeContext,
-    note: Optional[str] = None,
-    db: Optional[Session] = None,
+    context: RuntimeContext, note: Optional[str] = None, db: Optional[Session] = None,
 ) -> Dict[str, Any]:
-    """Signal that the customer has arrived for an upcoming confirmed booking on this conversation."""
+    """An assistant's inference does not bind an SMS to a booking."""
     if db is None:
-        return {"error": "Database session required for signaling arrival.", "success": False}
-    if context.get_flag("is_simulation", False):
-        return {"error": "Arrival signaling is disabled in simulation mode.", "success": False}
-    if context.channel_type != "sms" or context.conversation_id is None:
-        return {"error": "signal_customer_arrival is only permitted for live SMS conversations.", "success": False}
-
-    from ...core.state_machine import BookingStatus
-    from ...models.booking import Booking
-    from ...models.sms_arrival import SmsArrivalSession
+        return {"error":"Database session required.","success":False}
+    if context.get_flag("is_simulation", False) or context.channel_type != "sms" or context.conversation_id is None:
+        return {"error":"Arrival signaling is only permitted for live SMS conversations.","success":False}
     from ...models.sms_conversation import SmsConversation
-    from ...models.sms_outbox import SmsConversationEvent
-    from ..sms.arrival_service import create_arrival_session, mark_customer_arrived
-
     try:
-        conv_id = int(context.conversation_id)
-    except (TypeError, ValueError):
-        return {"error": "Invalid conversation_id.", "success": False}
-
-    conversation = (
-        db.query(SmsConversation)
-        .filter(
-            SmsConversation.id == conv_id,
-            SmsConversation.tenant_id == context.tenant_id,
-        )
-        .first()
-    )
-    if not conversation:
-        return {"error": "Conversation not found.", "success": False}
-
-    now_utc = datetime.now(timezone.utc)
-    # 1. Check for existing arrival session on this conversation
-    session = (
-        db.query(SmsArrivalSession)
-        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
-        .filter(
-            SmsArrivalSession.conversation_id == conversation.id,
-            Booking.tenant_id == context.tenant_id,
-            Booking.status == BookingStatus.CONFIRMED,
-            Booking.end_time >= now_utc - timedelta(hours=2),
-        )
-        .order_by(Booking.start_time.asc())
-        .first()
-    )
-
-    if session is None and conversation.client_id is not None:
-        # Look for an upcoming confirmed booking within [-60m, +4h] and create arrival session
-        booking = (
-            db.query(Booking)
-            .filter(
-                Booking.tenant_id == context.tenant_id,
-                Booking.provider_id == conversation.provider_id,
-                Booking.client_id == conversation.client_id,
-                Booking.status == BookingStatus.CONFIRMED,
-                Booking.start_time >= now_utc - timedelta(hours=2),
-                Booking.start_time <= now_utc + timedelta(hours=4),
-            )
-            .order_by(Booking.start_time.asc())
-            .first()
-        )
-        if booking is not None:
-            invitation = create_arrival_session(
-                db,
-                tenant_id=context.tenant_id,
-                conversation_id=conversation.id,
-                booking_id=booking.id,
-                now=now_utc,
-            )
-            session = invitation.session
-
-    if session is None:
-        return {
-            "success": False,
-            "status": "no_upcoming_booking",
-            "error": "No upcoming confirmed booking found for this customer to mark as arrived.",
-        }
-
-    if session.arrived_at is None:
-        session.arrived_at = now_utc
-        session.last_customer_activity_at = now_utc
-        db.add(
-            SmsConversationEvent(
-                tenant_id=context.tenant_id,
-                conversation_id=conversation.id,
-                type="client_arrived",
-                meta={
-                    "arrival_session_id": session.id,
-                    "booking_id": session.booking_id,
-                    "source": "ai_tool",
-                    "note": (note or "")[:120] if note else None,
-                },
-            )
-        )
-        db.commit()
-
-    return {
-        "success": True,
-        "status": "arrived",
-        "arrival_session_id": session.id,
-        "booking_id": session.booking_id,
-        "arrived_at": session.arrived_at.isoformat() if session.arrived_at else now_utc.isoformat(),
-    }
+        conv_id=int(context.conversation_id)
+    except (TypeError,ValueError):
+        return {"error":"Invalid conversation.","success":False}
+    conversation=db.query(SmsConversation).filter(SmsConversation.id==conv_id,
+        SmsConversation.tenant_id==context.tenant_id).first()
+    if (conversation is None or conversation.provider_id != context.provider_id or
+            (context.channel_account_id is not None and
+             str(context.channel_account_id) != str(conversation.sms_account_id))):
+        return {"error":"The conversation could not be verified.","success":False}
+    return {'success':False,'status':'needs_review',
+            'error':'Staff must select the appointment before recording arrival.'}
 
 
 def propose_booking_tool(
@@ -1599,7 +1512,7 @@ SIGNAL_CUSTOMER_ARRIVAL_TOOL_DEFINITION: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "signal_customer_arrival",
-        "description": "Signal that the customer has arrived for their upcoming confirmed appointment on this SMS conversation so staff are alerted immediately.",
+        "description": "Request staff review when an SMS arrival cannot be bound to a specific appointment. Ordinary arrival phrases are handled by the guarded SMS intake path.",
         "parameters": {
             "type": "object",
             "properties": {

@@ -39,6 +39,7 @@ from ...schemas.sms_conversation import (
 )
 from ...schemas.sms_message import SmsMessageCreate, SmsMessageResponse
 from ...services.sms.outbound_service import enqueue_outbound_message_transactional
+from ...services.sms.quota_reservations import UNCONFIRMED, queued_key, reserve_sms_usage, settle_sms_usage
 from ...services.sms.operations_service import (
     MMS_MAX_BYTES,
     SmsOperationConflict,
@@ -218,7 +219,7 @@ def _serialize_conversation(
         sms_account_id=conv.sms_account_id,
         customer_address=conv.customer_address,
         client_id=conv.client_id,
-        client_name=conv.client.name if conv.client else None,
+        client_name=None,
         state=conv.state,
         unread_count=conv.unread_count,
         is_pinned=bool(conv.is_pinned),
@@ -269,7 +270,6 @@ async def list_conversations(
             .filter(
                 or_(
                     SmsConversation.customer_address.ilike(term),
-                    Client.name.ilike(term),
                     SmsConversation.id.in_(matching_msg_conv_ids),
                 )
             )
@@ -481,6 +481,8 @@ async def retry_outbound_job(
         )
     if job.message.conversation.is_blocked:
         raise HTTPException(status_code=409, detail="Blocked conversations cannot retry delivery.")
+    if job.error_log == UNCONFIRMED:
+        raise HTTPException(status_code=409, detail="Check the original delivery before sending again.")
 
     job.status = "PENDING"
     job.retry_count = 0
@@ -495,6 +497,7 @@ async def retry_outbound_job(
         message.provider_message_id = None
         meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
         retry_generation = int(meta_copy.get("retry_generation") or 0) + 1
+        reserve_sms_usage(db, tenant.id, queued_key(tenant.id, message.id, retry_generation), "queued")
         meta_copy["retry_generation"] = retry_generation
         meta_copy.pop("delivery_error", None)
         message.ai_metadata = meta_copy
@@ -550,6 +553,8 @@ async def retry_conversation_message(
             status_code=409,
             detail="Only failed or stalled outbound messages can be retried.",
         )
+    if (message.ai_metadata or {}).get("delivery_error") == UNCONFIRMED:
+        raise HTTPException(status_code=409, detail="Check the original delivery before sending again.")
 
     job = (
         db.query(SmsOutboundJob)
@@ -580,6 +585,7 @@ async def retry_conversation_message(
     message.provider_message_id = None
     meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
     retry_generation = int(meta_copy.get("retry_generation") or 0) + 1
+    reserve_sms_usage(db, tenant.id, queued_key(tenant.id, message.id, retry_generation), "queued")
     meta_copy["retry_generation"] = retry_generation
     meta_copy.pop("delivery_error", None)
     message.ai_metadata = meta_copy
@@ -618,7 +624,7 @@ async def list_drafts_queue(
     results = []
     for d in drafts:
         conv = d.conversation
-        client_name = conv.client.name if (conv and conv.client) else None
+        client_name = None
         latest_inbound = (
             db.query(SmsMessage.body)
             .filter(
@@ -778,6 +784,7 @@ async def review_draft_message(
         if account is None or conversation.is_blocked:
             raise HTTPException(status_code=409, detail="The bound SMS line cannot send this draft.")
 
+        reserve_sms_usage(db, tenant.id, queued_key(tenant.id, message.id), "queued")
         message.direction = "outbound"
         message.status = "queued"
 
@@ -876,6 +883,7 @@ async def approve_draft_message(
         raise HTTPException(status_code=409, detail="The bound SMS line cannot send this draft.")
 
     # Mark message as queued for outbound send
+    reserve_sms_usage(db, tenant.id, queued_key(tenant.id, message.id), "queued")
     message.direction = "outbound"
     message.status = "queued"
 
@@ -1162,7 +1170,7 @@ async def simulate_inbound(
             from langchain_core.messages import HumanMessage
             from ...db.async_session import AsyncSessionLocal
 
-            client_name = conv.client.name if conv.client else None
+            client_name = None
             initial_state: AgentState = {
                 "messages": [HumanMessage(content=message_text)],
                 "tenant_id": tenant.id,
@@ -1309,6 +1317,31 @@ async def get_conversation(
     )
 
 
+@router.get("/{conversation_id}/website-contact")
+async def get_website_contact(
+    conversation_id: DatabaseId,
+    tenant: Tenant = Depends(get_current_tenant),
+    _admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Return a visitor-supplied contact to staff as explicitly unverified data."""
+    conv = get_scoped_conversation(db, tenant_id=tenant.id, conversation_id=conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    contact = None
+    if conv.source == "web_chat":
+        events = (db.query(SmsConversationEvent)
+                  .filter(SmsConversationEvent.conversation_id == conv.id,
+                          SmsConversationEvent.type == "web_chat_message")
+                  .order_by(SmsConversationEvent.id.desc()).all())
+        for event in events:
+            value = (event.meta or {}).get("visitor_contact_unverified")
+            if isinstance(value, str) and value.strip():
+                contact = value.strip()
+                break
+    return {"contact_unverified": contact}
+
+
 @router.patch("/{conversation_id}/contact", response_model=SmsConversationResponse)
 async def update_conversation_contact(
     conversation_id: DatabaseId,
@@ -1324,66 +1357,9 @@ async def update_conversation_contact(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
-    cleaned_name = payload.name.strip()
-    if not cleaned_name:
-        raise HTTPException(status_code=422, detail="Contact name must not be blank.")
-
-    client = None
-    if conv.client_id is not None:
-        client = (
-            db.query(Client)
-            .filter(
-                Client.id == conv.client_id,
-                Client.tenant_id == tenant.id,
-                Client.deleted_at.is_(None),
-            )
-            .first()
-        )
-        if client is not None:
-            client.name = cleaned_name
-
-    if client is None:
-        norm_addr = normalize_sms_destination(conv.customer_address)
-        phone_candidates = [p for p in {conv.customer_address, norm_addr} if p]
-        if phone_candidates:
-            client = (
-                db.query(Client)
-                .filter(
-                    Client.tenant_id == tenant.id,
-                    Client.deleted_at.is_(None),
-                    Client.phone.in_(phone_candidates),
-                )
-                .order_by(Client.id.asc())
-                .first()
-            )
-        if client is not None:
-            client.name = cleaned_name
-            conv.client_id = client.id
-        else:
-            client = Client(
-                tenant_id=tenant.id,
-                name=cleaned_name,
-                phone=norm_addr or conv.customer_address,
-            )
-            db.add(client)
-            db.flush()
-            conv.client_id = client.id
-
-    record_event(
-        db,
-        conversation_id=conv.id,
-        event_type="contact_renamed",
-        actor_id=admin_user.id,
-        metadata={"client_id": client.id},
-    )
-    db.commit()
-    db.refresh(conv)
-
-    opted_out_set = _get_opted_out_set(db, tenant.id)
-    return _serialize_conversation(
-        conv,
-        is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
-    )
+    # A name belongs to a specific booking, not the shared conversation client.
+    # There is no booking context on this legacy endpoint.
+    raise HTTPException(status_code=409, detail="Set the name on the relevant booking instead.")
 
 
 @router.get("/{conversation_id}/timeline", response_model=List[dict])
@@ -1718,7 +1694,7 @@ async def update_conversation_controls(
         sms_account_id=conv.sms_account_id,
         customer_address=conv.customer_address,
         client_id=conv.client_id,
-        client_name=conv.client.name if conv.client else None,
+        client_name=None,
         state=conv.state,
         unread_count=conv.unread_count,
         is_pinned=bool(conv.is_pinned),
@@ -2193,19 +2169,21 @@ async def delete_conversation_message(
     if not msg:
         raise HTTPException(status_code=404, detail="Message not found.")
 
-    active_processing_job = (
+    outbound_jobs = (
         db.query(SmsOutboundJob)
-        .filter(
-            SmsOutboundJob.message_id == msg.id,
-            SmsOutboundJob.status == "PROCESSING",
-        )
-        .first()
+        .filter(SmsOutboundJob.message_id == msg.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
     )
-    if active_processing_job is not None:
+    if any(job.status == "PROCESSING" for job in outbound_jobs):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot delete message while outbound delivery is actively processing.",
         )
+    if msg.status == "queued":
+        generation = int((msg.ai_metadata or {}).get("retry_generation") or 0)
+        settle_sms_usage(db, tenant.id, queued_key(tenant.id, msg.id, generation), "rejected")
 
     db.query(SmsOutboundJob).filter(SmsOutboundJob.message_id == msg.id).delete(
         synchronize_session=False

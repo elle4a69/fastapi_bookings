@@ -16,7 +16,7 @@ from ...schemas.sms_account import (
 
 router = APIRouter(prefix="/sms/accounts", tags=["sms-accounts"])
 
-SENSITIVE_CREDENTIAL_KEYS = ("password", "api_key", "secret", "webhook_secret")
+SENSITIVE_CREDENTIAL_KEYS = ("password", "api_key", "secret", "webhook_secret", "mobilemessage_signing_secret")
 
 
 def redact_credentials(account: SmsAccount) -> SmsAccountResponse:

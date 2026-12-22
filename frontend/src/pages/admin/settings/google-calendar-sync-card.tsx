@@ -17,7 +17,6 @@ import {
   AlertCircle,
   Calendar,
   CheckCircle2,
-  Clock,
   ExternalLink,
   Info,
   Loader2,
@@ -40,7 +39,11 @@ interface GoogleCalendarStatusData {
   configured: boolean
   connected: boolean
   connection: GoogleCalendarConnectionMetadata | null
-  busy_block_count: number
+  outbound_state: "paused" | "enabled" | "unavailable"
+  outbound_pending_count: number
+  outbound_error_count: number
+  outbound_oldest_pending_at: string | null
+  outbound_unresolved_count: number
 }
 
 interface GoogleCalendarListItem {
@@ -48,13 +51,6 @@ interface GoogleCalendarListItem {
   summary: string
   primary?: boolean
   access_role?: string | null
-}
-
-interface GoogleCalendarSyncResult {
-  pulled: number
-  deleted: number
-  full_resync: boolean
-  last_synced_at?: string | null
 }
 
 function formatErrorMessage(err: any, fallback: string): string {
@@ -79,7 +75,6 @@ export function GoogleCalendarSyncCard() {
 
   const [connecting, setConnecting] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
-  const [syncing, setSyncing] = useState(false)
   const [disconnecting, setDisconnecting] = useState(false)
 
   const loadCalendars = useCallback(async () => {
@@ -196,31 +191,11 @@ export function GoogleCalendarSyncCard() {
             }
           : prev,
       )
-      toast.success(checked ? "2-Way Google Calendar sync enabled." : "2-Way Google Calendar sync paused.")
+      toast.success(checked ? "Google Calendar connection enabled." : "Google Calendar connection paused.")
     } catch (err: any) {
       toast.error(formatErrorMessage(err, "Failed to update sync setting."))
     } finally {
       setSavingSettings(false)
-    }
-  }
-
-  const handleSyncNow = async () => {
-    if (syncing) return
-    setSyncing(true)
-    try {
-      const res = await apiClient.post<any>("/api/admin/integrations/google-calendar/sync-now", {})
-      const result = (res?.data ?? res) as GoogleCalendarSyncResult
-      const pulled = Number(result?.pulled ?? 0)
-      const deleted = Number(result?.deleted ?? 0)
-      toast.success(
-        `Google Calendar synced (${pulled} busy block${pulled === 1 ? "" : "s"} updated, ${deleted} removed).`,
-      )
-      await loadStatus()
-    } catch (err: any) {
-      toast.error(formatErrorMessage(err, "Google Calendar sync failed."))
-      await loadStatus()
-    } finally {
-      setSyncing(false)
     }
   }
 
@@ -241,7 +216,7 @@ export function GoogleCalendarSyncCard() {
   }
 
   const connection = status?.connection ?? null
-  const isBusy = connecting || savingSettings || syncing || disconnecting
+  const isBusy = connecting || savingSettings || disconnecting
 
   return (
     <Card className="shadow-xs">
@@ -250,10 +225,10 @@ export function GoogleCalendarSyncCard() {
           <div>
             <CardTitle className="text-base sm:text-lg flex items-center gap-2">
               <Calendar className="h-4 w-4 text-primary" />
-              <span>Google Calendar 2-Way Sync</span>
+              <span>Google Calendar</span>
             </CardTitle>
             <CardDescription className="text-xs mt-1">
-              Push confirmed bookings to Google Calendar and automatically block availability from external busy events.
+              Optionally copy bookings to Google Calendar. Manage availability and time off in this application.
             </CardDescription>
           </div>
           {!loading && status && (
@@ -278,6 +253,34 @@ export function GoogleCalendarSyncCard() {
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {status && status.outbound_unresolved_count > 0 && (
+          <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm">
+            Some events on a previously disconnected calendar need manual attention. Reconnecting will not automatically remove them.
+          </div>
+        )}
+        {status?.connected && status.outbound_state === "unavailable" && (
+          <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm">
+            Booking updates to Google Calendar are unavailable on this installation. Your application calendar remains current.
+          </div>
+        )}
+        {status?.connected && status.outbound_state === "paused" && (
+          <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm">
+            Booking updates to Google Calendar are paused. Your application calendar remains current.
+            Updates are kept until the booking sync is enabled.
+            {status.outbound_oldest_pending_at && <> The oldest update has been waiting since {formatLastSynced(status.outbound_oldest_pending_at)}.</>}
+          </div>
+        )}
+        {status && status.outbound_state === "enabled" && status.outbound_error_count > 0 && (
+          <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm">
+            Some booking updates need attention. Your application calendar remains current.
+          </div>
+        )}
+        {status && status.outbound_state === "enabled" && status.outbound_error_count === 0 && status.outbound_pending_count > 0 && (
+          <div role="status" className="rounded-lg border bg-muted/20 p-3 text-sm">
+            Some booking updates are waiting to reach Google Calendar.
+            {status.outbound_oldest_pending_at && <> The oldest has been waiting since {formatLastSynced(status.outbound_oldest_pending_at)}.</>}
+          </div>
+        )}
         {loading ? (
           <div className="space-y-3">
             <Skeleton className="h-10 w-full" />
@@ -316,8 +319,7 @@ export function GoogleCalendarSyncCard() {
             <div className="space-y-1">
               <p className="text-sm font-medium">Connect your Google account</p>
               <p className="text-xs text-muted-foreground">
-                FastAPI Bookings will sync appointments to your selected calendar and import external busy periods as
-                read-only blocks.
+                This is optional. Booking updates may be paused; check the status after connecting.
               </p>
             </div>
             <Button onClick={() => void handleConnect()} disabled={isBusy} className="gap-2 shrink-0">
@@ -331,7 +333,7 @@ export function GoogleCalendarSyncCard() {
           </div>
         ) : status && connection ? (
           <div className="space-y-4">
-            {/* Connected Account & Busy Block Count */}
+            {/* Connected account */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3.5 py-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -341,22 +343,7 @@ export function GoogleCalendarSyncCard() {
                   {connection.google_account_email}
                 </Badge>
               </div>
-              <Badge variant="outline" className="text-xs gap-1">
-                <Clock className="h-3 w-3 text-muted-foreground" />
-                {status.busy_block_count} busy block{status.busy_block_count === 1 ? "" : "s"}
-              </Badge>
             </div>
-
-            {/* Explicit Last Sync Error Banner */}
-            {connection.last_sync_error && (
-              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3.5 flex items-start gap-2.5 text-xs text-destructive">
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                <div className="space-y-0.5">
-                  <p className="font-semibold">Last Sync Error</p>
-                  <p>{connection.last_sync_error}</p>
-                </div>
-              </div>
-            )}
 
             {/* Target Calendar Selector */}
             <div className="space-y-1.5">
@@ -409,15 +396,14 @@ export function GoogleCalendarSyncCard() {
               )}
             </div>
 
-            {/* 2-Way Sync Switch */}
+            {/* Optional outbound connection switch */}
             <div className="flex items-center justify-between rounded-lg border bg-muted/20 p-3.5">
               <div className="space-y-0.5 pr-4">
                 <Label htmlFor="gcal-sync-enabled" className="text-xs font-semibold cursor-pointer">
-                  Enable 2-Way Sync
+                  Enable Google Calendar connection
                 </Label>
                 <p className="text-[11px] text-muted-foreground">
-                  Sync new, updated, and cancelled bookings to Google Calendar and block external busy times from
-                  availability.
+                  Send booking changes to the selected Google Calendar when updates are available.
                 </p>
               </div>
               <Switch
@@ -428,24 +414,9 @@ export function GoogleCalendarSyncCard() {
               />
             </div>
 
-            {/* Footer: Last Synced + Sync Now & Disconnect Actions */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-              <div className="text-xs text-muted-foreground flex items-center gap-1.5">
-                <Clock className="h-3.5 w-3.5" />
-                <span>Last synced: {formatLastSynced(connection.last_synced_at)}</span>
-              </div>
+            {/* Disconnect action */}
+            <div className="flex justify-end pt-1">
               <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleSyncNow()}
-                  disabled={isBusy}
-                  className="gap-1.5"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-                  {syncing ? "Syncing..." : "Sync Now"}
-                </Button>
                 <Button
                   type="button"
                   variant="outline"

@@ -77,3 +77,5 @@ Validate this Living Documentation file against Rule 10 standards:
 ```bash
 .venv\Scripts\python.exe scripts/verify_living_docs.py --root . --path frontend/src/context/README.md
 ```
+
+The client portal context passes provider ID when requesting a phone challenge and passes both provider ID and challenge ID when verifying it. It stores only the issued access token and profile; codes are not persisted by the context. Legacy portal tokens are rejected.

@@ -112,6 +112,7 @@ class AvailabilityRequest(ResolveRequest):
 
 class WidgetBookingRequest(BaseModel):
     client_id: int
+    client_name: str | None = Field(None, max_length=200)
     selections: BookingSelections
     start_time: datetime
     end_time: datetime

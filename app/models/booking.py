@@ -40,6 +40,8 @@ class Booking(Base):
     id = Column(Integer, primary_key=True, index=True)
     tenant_id = Column(Integer, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
     client_id = Column(Integer, ForeignKey("clients.id"), nullable=False)
+    # Name supplied for this appointment; historical bookings may be unknown.
+    client_name = Column(String(200), nullable=True)
     provider_id = Column(Integer, ForeignKey("providers.id"), nullable=False)
     service_id = Column(Integer, ForeignKey("services.id"), nullable=False)
     location_id = Column(Integer, ForeignKey("locations.id"), nullable=True)

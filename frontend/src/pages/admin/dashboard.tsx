@@ -514,7 +514,7 @@ export default function DashboardPage() {
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
                               <span className="font-semibold text-sm text-foreground truncate">
-                                {bkg.client_name || 'Walk-in Client'}
+                                {bkg.client_name || 'Name not recorded'}
                               </span>
                               <Badge
                                 variant={bkg.status === 'confirmed' ? 'default' : 'secondary'}
@@ -811,7 +811,7 @@ export default function DashboardPage() {
                         className="p-3.5 sm:p-4 flex items-center justify-between hover:bg-muted/30 transition-colors cursor-pointer"
                       >
                         <div className="min-w-0">
-                          <p className="font-semibold text-xs text-foreground truncate">{client.name}</p>
+                          <p className="font-semibold text-xs text-foreground truncate">{`Client ${client.id}`}</p>
                           <p className="text-[11px] text-muted-foreground truncate">{client.phone || client.email || 'No contact info'}</p>
                         </div>
                         <ChevronRight className="w-3.5 h-3.5 text-muted-foreground" />

@@ -2,9 +2,10 @@ import sys
 from os.path import abspath, dirname
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config, inspect, pool
+from sqlalchemy import engine_from_config, inspect, pool, text
 from alembic import context
 from alembic.script import ScriptDirectory
+from alembic.operations import Operations
 
 # Ensure the root project directory is in sys.path
 sys.path.insert(0, abspath(dirname(dirname(__file__))))
@@ -66,7 +67,19 @@ def run_migrations_online() -> None:
         if destination == "head" and not user_tables:
             script = ScriptDirectory.from_config(config)
             with context.begin_transaction():
+                # ORM metadata contains vector columns, so its extension must
+                # exist before create_all on a new PostgreSQL database.
+                if connection.dialect.name == "postgresql":
+                    connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
                 target_metadata.create_all(bind=connection)
+                # create_all does not create migration-only database objects.
+                # The verification service requires this PostgreSQL function
+                # and unique index even on a brand-new installation.
+                with Operations.context(context.get_context()):
+                    script.get_revision("j1k2m3n4p5q6").module.upgrade()
+                    script.get_revision("i5f6a7b8c905").module.upgrade()
+                    script.get_revision("j6a7b8c9d006").module.upgrade()
+                    script.get_revision("k7b8c9d0e107").module.upgrade()
                 context.get_context().stamp(script, script.get_current_head())
             connection.commit()
             return

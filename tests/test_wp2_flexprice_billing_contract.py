@@ -363,8 +363,8 @@ def test_provider_outage_fails_closed_without_elevated_privileges(client: TestCl
 # 6. Usage Metering Outbox Deduplication & Batch Dispatch
 # ---------------------------------------------------------------------------
 
-def test_usage_metering_deduplication_and_dispatch(db_session: Session):
-    """Usage metering outbox deduplicates identical idempotency keys and dispatches cleanly."""
+def test_usage_metering_deduplication_leaves_historical_rows_unattested(db_session: Session):
+    """Generic legacy meter events deduplicate and lack trusted SMS provenance."""
     tenant = _seed_tenant(db_session, "meter")
     idemp_key = f"meter_evt_{uuid.uuid4().hex[:12]}"
 
@@ -388,28 +388,9 @@ def test_usage_metering_deduplication_and_dispatch(db_session: Session):
     )
     assert rec1.id == rec2.id
 
-    # Mock dispatch
-    dispatched_events = []
-
-    def _mock_dispatch(method: str, path: str, json_data: dict):
-        dispatched_events.extend(json_data.get("events", []))
-        return {"status": "ok", "delivered": len(json_data.get("events", []))}
-
-    flexprice_client.set_mock_handler(_mock_dispatch)
-    try:
-        delivered_count = usage_metering_service.dispatch_pending_usage(
-            db=db_session,
-            client=flexprice_client,
-        )
-        assert delivered_count >= 1
-        assert len(dispatched_events) >= 1
-        assert dispatched_events[0]["event_id"] == idemp_key
-
-        db_session.refresh(rec1)
-        assert rec1.delivery_state == "delivered"
-        assert rec1.delivered_at is not None
-    finally:
-        flexprice_client.set_mock_handler(None)
+    assert rec2.sms_source is None
+    assert rec2.delivery_state == "pending"
+    assert rec2.delivered_at is None
 
 
 # ---------------------------------------------------------------------------

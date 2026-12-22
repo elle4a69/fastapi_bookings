@@ -474,8 +474,6 @@ class PromptPolicyAssembler:
         if conversation_state:
             for k, v in conversation_state.items():
                 state_lines.append(f"- {k}: {v}")
-        if context.client and context.client.name:
-            state_lines.append(f"- Client Name: {context.client.name}")
         if context.client and context.client.phone:
             state_lines.append(f"- Client Phone: {context.client.phone}")
         if context.location and context.location.name:

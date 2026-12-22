@@ -39,6 +39,7 @@ from .operational_settings_service import (
     build_webrtc_ice_servers,
     get_or_create_operational_settings,
     normalize_quick_replies,
+    redact_phone_numbers,
 )
 from .operations_service import (
     detect_mms_image_type,
@@ -633,6 +634,59 @@ def mark_customer_arrived(
 
     current_time = _as_utc(now or datetime.now(timezone.utc))
     scoped = resolve_arrival_token(db, token, now=current_time)
+    return _mark_scoped_customer_arrived(db, scoped, current_time, enforce_window=enforce_window)
+
+
+def _mark_customer_arrived_for_conversation(
+    db: Session,
+    *,
+    tenant_id: int,
+    conversation_id: int,
+    booking_id: int,
+    arrival_id: int,
+    now: Optional[datetime] = None,
+    source: str = "arrival_capability",
+) -> ArrivalMutation:
+    """Use the canonical arrival transition for a server-scoped SMS session.
+
+    This is an internal service operation, not a public capability endpoint.
+    Its caller must bind the identifiers to the verified SMS conversation.
+    """
+    current_time = _as_utc(now or datetime.now(timezone.utc))
+    row = (
+        _scoped_query(db)
+        .filter(
+            SmsArrivalSession.id == arrival_id,
+            SmsArrivalSession.conversation_id == conversation_id,
+            SmsArrivalSession.booking_id == booking_id,
+            Booking.tenant_id == tenant_id,
+            SmsConversation.tenant_id == tenant_id,
+            SmsAccount.tenant_id == tenant_id,
+        )
+        .with_for_update(of=[SmsArrivalSession, Booking])
+        .first()
+    )
+    if row is None:
+        raise ArrivalNotFoundError("arrival session is unavailable")
+    scoped = _to_scoped(row)
+    if scoped.session.status in {"closed", "expired"} or scoped.session.closed_at is not None:
+        raise ArrivalExpiredError("arrival session is unavailable")
+    if arrival_expires_at(scoped.session, scoped.booking) <= current_time:
+        raise ArrivalExpiredError("arrival session is unavailable")
+    if _booking_status(scoped.booking) != "confirmed":
+        raise ArrivalStateError("booking is not eligible for arrival")
+    return _mark_scoped_customer_arrived(db, scoped, current_time, enforce_window=True, source=source)
+
+
+def _mark_scoped_customer_arrived(
+    db: Session,
+    scoped: ScopedArrival,
+    current_time: datetime,
+    *,
+    enforce_window: bool,
+    source: str = "arrival_capability",
+) -> ArrivalMutation:
+    """Apply the shared transition after the caller has validated its scope."""
     changed = scoped.session.arrived_at is None
     deferred = False
 
@@ -660,7 +714,7 @@ def mark_customer_arrived(
             tenant_id=scoped.booking.tenant_id,
             booking_id=scoped.booking.id,
             now=current_time,
-            reason="client_arrived_web",
+            reason="client_arrived_sms" if source == "sms" else "client_arrived_web",
             arrival_session_id=scoped.session.id,
         )
 
@@ -696,7 +750,7 @@ def mark_customer_arrived(
                 meta={
                     "arrival_session_id": scoped.session.id,
                     "booking_id": scoped.booking.id,
-                    "source": "arrival_capability",
+                    "source": source,
                     "deferred": deferred,
                 },
             )
@@ -1948,147 +2002,96 @@ def create_staff_arrival_message(
     return scoped, message, meta_out
 
 
+class SmsArrivalDecisionUnavailable(Exception):
+    """Retry the whole decision in a fresh transaction, then review if busy."""
+
+
 def handle_inbound_sms_arrival_tunnel(
-    db: Session,
-    *,
-    conversation: SmsConversation,
-    inbound_body: str,
-    now: Optional[datetime] = None,
+    db: Session, *, conversation: SmsConversation, inbound_body: str,
+    now: Optional[datetime] = None, inbound_message_id: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
-    """Tunnel inbound SMS from a guest with an active arrival session into arrival_messages
-    and optionally trigger keyword-based arrival check-in when inside the check-in window.
+    """Select a single nearby booking under a per-client transaction guard.
+
+    The inbound receipt must already be committed. No model or transport calls
+    may run before the caller commits or rolls back this short transaction.
     """
+    from .arrival_decision import classify_arrival_phrase, select_guarded_sms_arrival
+    from .transactional_stream import transactional_stream_events
+    from .outbound_service import enqueue_outbound_message_transactional
+    from ..booking.appointment_workflow_service import _post_assistant_message
 
-    current_time = _as_utc(now or datetime.now(timezone.utc))
-    row = (
-        _scoped_query(db)
-        .filter(
-            SmsArrivalSession.conversation_id == conversation.id,
-            Booking.tenant_id == conversation.tenant_id,
-            SmsArrivalSession.status.notin_(["closed", "expired"]),
-            SmsArrivalSession.closed_at.is_(None),
-        )
-        .order_by(SmsArrivalSession.id.desc())
-        .first()
-    )
-    if row is None:
+    when = _as_utc(now or datetime.now(timezone.utc))
+    preliminary = get_or_create_operational_settings(db, conversation.tenant_id)
+    keywords = preliminary.arrival_trigger_sms_keywords_json
+    if keywords is None:
+        keywords = DEFAULT_ARRIVAL_SMS_KEYWORDS
+    phrase_kind = classify_arrival_phrase(inbound_body, keywords)
+    if phrase_kind == 'none':
         return None
-    try:
-        scoped = _to_scoped(row)
-    except ArrivalNotFoundError:
-        return None
+    result = select_guarded_sms_arrival(db, conversation=conversation, occurred_at=when)
+    outcome = result['outcome']
+    if outcome in {'guard_unavailable', 'identity_changed'}:
+        raise SmsArrivalDecisionUnavailable(outcome)
+    if phrase_kind == 'clarification':
+        outcome = 'qualified_arrival'
+    current = result['conversation']
+    if (current.state or '').lower() in {'taken-over', 'human_takeover', 'needs-review'}:
+        return {'checked_in':False, 'mirrored':False, 'reason':'staff_review'}
+    if outcome in {'no_nearby_booking', 'ambiguous', 'identity_missing', 'qualified_arrival'}:
+        current.state = 'needs-review'
+        body = ("What time is the appointment you're here for? A staff member will help you check in."
+                if outcome == 'qualified_arrival' else
+                "What time is your appointment? A staff member will help you check in."
+                if outcome == 'identity_missing' else
+                "I couldn't find an appointment around this time. What time is your appointment?"
+                if outcome == 'no_nearby_booking' else
+                "I found more than one appointment around this time. What time is yours? You can also use that appointment's arrival link.")
+        if inbound_message_id is not None:
+            enqueue_outbound_message_transactional(
+                db=db, account=result['account'], conversation=current, body=body,
+                author_type='system', status='queued',
+                client_request_id=f'arrival-clarify:{inbound_message_id}', commit_metering=False)
+        db.add(SmsConversationEvent(tenant_id=current.tenant_id, conversation_id=current.id,
+            type='arrival_sms_needs_review', meta={'reason':outcome, 'message_id':inbound_message_id}))
+        with transactional_stream_events(db, current.tenant_id):
+            _post_assistant_message(db, tenant_id=current.tenant_id, provider_id=current.provider_id,
+                sender='system', requires_alert=True, emit_sse=True,
+                text=f'Please review the arrival SMS in conversation #{current.id} and identify the appointment.',
+                metadata={'conversation_id':current.id,'message_id':inbound_message_id})
+        db.flush()
+        return {'checked_in':False, 'mirrored':False, 'reason':outcome}
 
-    if arrival_expires_at(scoped.session, scoped.booking) <= current_time:
-        return None
-    if _booking_status(scoped.booking) != "confirmed":
-        return None
-
-    text_clean = (inbound_body or "").strip()
-    if not text_clean:
-        return None
-
-    checked_in_now = False
-    if scoped.session.arrived_at is None:
-        cfg = get_or_create_operational_settings(db, conversation.tenant_id)
-        keywords = [
-            str(k).strip().lower()
-            for k in (
-                cfg.arrival_trigger_sms_keywords_json
-                if cfg.arrival_trigger_sms_keywords_json is not None
-                else DEFAULT_ARRIVAL_SMS_KEYWORDS
-            )
-            if str(k or "").strip()
-        ]
-        lower_body = text_clean.lower()
-        keyword_matched = any(kw in lower_body for kw in keywords)
-        if not keyword_matched:
-            return None
-        win = compute_arrival_window_info(db, scoped, now=current_time)
-        if not win["window_open"]:
-            return None
-
-        # Mark arrived via collision-aware path without requiring raw token
-        scoped.session.arrived_at = current_time
-        scoped.session.status = "arrived"
-        scoped.session.last_activity_at = current_time
-
-        from ..booking.appointment_workflow_service import resolve_case_on_arrival
-
-        resolve_case_on_arrival(
-            db,
-            tenant_id=scoped.booking.tenant_id,
-            booking_id=scoped.booking.id,
-            now=current_time,
-            reason="client_arrived_sms",
-            arrival_session_id=scoped.session.id,
-        )
-
-        in_room = find_in_room_arrival_session(
-            db,
-            tenant_id=scoped.booking.tenant_id,
-            provider_id=scoped.booking.provider_id,
-            exclude_session_id=scoped.session.id,
-            now=current_time,
-        )
-        if in_room is not None:
-            _in_room_sess, _in_room_booking, room_end = in_room
-            scoped.session.deferred_loud_alert_at = room_end
-            wait_delay = random.randint(
-                DEFERRED_WAIT_MSG_MIN_SECONDS, DEFERRED_WAIT_MSG_MAX_SECONDS
-            )
-            scoped.session.deferred_wait_msg_due_at = current_time + timedelta(
-                seconds=wait_delay
-            )
-            arrival_event_broker.publish_tenant_event(
-                scoped.booking.tenant_id,
-                "customer_arrival_deferred",
-                {
-                    "arrival_session_id": scoped.session.id,
-                    "booking_id": scoped.booking.id,
-                    "arrived_at": current_time.isoformat(),
-                    "behavior": "burst",
-                    "burstCount": 1,
-                    "title": "Next Guest Arrived via SMS (In-Room Active)",
-                    "bodyLines": [
-                        "Loud alarm deferred until your current appointment finishes."
-                    ],
-                },
-            )
+    booking = result['booking']
+    sessions = (db.query(SmsArrivalSession).filter(
+        SmsArrivalSession.booking_id==booking.id, SmsArrivalSession.closed_at.is_(None),
+        SmsArrivalSession.status.notin_(['closed','expired'])).with_for_update(nowait=True).all())
+    live = [item for item in sessions if arrival_expires_at(item,booking) > when]
+    if len(live)>1 or (live and live[0].conversation_id != current.id):
+        current.state = 'needs-review'
+        db.add(SmsConversationEvent(tenant_id=current.tenant_id, conversation_id=current.id,
+            type='arrival_sms_needs_review', meta={'reason':'ambiguous_arrival_session', 'message_id':inbound_message_id}))
+        with transactional_stream_events(db, current.tenant_id):
+            _post_assistant_message(db, tenant_id=current.tenant_id, provider_id=current.provider_id,
+                sender='system', requires_alert=True, emit_sse=True,
+                text=f'Please review the arrival SMS in conversation #{current.id} and identify the appointment.',
+                metadata={'conversation_id':current.id,'message_id':inbound_message_id})
+        db.flush()
+        return {'checked_in':False, 'mirrored':False, 'reason':'ambiguous_arrival_session'}
+    with transactional_stream_events(db, current.tenant_id):
+        if live:
+            mutation = _mark_customer_arrived_for_conversation(
+                db, tenant_id=current.tenant_id, conversation_id=current.id,
+                booking_id=booking.id, arrival_id=live[0].id, now=when, source="sms")
         else:
-            scoped.session.last_alert_at = current_time
-            scoped.session.next_alert_at = current_time + timedelta(
-                seconds=ARRIVAL_ALERT_INTERVAL_SECONDS
-            )
-            scoped.session.alert_count = int(scoped.session.alert_count or 0) + 1
-            arrival_event_broker.publish_tenant_event(
-                scoped.booking.tenant_id,
-                "arrival_activated",
-                {
-                    "arrival_session_id": scoped.session.id,
-                    "booking_id": scoped.booking.id,
-                    "arrived_at": current_time.isoformat(),
-                },
-            )
-        arrival_event_broker.publish_session_event(
-            scoped.session.id,
-            "arrival_checked_in",
-            {"state": "arrived", "arrived_at": current_time.isoformat()},
-        )
-        checked_in_now = True
-
-    msg = create_customer_arrival_message(
-        db,
-        scoped=scoped,
-        body=text_clean,
-        now=current_time,
-        schedule_debounced_concierge=True,
-    )
-    return {
-        "arrival_session_id": scoped.session.id,
-        "arrival_message_id": msg.id,
-        "checked_in": checked_in_now,
-        "mirrored": True,
-    }
+            invitation = create_arrival_session(db, tenant_id=current.tenant_id,
+                conversation_id=current.id, booking_id=booking.id, now=when)
+            mutation = _mark_customer_arrived_for_conversation(
+                db, tenant_id=current.tenant_id, conversation_id=current.id,
+                booking_id=booking.id, arrival_id=invitation.session.id, now=when, source="sms")
+        msg = create_customer_arrival_message(db, scoped=mutation.scoped, body=inbound_body,
+                                              now=when, schedule_debounced_concierge=True)
+    return {'arrival_session_id':mutation.scoped.session.id, 'arrival_message_id':msg.id,
+            'booking_id':booking.id, 'checked_in':mutation.changed, 'mirrored':True}
 
 
 def serialize_call_session(
@@ -2507,12 +2510,7 @@ def _load_arrival_display_names(
         "location_name": location_name,
     }
     if include_client_name:
-        client = (
-            db.query(Client.name)
-            .filter(Client.id == scoped.booking.client_id, Client.tenant_id == tenant_id)
-            .first()
-        )
-        result["client_name"] = client[0] if client else None
+        result["client_name"] = redact_phone_numbers((scoped.booking.client_name or "").strip() or "name not recorded")
     return result
 
 

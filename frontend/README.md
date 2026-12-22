@@ -171,3 +171,14 @@ npm run preview
 # 5. Run headless browser console and network failure verification gate
 python ../scripts/verify_zero_console_errors.py
 ```
+
+Frontend TypeScript uses DOM iterable types for browser collections; media upload tests exercise invalid null input at runtime.
+
+
+The website chat widget retains its session token in memory and supplies it in a header when continuing a chat; a failed send is reported rather than claimed delivered.
+
+Website chat sessions are held only in page memory; refreshing or closing the page starts a new conversation. Visitor contact supplied to website chat appears only in the staff SMS inbox as explicitly unverified information and is never assigned as client identity. The website-chat browser journey and broad console/network gate still require verification.
+
+### Arrival acknowledgement ordering
+
+The global operational alarm retains a bounded current-browser-session set of acknowledged or closed arrival IDs, so a delayed activation for that arrival does not restart the alarm. It applies only to arrival activation, deferral and repeat events; it does not suppress later arrival messages, voice signals or reusable workflow-case alerts. The server drops already-acknowledged captured alerts at dispatch and suppresses recent duplicate delivery IDs per connected broker. Pub/Sub is not a replayable queue and a workflow acknowledgement can still race a late alert; staff review messages remain in the appointment-workflow thread when opened.

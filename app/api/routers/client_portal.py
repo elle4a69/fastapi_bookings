@@ -13,22 +13,30 @@ import hashlib
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import or_, func
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from ...core.config import settings
 from ...core.redis import get_redis_client
 from ...core.security import create_access_token
-from ...core.state_machine import BookingStatus
+from ...core.state_machine import BookingStatus, is_valid_transition
 from ...db.database import get_db
-from ...services import slot_allocation_service
+from ...services import slot_allocation_service, scheduling_service
+from ...services.scheduling_utils import resolve_effective_buffers
+from ...services.outbox_service import create_outbox_event
+from ...services.sms.arrival_event_broker import arrival_event_broker
+from ...services.calendar.google_calendar_service import run_booking_google_calendar_sync_in_background
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...models.booking import Booking
 from ...models.client import Client
 from ...models.client_dispute import ClientDispute
 from ...models.checkout import Invoice
 from ...models.provider import Provider
+from ...models.sms_account import SmsAccount
+from .phone_verification import _normalise, _phone_digest, _require_identity_constraint, _resolve_verified_phone
+from ...services.sms.verification_challenges import issue_verification, consume_verification, verification_source
 from ...models.service import Service
 from ...models.tenant import Tenant
 from ...models.user import User
@@ -79,188 +87,51 @@ def _normalize_target(target: str) -> str:
     return cleaned
 
 
+@router.get("/api/portal/auth/providers")
+def client_otp_providers(db: Session = Depends(get_db), tenant: Tenant = Depends(get_current_tenant)):
+    """List providers with exactly one supported enabled verification sender."""
+    pairs = db.query(Provider, SmsAccount).join(SmsAccount, SmsAccount.provider_id == Provider.id).filter(
+        Provider.tenant_id == tenant.id, Provider.active.is_(True), Provider.deleted_at.is_(None),
+        SmsAccount.tenant_id == tenant.id, SmsAccount.is_enabled.is_(True)).all()
+    grouped = {}
+    for provider, account in pairs:
+        grouped.setdefault(provider.id, []).append((provider, account))
+    return {"ok": True, "data": [{"id": pid, "name": entries[0][0].name}
+        for pid, entries in grouped.items() if len(entries) == 1
+        and entries[0][1].transport_type in ("mobilemessage", "android_gateway")]}
+
+
 @router.post("/api/portal/auth/send-otp")
-def send_client_otp(
-    payload: ClientOtpSendRequest,
-    db: Session = Depends(get_db),
-    tenant: Tenant = Depends(get_current_tenant),
-):
-    """Generate and dispatch a 6-digit OTP code for client portal authentication."""
-    raw_target = payload.phone_or_email.strip()
-    if not raw_target:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Phone number or email is required.",
-        )
-
-    norm = _normalize_target(raw_target)
-    phone_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
-    cache_key = f"fb:otp:{tenant.id}:{phone_hash}"
-    rate_key = f"fb:otp_rate:{tenant.id}:{phone_hash}"
-    code = f"{random.randint(100000, 999999)}"
-
-    # Redis rate limit and store with resilient fallback
-    try:
-        r = get_redis_client()
-        count = r.incr(rate_key)
-        if count == 1:
-            r.expire(rate_key, OTP_TTL_SECONDS)
-        if count > OTP_RATE_LIMIT_MAX:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many OTP requests. Please wait 10 minutes before trying again.",
-            )
-        r.set(cache_key, code, ex=OTP_TTL_SECONDS)
-    except HTTPException:
-        raise
-    except Exception:
-        now = datetime.now(timezone.utc)
-        rate_history = [
-            t for t in _OTP_RATE_FALLBACK.get(rate_key, [])
-            if (now - t).total_seconds() < OTP_TTL_SECONDS
-        ]
-        if len(rate_history) >= OTP_RATE_LIMIT_MAX:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many OTP requests. Please wait 10 minutes before trying again.",
-            )
-        rate_history.append(now)
-        _OTP_RATE_FALLBACK[rate_key] = rate_history
-        _OTP_FALLBACK[cache_key] = {
-            "code": code,
-            "expires_at": now + timedelta(seconds=OTP_TTL_SECONDS),
-        }
-
-    # Find client by phone or email if already registered
-    client = (
-        db.query(Client)
-        .filter(
-            Client.tenant_id == tenant.id,
-            or_(
-                func.lower(Client.email) == raw_target.lower(),
-                Client.phone == raw_target,
-                Client.phone == norm,
-            ),
-        )
-        .first()
-    )
-
-    is_prod = settings.APP_ENV.lower() in ("production", "prod")
-    resp = {
-        "ok": True,
-        "message": f"Verification code sent to {raw_target}",
-        "client_exists": client is not None,
-    }
-    if not is_prod:
-        resp["demo_code"] = "123456"
-        resp["active_code"] = code
-
-    return resp
+async def send_client_otp(payload: ClientOtpSendRequest, request: Request,
+                          db: Session = Depends(get_db), tenant: Tenant = Depends(get_current_tenant)):
+    _require_identity_constraint(db)
+    phone = _normalise(payload.phone_or_email)
+    source = verification_source(request)
+    challenge_id, outcome = await issue_verification(db, tenant.id, payload.provider_id, phone, source, purpose="portal")
+    message = ("We could not confirm delivery. If a code arrives, enter it below."
+               if outcome == "unknown" else "Verification code requested. Check your messages.")
+    return {"ok": True, "message": message, "challenge_id": challenge_id, "delivery_status": outcome}
 
 
 @router.post("/api/portal/auth/verify-otp", response_model=ClientPortalAuthResponse)
-def verify_client_otp(
-    payload: ClientOtpVerifyRequest,
-    db: Session = Depends(get_db),
-    tenant: Tenant = Depends(get_current_tenant),
-):
-    """Verify the 6-digit OTP code and return signed JWT client portal access token."""
-    raw_target = payload.phone_or_email.strip()
-    submitted_code = payload.code.strip()
-
-    if not raw_target or not submitted_code:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Both target identifier and OTP code are required.",
-        )
-
-    norm = _normalize_target(raw_target)
-    phone_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
-    cache_key = f"fb:otp:{tenant.id}:{phone_hash}"
-
-    is_valid = False
-    is_prod = settings.APP_ENV.lower() in ("production", "prod")
-
-    # In non-production environments only, allow demo code for local/frictionless testing
-    if not is_prod and submitted_code in ("123456", "000000"):
-        is_valid = True
-    else:
-        # Atomic verification and consumption via Redis Lua script
-        try:
-            r = get_redis_client()
-            result = r.eval(VERIFY_AND_DELETE_LUA, 1, cache_key, submitted_code)
-            if result == 1:
-                is_valid = True
-        except Exception:
-            cached = _OTP_FALLBACK.get(cache_key)
-            if (
-                cached
-                and cached["code"] == submitted_code
-                and cached["expires_at"] > datetime.now(timezone.utc)
-            ):
-                is_valid = True
-                _OTP_FALLBACK.pop(cache_key, None)
-
-    if not is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired verification code.",
-        )
-
-    # Locate existing client
-    client = (
-        db.query(Client)
-        .filter(
-            Client.tenant_id == tenant.id,
-            or_(
-                func.lower(Client.email) == raw_target.lower(),
-                Client.phone == raw_target,
-                Client.phone == norm,
-            ),
-        )
-        .first()
-    )
-
-    # If client does not exist, provision a guest record
-    if not client:
-        is_email = "@" in raw_target
-        client = Client(
-            tenant_id=tenant.id,
-            name=raw_target.split("@")[0].title() if is_email else f"Client {raw_target[-4:]}",
-            email=raw_target.lower() if is_email else None,
-            phone=raw_target if not is_email else None,
-            active=True,
-        )
-        db.add(client)
-        db.commit()
-        db.refresh(client)
-
-    token = create_access_token(
-        {
-            "sub": str(client.id),
-            "role": "client",
-            "tenant_id": tenant.id,
-            "name": client.name,
-        }
-    )
-
-    return ClientPortalAuthResponse(
-        ok=True,
-        message="Client verified successfully",
-        data=ClientPortalAuthData(
-            access_token=token,
-            token_type="bearer",
-            client=ClientProfile.model_validate(client),
-        ),
-    )
-
+def verify_client_otp(payload: ClientOtpVerifyRequest, db: Session = Depends(get_db),
+                      tenant: Tenant = Depends(get_current_tenant)):
+    _require_identity_constraint(db)
+    phone = _normalise(payload.phone_or_email)
+    consume_verification(tenant.id, payload.provider_id, phone, payload.challenge_id, payload.code, purpose="portal")
+    client = _resolve_verified_phone(db, tenant.id, phone)
+    token = create_access_token({"sub": str(client.id), "role": "client", "tenant_id": tenant.id,
+        "phone_verified": True, "phone_digest": _phone_digest(phone)})
+    profile = ClientProfile.model_validate(client).model_copy(update={"name": None})
+    return ClientPortalAuthResponse(ok=True, message="Client verified successfully",
+        data=ClientPortalAuthData(access_token=token, client=profile))
 
 @router.get("/api/portal/me", response_model=ClientProfile)
 def get_client_profile(
     client: Client = Depends(get_current_client),
 ):
     """Return authenticated client profile details."""
-    return ClientProfile.model_validate(client)
+    return ClientProfile.model_validate(client).model_copy(update={"name": None})
 
 
 @router.get("/api/portal/bookings", response_model=List[ClientBookingItem])
@@ -312,6 +183,7 @@ def list_client_bookings(
 
 
         item = ClientBookingItem(
+            client_name=b.client_name,
             id=b.id,
             tenant_id=b.tenant_id,
             client_id=b.client_id,
@@ -342,6 +214,7 @@ def list_client_bookings(
 def client_reschedule_booking(
     booking_id: int,
     payload: ClientRescheduleRequest,
+    background_tasks: BackgroundTasks,
     client: Client = Depends(get_current_client),
     tenant: Tenant = Depends(get_current_tenant),
     db: Session = Depends(get_db),
@@ -362,8 +235,16 @@ def client_reschedule_booking(
             detail="Booking not found or not authorized for this client.",
         )
 
+    original_provider_id = booking.provider_id
+    provider = db.query(Provider).filter(Provider.id == original_provider_id, Provider.tenant_id == tenant.id).with_for_update().first()
+    if not provider:
+        raise HTTPException(status_code=409, detail="Provider is no longer available")
+    db.refresh(booking, with_for_update=True)
+    if booking.provider_id != original_provider_id or booking.client_id != client.id or booking.tenant_id != tenant.id:
+        raise HTTPException(status_code=409, detail="Booking changed; please retry")
+
     current_status = booking.status.value if hasattr(booking.status, "value") else str(booking.status)
-    if current_status.lower() in ("cancelled", "completed"):
+    if current_status.lower() not in ("pending", "confirmed", "rescheduled"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Cannot reschedule a booking with status '{current_status}'.",
@@ -398,11 +279,49 @@ def client_reschedule_booking(
             detail="The requested time slot conflicts with an existing provider booking.",
         )
 
-    booking.start_time = new_start
-    booking.end_time = new_end
-    booking.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    old_date = booking.start_time.date()
+    before, after = resolve_effective_buffers(booking.service, booking.service_mode)
+    try:
+        scheduling_service.release_resources(db, booking=booking, commit=False)
+        db.flush()
+        db.expire(booking, ["resource_allocations"])
+        slots = scheduling_service.compute_availability(
+            db, service=booking.service, provider=provider, location=booking.location,
+            start_time=new_start, end_time=new_end,
+            desired_duration=int(duration.total_seconds() / 60),
+            service_mode=booking.service_mode or "in_call", exclude_booking_id=booking.id,
+            client_suburb=booking.client_suburb, client_postcode=booking.client_postcode,
+            service_address=booking.service_address,
+            enforce_min_notice=True,
+        )
+        if not any(datetime.fromisoformat(slot["start_time"]) == new_start and
+                   datetime.fromisoformat(slot["end_time"]) == new_end for slot in slots):
+            raise HTTPException(status_code=409, detail="The requested time is not available")
+        slot_allocation_service.reschedule_allocations_for_booking(
+            db, booking=booking, new_start=new_start, new_end=new_end,
+            buffer_before=before, buffer_after=after,
+        )
+        scheduling_service.allocate_resources(db, booking=booking, commit=False)
+        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=new_start.date())
+        if old_date != new_start.date():
+            recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=old_date)
+        create_outbox_event(db, "booking.rescheduled", {
+            "id": booking.id, "client_id": booking.client_id, "provider_id": booking.provider_id,
+            "service_id": booking.service_id, "start_time": booking.start_time.isoformat(),
+            "end_time": booking.end_time.isoformat(), "status": booking.status,
+        }, tenant_id=tenant.id)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if slot_allocation_service.is_slot_allocation_conflict(exc):
+            raise HTTPException(status_code=409, detail="The requested time slot is no longer available")
+        raise
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(tenant.id, "calendar_refresh", {"booking_id": booking.id})
+    background_tasks.add_task(run_booking_google_calendar_sync_in_background, booking.id, tenant.id, "upsert")
 
     service_name = booking.service.name if booking.service else "Service"
     provider_name = booking.provider.name if booking.provider else "Staff"
@@ -411,6 +330,7 @@ def client_reschedule_booking(
     duration_mins = int((booking.end_time - booking.start_time).total_seconds() / 60)
 
     return ClientBookingItem(
+        client_name=booking.client_name,
         id=booking.id,
         tenant_id=booking.tenant_id,
         client_id=booking.client_id,
@@ -435,6 +355,7 @@ def client_reschedule_booking(
 @router.post("/api/portal/bookings/{booking_id}/cancel")
 def client_cancel_booking(
     booking_id: int,
+    background_tasks: BackgroundTasks,
     payload: Optional[ClientCancelRequest] = None,
     client: Client = Depends(get_current_client),
     tenant: Tenant = Depends(get_current_tenant),
@@ -456,17 +377,39 @@ def client_cancel_booking(
             detail="Booking not found or not authorized for this client.",
         )
 
+    original_provider_id = booking.provider_id
+    provider = db.query(Provider).filter(Provider.id == original_provider_id, Provider.tenant_id == tenant.id).with_for_update().first()
+    if not provider:
+        raise HTTPException(status_code=409, detail="Provider is no longer available")
+    db.refresh(booking, with_for_update=True)
+    if booking.provider_id != original_provider_id or booking.client_id != client.id or booking.tenant_id != tenant.id:
+        raise HTTPException(status_code=409, detail="Booking changed; please retry")
+
+    if not is_valid_transition(booking.status, BookingStatus.CANCELLED):
+        raise HTTPException(status_code=400, detail="Invalid status transition")
     booking.status = BookingStatus.CANCELLED
     booking.updated_at = datetime.now(timezone.utc)
     if payload and payload.reason:
         reason_line = f"Client cancellation reason: {payload.reason.strip()}"
         booking.notes = f"{booking.notes}\n{reason_line}" if booking.notes else reason_line
 
-    slot_allocation_service.release_allocations_for_booking(db, booking.id)
-    if booking.start_time:
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
-
-    db.commit()
+    try:
+        db.flush()
+        slot_allocation_service.release_allocations_for_booking(db, booking.id)
+        scheduling_service.release_resources(db, booking=booking, commit=False)
+        if booking.start_time:
+            recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
+        create_outbox_event(db, "booking.cancelled", {
+            "id": booking.id, "client_id": booking.client_id, "provider_id": booking.provider_id,
+            "service_id": booking.service_id, "start_time": booking.start_time.isoformat(),
+            "end_time": booking.end_time.isoformat(), "status": booking.status,
+        }, tenant_id=tenant.id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    arrival_event_broker.publish_tenant_event(tenant.id, "calendar_refresh", {"booking_id": booking.id})
+    background_tasks.add_task(run_booking_google_calendar_sync_in_background, booking.id, tenant.id, "delete")
     return {"ok": True, "message": "Booking cancelled successfully."}
 
 
@@ -576,7 +519,7 @@ def lodge_client_dispute(
         id=dispute.id,
         tenant_id=dispute.tenant_id,
         client_id=dispute.client_id,
-        client_name=client.name,
+        client_name=(dispute.booking.client_name or "name not recorded") if dispute.booking else f"Client #{client.id}",
         client_phone=client.phone,
         client_email=client.email,
         booking_id=dispute.booking_id,
@@ -624,7 +567,7 @@ def list_client_disputes(
                 id=d.id,
                 tenant_id=d.tenant_id,
                 client_id=d.client_id,
-                client_name=client.name,
+                client_name=(d.booking.client_name or "name not recorded") if d.booking else f"Client #{client.id}",
                 client_phone=client.phone,
                 client_email=client.email,
                 booking_id=d.booking_id,
@@ -667,7 +610,7 @@ def admin_list_disputes(
 
     items = []
     for d in disputes:
-        client_name = d.client.name if d.client else f"Client #{d.client_id}"
+        client_name = (d.booking.client_name or "name not recorded") if d.booking else f"Client #{d.client_id}"
         client_phone = d.client.phone if d.client else None
         client_email = d.client.email if d.client else None
 
@@ -736,7 +679,7 @@ def admin_resolve_dispute(
     db.commit()
     db.refresh(dispute)
 
-    client_name = dispute.client.name if dispute.client else f"Client #{dispute.client_id}"
+    client_name = (dispute.booking.client_name or "name not recorded") if dispute.booking else f"Client #{dispute.client_id}"
     client_phone = dispute.client.phone if dispute.client else None
     client_email = dispute.client.email if dispute.client else None
 

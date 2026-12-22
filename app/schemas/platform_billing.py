@@ -202,6 +202,8 @@ class PlatformTenantDiagnostics(BaseModel):
     active_grants: List[PlatformEntitlementGrantRead] = Field(default_factory=list)
     recent_events: List[ProviderEventInboxRead] = Field(default_factory=list)
     usage_summary: Dict[str, Any] = Field(default_factory=dict)
+    sms_usage_delivery: Dict[str, int] = Field(default_factory=dict)
+    sms_usage_dispatch_enabled: bool = False
 
 
 class ReconciliationTriggerRequest(BaseModel):

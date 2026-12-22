@@ -46,6 +46,7 @@ from app.services.sms.arrival_service import (
     create_arrival_session,
     handle_inbound_sms_arrival_tunnel,
     mark_customer_arrived,
+    SmsArrivalDecisionUnavailable,
 )
 from app.services.sms.operational_settings_service import (
     get_or_create_operational_settings,
@@ -432,7 +433,7 @@ def test_dual_arrival_hooks_resolve_active_workflow_case(db_session, wf_env, mon
     assert case.resolution_reason == "client_arrived_web"
     assert case.requires_user_attention is False
 
-    # Hook 2: Inbound SMS arrival tunnel resolves a second active workflow case
+    # Hook 2: SQLite lacks the PostgreSQL guard and must not guess an arrival.
     booking2 = Booking(
         tenant_id=tenant_a.id,
         client_id=wf_env["client_a1"].id,
@@ -464,17 +465,14 @@ def test_dual_arrival_hooks_resolve_active_workflow_case(db_session, wf_env, mon
     )
     db_session.commit()
 
-    tunnel_res = handle_inbound_sms_arrival_tunnel(
-        db_session,
-        conversation=conv,
-        inbound_body="I have arrived outside",
-        now=start + timedelta(hours=3, minutes=2),
-    )
-    db_session.commit()
-    assert tunnel_res is not None
+    with pytest.raises(SmsArrivalDecisionUnavailable):
+        handle_inbound_sms_arrival_tunnel(
+            db_session, conversation=conv, inbound_body="I have arrived outside",
+            now=start + timedelta(hours=3, minutes=2),
+        )
     db_session.refresh(case2)
-    assert case2.state == "resolved_arrived"
-    assert case2.resolution_reason == "client_arrived_sms"
+    assert case2.state == "awaiting_client_reply"
+    assert case2.resolution_reason is None
 
 
 @pytest.mark.parametrize(
@@ -526,106 +524,6 @@ def test_fail_closed_outreach_guards(db_session, wf_env, block_mode, expected_re
     assert case.state == "failed"
     assert case.requires_user_attention is True
     assert case.escalation_reason == expected_reason
-
-
-def test_inbound_reply_running_late_autonomous_reschedule_and_phone_scrub(
-    db_session, wf_env, monkeypatch
-):
-    start = wf_env["now"]
-    tenant_a = wf_env["tenant_a"]
-    booking = wf_env["booking_a1"]
-    conv = wf_env["conv_a1"]
-
-    # Create active arrival session + ShortLink so confirmation SMS includes /a/{code}
-    inv = create_arrival_session(
-        db_session,
-        tenant_id=tenant_a.id,
-        booking_id=booking.id,
-        conversation_id=conv.id,
-        now=start - timedelta(minutes=15),
-    )
-    short_link = ShortLink(
-        tenant_id=tenant_a.id,
-        code="AbC123xY",
-        kind="arrival",
-        encrypted_fragment=encrypt_arrival_fragment(inv.token),
-        arrival_session_id=inv.session.id,
-        created_at=start - timedelta(minutes=15),
-    )
-    db_session.add(short_link)
-
-    case = AppointmentWorkflowCase(
-        tenant_id=tenant_a.id,
-        booking_id=booking.id,
-        provider_id=wf_env["provider_a1"].id,
-        client_id=wf_env["client_a1"].id,
-        conversation_id=conv.id,
-        state="awaiting_client_reply",
-        monitored_start_time=start,
-        late_nudge_count=1,
-    )
-    db_session.add(case)
-    db_session.flush()
-
-    inbound = SmsMessage(
-        tenant_id=tenant_a.id,
-        provider_id=wf_env["provider_a1"].id,
-        sms_account_id=wf_env["account_a1"].id,
-        conversation_id=conv.id,
-        body="Sorry running 20 mins late, call me on 0412 345 678 if needed",
-        normalized_body="sorry running 20 mins late, call me on 0412 345 678 if needed",
-        direction="inbound",
-        author_type="customer",
-        status="received",
-        occurred_at=start + timedelta(minutes=6),
-        received_at=start + timedelta(minutes=6),
-    )
-    db_session.add(inbound)
-    db_session.commit()
-
-    async def _fake_openai(messages, *, response_format=None, max_tokens=260, temperature=0.2):
-        if response_format is not None:
-            return json.dumps(
-                {
-                    "intent": "running_late",
-                    "eta_minutes": 20,
-                    "requested_time_iso": None,
-                    "chosen_slot_index": None,
-                    "summary": "Client is running 20 minutes late.",
-                }
-            )
-        return "No problem! I've moved your appointment to 10:30 UTC. Tap /a/AbC123xY when you arrive."
-
-    monkeypatch.setattr(wf_svc, "_call_openai_chat", _fake_openai)
-
-    updated = _run(
-        handle_client_workflow_reply(
-            db_session, conv, inbound, now=start + timedelta(minutes=6)
-        )
-    )
-    db_session.commit()
-    assert updated is not None
-    db_session.refresh(booking)
-    db_session.refresh(updated)
-
-    # Booking autonomously moved to 10:30 UTC (ceil_15m(10:06 + 20m) = 10:30), CONFIRMED preserved
-    assert booking.status == BookingStatus.CONFIRMED
-    assert booking.start_time.replace(tzinfo=timezone.utc) == start + timedelta(minutes=30)
-    assert updated.state == "monitoring"
-    assert updated.late_nudge_count == 0
-    # Phone number scrubbed from context_json
-    assert "0412" not in json.dumps(updated.context_json or {})
-    assert "[redacted-phone]" in (updated.context_json or {}).get("last_client_reply", "")
-
-    # Confirmation SMS sent with /a/AbC123xY
-    outbound = (
-        db_session.query(SmsMessage)
-        .filter_by(conversation_id=conv.id, direction="outbound")
-        .order_by(SmsMessage.id.desc())
-        .first()
-    )
-    assert outbound is not None
-    assert "/a/AbC123xY" in outbound.body
 
 
 def test_in_call_vs_out_call_buffer_override_and_find_alternative_slots(
@@ -710,7 +608,7 @@ def test_in_call_vs_out_call_buffer_override_and_find_alternative_slots(
     assert all("start_time" in s and "end_time" in s for s in alts)
 
 
-def test_inbound_cancel_never_auto_cancels_and_cancel_booking_full_parity(
+def test_manual_cancel_booking_full_parity(
     client, db_session, wf_env, monkeypatch
 ):
     start = wf_env["now"]
@@ -763,29 +661,10 @@ def test_inbound_cancel_never_auto_cancels_and_cancel_booking_full_parity(
     db_session.add(inbound)
     db_session.commit()
 
-    async def _fake_cancel(*args, **kwargs):
-        return json.dumps(
-            {
-                "intent": "cancel",
-                "eta_minutes": None,
-                "requested_time_iso": None,
-                "chosen_slot_index": None,
-                "summary": "Client asked to cancel.",
-            }
-        )
-
-    monkeypatch.setattr(wf_svc, "_call_openai_chat", _fake_cancel)
-
-    updated = _run(
-        handle_client_workflow_reply(
-            db_session, conv, inbound, now=start + timedelta(minutes=7)
-        )
-    )
+    # The operator acts on a case already presented for review.
+    case.state = "awaiting_user_decision"
+    case.requires_user_attention = True
     db_session.commit()
-    db_session.refresh(booking)
-    assert updated.state == "awaiting_user_decision"
-    assert updated.requires_user_attention is True
-    # NEVER auto-cancelled!
     assert booking.status == BookingStatus.CONFIRMED
 
     # Now operator clicks 1-tap cancel_booking via API -> full parity!

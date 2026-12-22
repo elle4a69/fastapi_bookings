@@ -317,6 +317,7 @@ export default function SmsInboxTab({ onNavigate }: SmsInboxTabProps = {}) {
   const [selectedConversationId, setSelectedConversationId] = useState<number | null>(null);
   const [messages, setMessages] = useState<TimelineItem[]>([]);
   const [activeConv, setActiveConv] = useState<SmsConversation | null>(null);
+  const [websiteContact, setWebsiteContact] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [composeText, setComposeText] = useState("");
   const [sendingMessage, setSendingMessage] = useState(false);
@@ -362,6 +363,7 @@ export default function SmsInboxTab({ onNavigate }: SmsInboxTabProps = {}) {
     manualSendAttemptRef.current = null;
     setMessages([]);
     setActiveConv(null);
+    setWebsiteContact(null);
     setComposeText("");
     setInlineNoteText("");
     setShowNotesMobile(false);
@@ -390,6 +392,17 @@ export default function SmsInboxTab({ onNavigate }: SmsInboxTabProps = {}) {
     const interval = setInterval(loadConversations, 10000);
     return () => clearInterval(interval);
   }, [loadConversations]);
+
+  useEffect(() => {
+    let current = true;
+    setWebsiteContact(null);
+    if (selectedConversationId) {
+      apiClient.get<{contact_unverified: string | null}>(`/api/admin/sms/conversations/${selectedConversationId}/website-contact`)
+        .then((data) => { if (current) setWebsiteContact(data.contact_unverified); })
+        .catch(() => { if (current) setWebsiteContact(null); });
+    }
+    return () => { current = false; };
+  }, [selectedConversationId]);
 
   useEffect(() => {
     selectedConversationIdRef.current = selectedConversationId;
@@ -938,6 +951,9 @@ export default function SmsInboxTab({ onNavigate }: SmsInboxTabProps = {}) {
                   </div>
                   {activeConv.client_name && (
                     <p className="text-[9px] sm:text-[10px] text-muted-foreground font-mono truncate">{activeConv.customer_address}</p>
+                  )}
+                  {websiteContact && (
+                    <p className="text-xs text-muted-foreground">Unverified website contact: {websiteContact}</p>
                   )}
                 </div>
               </div>

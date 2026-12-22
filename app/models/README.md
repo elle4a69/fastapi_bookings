@@ -1,5 +1,7 @@
 # Data Models & Persistence Architecture (`app/models/`)
 
+> **Google Calendar is outbound-only.** The application calendar, native working hours and manual blocks determine availability. Historical Google busy rows remain stored but are ignored; explicit user-initiated disconnect retains its existing cleanup behavior. New consent requests use the CalendarList read-only and events scopes; prior grants are not automatically revoked. Older inbound-import descriptions below are historical and do not describe current behavior.
+
 ### Platform authority boundary
 
 `User.is_platform_owner` is a persisted, non-null, false-by-default capability
@@ -202,3 +204,10 @@ python -m pytest tests/test_sms_bootcamp.py -v
 - **Provider**: Includes `system_persona` and `max_char_limit` to support direct ingress routing and agent profiling.
 - **ProviderKnowledge**: Represents facts about a provider (identified via `tenant_id` and `fact_key`). Includes `idx_active_knowledge` to allow fast filtering of active facts (`superseded_at IS NULL`).
 
+
+The platform billing UsageEventOutbox records SMS provenance, reservation and settlement state, and the billing worker claim and retry times. Revision m8c9d0e1f208 adds these fields without relabeling historical rows.
+
+
+## Google outbound-only behavior
+
+The app never pulls Google events for availability. Google may mirror app booking create, update and cancellation when the staged outbound worker is enabled. The existing inbound worker flag is ignored. Legacy busy-block reads return an empty list; the former import action returns HTTP 410. No existing rows are deleted by this change.

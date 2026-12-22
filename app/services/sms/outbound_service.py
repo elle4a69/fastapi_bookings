@@ -350,6 +350,7 @@ def enqueue_outbound_message_transactional(
     client_request_id: Optional[str] = None,
     allow_opted_out_confirmation: bool = False,
     ai_metadata: Optional[dict[str, Any]] = None,
+    commit_metering: bool = True,
 ) -> SmsMessage:
     """Creates an SmsMessage and enqueues a delivery job in one transaction."""
     if account is not None and (
@@ -367,22 +368,23 @@ def enqueue_outbound_message_transactional(
     ):
         raise ValueError("Outbound delivery is disabled for this conversation.")
 
-    # 0. Entitlement and Quota Check (WP3)
+    # Lock before idempotency reads so simultaneous enqueues see the first result.
     if status == "queued":
-        from app.services.platform_billing.entitlement_guard import (
-            EntitlementGuardService,
-            ENTITLEMENT_SMS_ENABLED,
-            ENTITLEMENT_SMS_MONTHLY_MESSAGES,
-        )
-        if not EntitlementGuardService.has_entitlement(db, conversation.tenant_id, ENTITLEMENT_SMS_ENABLED, True):
-            raise ValueError("SMS entitlement ('sms.enabled') is not active for this tenant.")
-        EntitlementGuardService.check_quota(
-            db=db,
-            tenant_id=conversation.tenant_id,
-            quota_key=ENTITLEMENT_SMS_MONTHLY_MESSAGES,
-            requested_quantity=1,
-            raise_exception=True,
-        )
+        if db.get_bind().dialect.name == "postgresql":
+            # Guarded replies already own this conversation row. Ordinary
+            # sends must take it before the tenant quota lock too. The later
+            # activity-only update does not run the per-client eligibility trigger.
+            current = db.query(SmsConversation.is_blocked).filter(
+                SmsConversation.id == conversation.id,
+                SmsConversation.tenant_id == conversation.tenant_id,
+                SmsConversation.provider_id == conversation.provider_id,
+                SmsConversation.sms_account_id == account.id,
+                SmsConversation.deleted_at.is_(None),
+            ).with_for_update(key_share=True).one_or_none()
+            if current is None or current.is_blocked:
+                raise ValueError("Outbound delivery is disabled for this conversation.")
+        from .quota_reservations import lock_sms_quota
+        lock_sms_quota(db, conversation.tenant_id)
 
     # 1. Idempotency Check using Client Request ID (e.g. for UI double clicks)
     if client_request_id:
@@ -454,6 +456,10 @@ def enqueue_outbound_message_transactional(
     if allow_opted_out_confirmation:
         merged_metadata["opt_out_confirmation"] = True
 
+    if status == "queued":
+        from .quota_reservations import require_sms_capacity
+        require_sms_capacity(db, conversation.tenant_id)
+
     # 4. Create SmsMessage record
     message = SmsMessage(
         tenant_id=account.tenant_id if account else conversation.tenant_id,
@@ -487,20 +493,18 @@ def enqueue_outbound_message_transactional(
         )
         db.add(job)
 
-        # Record metered usage event with deduplication
-        from app.services.platform_billing.entitlement_guard import EntitlementGuardService
-        meter_idempotency_key = f"sms:{message.tenant_id}:msg_{message.id}"
-        EntitlementGuardService.record_usage_with_deduplication(
-            db=db,
-            tenant_id=message.tenant_id,
-            meter_key="sms_outbound",
-            quantity=1,
-            idempotency_key=meter_idempotency_key,
+        # Capacity is reserved with the message/job; only provider acceptance
+        # makes this reservation eligible for billing dispatch.
+        from .quota_reservations import queued_key, reserve_sms_usage
+        reserve_sms_usage(
+            db, message.tenant_id, queued_key(message.tenant_id, message.id), "queued",
             occurred_at=message.occurred_at,
         )
         
     # Update conversation's last activity
     conversation.last_activity_at = datetime.now(timezone.utc)
     db.flush()
+    if status == "queued" and commit_metering:
+        db.commit()
     
     return message

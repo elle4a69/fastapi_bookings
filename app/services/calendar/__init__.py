@@ -1,4 +1,4 @@
-"""Calendar integration services (Google Calendar OAuth 2-way sync)."""
+"""Calendar integration services: Google OAuth and outbound booking mirror."""
 
 from .google_calendar_service import (
     GCAL_BUSY_SUMMARY,

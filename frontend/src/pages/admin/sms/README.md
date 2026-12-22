@@ -406,3 +406,10 @@ node --experimental-strip-types --test src/pages/admin/sms/operations-state.test
 # Run SMS prompt/knowledge dialog layout regression tests
 node --experimental-strip-types --test src/pages/admin/sms/settings-dialog-layout.test.ts
 ```
+
+Campaign recipient selection uses client IDs and phone numbers; it does not accept or display a shared client name. Existing {name} templates use the neutral greeting “there”.
+
+
+Website chat contacts are displayed in the staff inbox as unverified visitor-supplied information. They are not client identity or an authorization to use another conversation.
+
+Mobile Message line settings accept its optional webhook signing secret in a masked field. When configured, the server requires signed callbacks and does not fall back to the legacy token; blank updates preserve the existing secret.

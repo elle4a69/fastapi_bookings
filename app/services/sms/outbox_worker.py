@@ -17,6 +17,8 @@ from .operations_service import (
 )
 from .transports import get_transport_adapter
 from .transports.base import OutboundSmsCommand
+from .quota_reservations import UNCONFIRMED, queued_key, reserve_sms_usage, settle_sms_usage
+from ..platform_billing.entitlement_guard import EntitlementRequiredError, QuotaExceededError
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,21 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _finish_unsent(job: SmsOutboundJob, message: SmsMessage, reason: str) -> None:
+    job.status = "FAILED"
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.error_log = reason
+    message.status = "failed"
+    message.ai_metadata = {**(message.ai_metadata or {}), "delivery_error": reason}
+
+
+def _owned_send_job(db: Session, job_id: int, lease_token: str) -> SmsOutboundJob | None:
+    return db.query(SmsOutboundJob).filter_by(
+        id=job_id, lease_token=lease_token, status="PROCESSING"
+    ).populate_existing().with_for_update().one_or_none()
 
 
 async def reconcile_pending_android_gateway_messages(
@@ -242,11 +259,22 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 db.commit()
                 continue
 
+            retry_gen = int((message.ai_metadata or {}).get("retry_generation") or 0)
+            usage_key = queued_key(message.tenant_id, message.id, retry_gen)
+            # A crash after marking the message sending may have occurred
+            # after carrier acceptance. Do not send a new copy on recovery.
+            if message.status == "sending":
+                settle_sms_usage(db, message.tenant_id, usage_key, "unknown")
+                _finish_unsent(job, message, UNCONFIRMED)
+                db.commit()
+                continue
+
             conversation = db.query(SmsConversation).filter(SmsConversation.id == message.conversation_id).first()
             if not conversation:
                 logger.error(f"SmsOutboundJob {job.id} message refers to non-existent conversation.")
                 job.status = "FAILED"
                 job.error_log = "Conversation record missing."
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
                 db.commit()
                 continue
 
@@ -258,6 +286,27 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 job.lease_token = None
                 job.lease_expires_at = None
                 job.error_log = "Account record missing."
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
+                db.commit()
+                continue
+
+            if (
+                account.tenant_id != message.tenant_id
+                or account.provider_id != message.provider_id
+                or conversation.tenant_id != message.tenant_id
+                or conversation.provider_id != message.provider_id
+                or conversation.sms_account_id != account.id
+                or (message.sms_account_id is not None and message.sms_account_id != account.id)
+                or (job.tenant_id is not None and job.tenant_id != message.tenant_id)
+            ):
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
+                _finish_unsent(job, message, "SMS_SCOPE_MISMATCH")
+                db.commit()
+                continue
+
+            if conversation.is_blocked:
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
+                _finish_unsent(job, message, "CONVERSATION_BLOCKED")
                 db.commit()
                 continue
 
@@ -269,6 +318,7 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 job.lease_expires_at = None
                 job.error_log = "SMS Account is disabled."
                 message.status = "failed"
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
                 db.commit()
                 continue
 
@@ -281,6 +331,7 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 db.commit()
                 continue
 
+            attempted = False
             try:
                 # Resolve transport adapter
                 adapter = get_transport_adapter(account.transport_type)
@@ -288,7 +339,7 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 # Normalize target address
                 clean_to = adapter.normalise_address(conversation.customer_address)
                 if not clean_to:
-                    raise ValueError(f"Invalid customer phone number: {conversation.customer_address}")
+                    raise ValueError("Invalid customer phone number")
 
                 # Prepare command (including optional MMS attachments compressed to <= 850 KB)
                 raw_attachments = (message.ai_metadata or {}).get("attachments") or []
@@ -346,7 +397,6 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                             f"Total MMS attachments ({total_attachment_bytes} bytes) exceed {MMS_DELIVERY_MAX_BYTES} byte limit."
                         )
 
-                retry_gen = int((message.ai_metadata or {}).get("retry_generation") or 0)
                 idempotency_key = (
                     f"outbound-{message.id}-r{retry_gen}"
                     if retry_gen > 0
@@ -359,13 +409,32 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                     attachments=attachments,
                 )
 
-                # Send via transport adapter
+                # Final gate covers legacy queue rows and code paths that did
+                # not reserve at enqueue, without double-counting reservations.
+                locked_job = _owned_send_job(db, job_id, lease_token)
+                if locked_job is None:
+                    db.rollback()
+                    continue
+                job = locked_job
+                usage, _ = reserve_sms_usage(
+                    db, message.tenant_id, usage_key, "queued", refresh_held_period=True,
+                )
+                if usage.sms_source == "queued" and usage.delivery_state != "held":
+                    _finish_unsent(job, message, UNCONFIRMED)
+                    db.commit()
+                    continue
                 message.status = "sending"
                 db.commit()
 
+                attempted = True
                 result = await adapter.send(account, command)
+                job = _owned_send_job(db, job_id, lease_token)
+                if job is None:
+                    db.rollback()
+                    continue
 
                 if result.status == "success":
+                    settle_sms_usage(db, message.tenant_id, usage_key, "accepted")
                     job.status = "SUCCESS"
                     job.processed_at = datetime.now(timezone.utc)
                     job.lease_token = None
@@ -379,49 +448,56 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                         account.transport_type,
                     )
                 elif not result.retryable:
-                    job.status = "FAILED"
-                    job.lease_token = None
-                    job.lease_expires_at = None
-                    job.error_log = f"NonRetryableTransportError: {result.error_message} ({result.error_code})"[:200]
-                    message.status = "failed"
-                    meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
-                    meta_copy["delivery_error"] = job.error_log
-                    message.ai_metadata = meta_copy
-                    logger.error(
-                        "Permanent non-retryable failure for SmsOutboundJob %s (%s): %s",
-                        job.id,
-                        result.error_code,
-                        result.error_message,
-                    )
+                    settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
+                    _finish_unsent(job, message, "SEND_REJECTED")
                 else:
-                    raise RuntimeError(f"Transport send failure: {result.error_message} ({result.error_code})")
+                    settle_sms_usage(db, message.tenant_id, usage_key, "unknown")
+                    _finish_unsent(job, message, UNCONFIRMED)
+
+            except (QuotaExceededError, EntitlementRequiredError) as exc:
+                db.rollback()
+                job = _owned_send_job(db, job_id, lease_token)
+                if job is None:
+                    db.rollback()
+                    continue
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
+                _finish_unsent(job, message, "QUOTA_EXCEEDED" if isinstance(exc, QuotaExceededError)
+                               else "ENTITLEMENT_REQUIRED")
 
             except MmsImageOptimizationError as opt_ex:
                 db.rollback()
-                job.status = "FAILED"
-                job.lease_token = None
-                job.lease_expires_at = None
-                job.error_log = f"MmsImageOptimizationError: {str(opt_ex)[:180]}"
-                message.status = "failed"
-                meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
-                meta_copy["delivery_error"] = job.error_log
-                message.ai_metadata = meta_copy
-                logger.error("Non-retryable MMS image optimization failure for SmsOutboundJob %s: %s", job.id, opt_ex)
+                job = _owned_send_job(db, job_id, lease_token)
+                if job is None:
+                    db.rollback()
+                    continue
+                settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
+                _finish_unsent(job, message, "MmsImageOptimizationError")
+                logger.error("Non-retryable MMS image optimization failure for SmsOutboundJob %s", job.id)
 
             except Exception as ex:
                 db.rollback()
+                job = _owned_send_job(db, job_id, lease_token)
+                if job is None:
+                    db.rollback()
+                    continue
+                if attempted:
+                    settle_sms_usage(db, message.tenant_id, usage_key, "unknown")
+                    _finish_unsent(job, message, UNCONFIRMED)
+                    db.commit()
+                    continue
                 job.retry_count += 1
-                job.error_log = f"{type(ex).__name__}: {str(ex)[:200]}"
+                job.error_log = type(ex).__name__
                 job.lease_token = None
                 
                 if job.retry_count >= 5:
+                    settle_sms_usage(db, message.tenant_id, usage_key, "rejected")
                     job.status = "FAILED"
                     job.lease_expires_at = None
                     message.status = "failed"
                     meta_copy = dict(message.ai_metadata) if isinstance(message.ai_metadata, dict) else {}
                     meta_copy["delivery_error"] = job.error_log
                     message.ai_metadata = meta_copy
-                    logger.error(f"Permanent failure for SmsOutboundJob {job.id} (retries exhausted): {ex}")
+                    logger.error("Outbound SMS local preparation retries exhausted (job_id=%s)", job.id)
                 else:
                     # Return to PENDING with exponential backoff via lease_expires_at
                     backoff_seconds = _RETRY_BACKOFF_SECONDS[
@@ -435,7 +511,7 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                         job.id,
                         job.retry_count,
                         backoff_seconds,
-                        ex,
+                        type(ex).__name__,
                     )
 
             db.commit()

@@ -494,29 +494,6 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
     }
   };
 
-  // Inline rename contact on the active conversation
-  const handleRenameContact = async (name: string) => {
-    if (!selectedConversationId || actionInFlight) return;
-    const cleaned = name.trim();
-    if (!cleaned) return;
-    const convId = selectedConversationId;
-    setActionInFlight(true);
-    try {
-      const updated = await apiClient.patch<SmsConversation>(
-        `/api/admin/sms/conversations/${convId}/contact`,
-        { name: cleaned }
-      );
-      setActiveConv(updated);
-      setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-      toast.success("Contact name updated.");
-    } catch (err: any) {
-      toast.error(err?.message || "Failed to update contact name.");
-      throw err;
-    } finally {
-      setActionInFlight(false);
-    }
-  };
-
   // Soft-delete active conversation thread
   const handleDeleteThread = async () => {
     if (!selectedConversationId || actionInFlight) return;
@@ -1191,7 +1168,6 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
                 onSendMms={handleSendMms}
                 onRetryMessage={handleRetryMessage}
                 onDeleteMessage={handleDeleteMessage}
-                onRenameContact={handleRenameContact}
                 onDeleteThread={handleDeleteThread}
                 onToggleAi={handleToggleAi}
                 onTogglePin={handleTogglePin}

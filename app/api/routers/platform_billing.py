@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import logging
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -22,6 +23,7 @@ from app.models.platform_billing import (
     EntitlementSnapshot,
     PlatformEntitlementGrant,
     ProviderEventInbox,
+    UsageEventOutbox,
 )
 from app.schemas.platform_billing import (
     TenantSubscriptionOverview,
@@ -43,6 +45,8 @@ from app.schemas.platform_billing import (
 )
 from app.services.platform_billing.entitlement_guard import (
     EntitlementGuardService,
+    ENTITLEMENT_SMS_MONTHLY_MESSAGES,
+    QUOTA_METER_MAPPING,
     _as_utc,
 )
 from app.services.platform_billing.flexprice_client import (
@@ -301,14 +305,22 @@ def record_usage(
     current_user: User = Depends(get_current_user),
 ) -> UsageRecordResponse:
     """Record metered consumption for the active tenant into the outbox with idempotency."""
-    record = usage_metering_service.record_usage(
-        db=db,
-        tenant_id=tenant.id,
-        meter_key=body.meter_key,
-        quantity=body.quantity,
-        idempotency_key=body.idempotency_key,
-        occurred_at=body.occurred_at,
-    )
+    reserved_meters = QUOTA_METER_MAPPING[ENTITLEMENT_SMS_MONTHLY_MESSAGES]
+    if body.meter_key.strip().lower() in reserved_meters or (
+        body.idempotency_key or ""
+    ).startswith(("sms:", "sms-verification:", "bulk_sms:")):
+        raise HTTPException(status_code=403, detail="SMS usage is recorded by the delivery service.")
+    try:
+        record = usage_metering_service.record_usage(
+            db=db,
+            tenant_id=tenant.id,
+            meter_key=body.meter_key,
+            quantity=body.quantity,
+            idempotency_key=body.idempotency_key,
+            occurred_at=body.occurred_at,
+        )
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Usage event ID is already in use.") from None
     return UsageRecordResponse.model_validate(record)
 
 
@@ -463,6 +475,19 @@ def get_tenant_billing_diagnostics(
         used = EntitlementGuardService.get_current_usage(db, tenant.id, q_key)
         usage_summary[q_key] = {"limit": limit_val, "current_usage": used}
 
+    sms_delivery_counts: Dict[str, int] = {}
+    for sms_source, state, count in (
+        db.query(UsageEventOutbox.sms_source, UsageEventOutbox.delivery_state, func.count())
+        .filter(
+            UsageEventOutbox.tenant_id == tenant.id,
+            UsageEventOutbox.meter_key.in_(QUOTA_METER_MAPPING[ENTITLEMENT_SMS_MONTHLY_MESSAGES]),
+        )
+        .group_by(UsageEventOutbox.sms_source, UsageEventOutbox.delivery_state)
+        .all()
+    ):
+        bucket = f"legacy_{state}" if sms_source is None else state
+        sms_delivery_counts[bucket] = sms_delivery_counts.get(bucket, 0) + count
+
     return PlatformTenantDiagnostics(
         tenant_id=tenant.id,
         tenant_name=tenant.name,
@@ -473,6 +498,8 @@ def get_tenant_billing_diagnostics(
         active_grants=grant_reads,
         recent_events=[ProviderEventInboxRead.model_validate(e) for e in recent_events],
         usage_summary=usage_summary,
+        sms_usage_delivery=sms_delivery_counts,
+        sms_usage_dispatch_enabled=settings.SMS_USAGE_DISPATCH_ENABLED,
     )
 
 

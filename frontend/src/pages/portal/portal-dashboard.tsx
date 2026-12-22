@@ -276,12 +276,12 @@ export default function PortalDashboardPage() {
       <header className="sticky top-0 z-40 border-b bg-card/80 backdrop-blur-md px-3 sm:px-8 py-3 flex items-center justify-between shadow-xs">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary font-bold shrink-0">
-            {client?.name ? client.name.charAt(0).toUpperCase() : "C"}
+            C
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2 className="font-semibold text-sm sm:text-base text-foreground leading-none truncate">
-                {client?.name || "Customer Portal"}
+                Customer Portal
               </h2>
               <Badge variant="outline" className="text-[10px] font-mono capitalize shrink-0">
                 {tenantSlug}

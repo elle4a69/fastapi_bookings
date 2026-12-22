@@ -123,3 +123,5 @@ npm run build --prefix frontend
 # 4. Browser Zero-Console-Error & Network Failure Gate
 python scripts/verify_zero_console_errors.py
 ```
+
+Public booking requires a mobile verification step after selecting an appointment. The page sends a provider/service-scoped challenge, verifies the code and passes the resulting credential with the booking. Changing the phone, provider or service requires a new code. Older form configurations cannot hide the required date/time or client step. The embedded iframe uses this booking page. Separate external widget API clients must integrate the verification endpoints and header themselves.

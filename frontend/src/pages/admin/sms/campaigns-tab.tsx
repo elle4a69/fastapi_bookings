@@ -194,7 +194,7 @@ export function CampaignsTab() {
   const [formAccountId, setFormAccountId] = useState<string>("");
   const [formName, setFormName] = useState("");
   const [formBody, setFormBody] = useState(
-    "Hi {name}, we have new appointment slots open this week!"
+    "Hi there, we have new appointment slots open this week!"
   );
   const [formIncludeFooter, setFormIncludeFooter] = useState(true);
   const [formHideFromThread, setFormHideFromThread] = useState(true);
@@ -340,7 +340,7 @@ export function CampaignsTab() {
       const parts = line.split(",").map((p) => p.trim());
       return {
         phone: parts[0],
-        name: parts.length > 1 && parts[1] ? parts.slice(1).join(", ") : null,
+        name: null,
       };
     });
   };
@@ -484,7 +484,7 @@ export function CampaignsTab() {
       } else if (item.phone_e164 && !existingPhones.has(item.phone_e164)) {
         existingPhones.add(item.phone_e164);
         addedManual.push(
-          item.name ? `${item.phone_e164}, ${item.name}` : item.phone_e164
+          item.phone_e164
         );
       }
     }
@@ -575,8 +575,7 @@ export function CampaignsTab() {
         if (!first || !/[0-9]{6,}/.test(first)) continue;
         if (seenPhones.has(first)) continue;
         seenPhones.add(first);
-        const name = cols[1] || "";
-        imported.push(name ? `${first}, ${name}` : first);
+        imported.push(first);
       }
 
       if (imported.length === 0) {
@@ -595,7 +594,7 @@ export function CampaignsTab() {
     if (!q) return clients;
     return clients.filter(
       (c) =>
-        (c.name || "").toLowerCase().includes(q) ||
+        String(c.id).toLowerCase().includes(q) ||
         (c.phone || "").toLowerCase().includes(q)
     );
   }, [clients, clientSearch]);
@@ -935,7 +934,7 @@ export function CampaignsTab() {
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-medium">
-                              {rcpt.recipient_name || "Recipient"}{" "}
+                              {"Recipient"}{" "}
                               <span className="font-mono text-[11px] text-muted-foreground">
                                 ({rcpt.phone_e164})
                               </span>
@@ -1357,7 +1356,7 @@ export function CampaignsTab() {
 
               <div>
                 <label className="mb-1 block text-[11px] font-medium">
-                  Message Template (supports <code>{"{name}"}</code>)
+                  Message Template (<code>{"{name}"}</code> becomes “there”)
                 </label>
                 <textarea
                   value={formBody}
@@ -1492,7 +1491,7 @@ export function CampaignsTab() {
                             checked={selectedClientIds.includes(c.id)}
                             onChange={() => toggleClientSelection(c.id)}
                           />
-                          <span>{c.name || `Client #${c.id}`}</span>
+                          <span>{`Client #${c.id}`}</span>
                         </span>
                         <span className="font-mono text-[11px] text-muted-foreground">
                           {c.phone}
@@ -1507,8 +1506,7 @@ export function CampaignsTab() {
               <div>
                 <div className="mb-1 flex items-center justify-between gap-2">
                   <label className="block text-[11px] font-medium">
-                    Manual Phone Numbers (one per line, optional{" "}
-                    <code>phone, Name</code>)
+                    Manual Phone Numbers (one per line)
                   </label>
                   <div>
                     <input
@@ -1534,7 +1532,7 @@ export function CampaignsTab() {
                   value={manualPhonesText}
                   onChange={(e) => setManualPhonesText(e.target.value)}
                   rows={3}
-                  placeholder={"+61412345678, Alex\n+61498765432, Sam"}
+                  placeholder={"+61412345678\n+61498765432"}
                   className="w-full rounded-md border border-input bg-background p-2 font-mono text-xs"
                 />
               </div>

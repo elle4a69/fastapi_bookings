@@ -6,6 +6,8 @@ This module houses the SMS/MMS conversational dialogue engine, transactional out
 
 ## 1. Purpose & Scope
 
+Inbound identity resolution normalizes all tenant client phones and sends ambiguous matches to staff review without choosing a record or running booking/arrival automation. Existing client links are retained for review. This does not establish a uniqueness guarantee against concurrent inserts. Fixed first-contact greetings use a neutral name because no single booking context is established. Non-tool AI history excludes every message in the current merged burst.
+
 The SMS Assistant module owns:
 - Inbound carrier webhook intake with cryptographic signature verification, tenant self-sender loop protection, and atomic `begin_nested()` + `IntegrityError` receipt deduplication.
 - Tenant-scoped direct SMS/MMS transports: `MobileMessageAdapter` (`mobilemessage`, SMS-only AU carrier) and `AndroidSmsGatewayAdapter` (`android_gateway`, SMS + MMS via self-hosted gateway, E.164 `+`-prefixed `phoneNumbers`, inbound `sms:received` + `mms:downloaded` parsing, Telstra trailing suffix stripping, `doorbell` wake-up ping filter, `delivery_status="pending"` handling, and `fetch_message_status` polling) with fail-closed Fernet credential encryption (`settings.SECRET_KEY`).
@@ -1200,3 +1202,54 @@ Bootcamp simulation conversations support continuous learning without bypassing 
 ```
 
 
+
+
+### SMS arrival selection safety
+
+The assistant binds arrival actions to the tenant, provider, account and client of the SMS conversation. If more than one nearby confirmed appointment could match, it requests staff review instead of selecting one. A single matching appointment must be within the configured check-in window; the action uses the shared arrival transition for lifecycle, collision and notification handling. No voice behavior is changed.
+
+### Booking alias and client lookup compatibility
+
+SMS conversation responses no longer expose a shared client profile name as a booking name, and the legacy conversation contact rename endpoint returns 409; appointment names belong to individual bookings. The SMS booking facade and staff client-identify route compare normalized phone formats within the tenant and reject ambiguous existing matches for staff review. They do not merge records or guarantee uniqueness during concurrent creation; a reviewed identity uniqueness and migration strategy is still required. Phone verification and guest onboarding are not complete and must not be treated as verified by a client token alone.
+
+Inbound arrival tunnelling refuses to choose when multiple active confirmed arrival sessions match the conversation, retains the incoming message for staff review, and suppresses the automated reply. This check does not serialize concurrent creation of bookings or arrival sessions; that race remains unresolved.
+
+Bulk campaigns have no booking context: recipient names are not copied from shared client profiles or manually stored on new campaign recipients, and {name} is rendered as “there”. Previously queued templated messages are rendered neutrally before their send lease is committed; already sent history is preserved.
+
+Blocked-contact listings use the phone and conversation identity; they do not assign the old shared client name to a conversation.
+
+### Verification SMS delivery
+
+`verification_challenges.py` holds only short-lived keyed verifiers in Redis and atomically throttles and consumes them. Challenges are bound to tenant, provider, mobile and purpose; Redis failures deny verification. Forwarded addresses are trusted only from CIDRs explicitly configured with `PHONE_VERIFICATION_TRUSTED_PROXIES`; `PHONE_VERIFICATION_SOURCE_LIMIT` sets the shared source limit. Configure trusted proxies correctly before release or customers behind one proxy will share that limit.
+
+`verified_phone_delivery.py` selects one enabled provider SMS account and uses the shared SMS quota reservation before direct transport. Codes never enter ordinary SMS conversations. A definite carrier rejection releases the quota reservation; confirmed carrier acceptance makes the record billable. Unknown delivery leaves the code usable and usage reserved for review. The SMS usage worker flags stale verification reservations for review rather than charging them automatically.
+
+Ordinary queued messages, manual retries, draft approvals, and bulk recipients use the same tenant-scoped quota protocol. The outbound worker also checks reservations for jobs created before the change and preserves existing usage instead of charging it twice. Bulk stops at a quota boundary. For a carrier attempt whose outcome may be unknown, ordinary and bulk jobs require review before resending. The signed-in platform billing diagnostics keep unknown, historical and rejected billing counts visible. See the platform billing module for the opt-in dispatch worker and disposable tests.
+
+Booking-confirmation enqueue respects its caller-owned transaction when `commit=False`; the SMS, reservation, notification log and booking commit or roll back together.
+
+### Mobile Message signed webhooks
+
+For Mobile Message, set the account's `mobilemessage_signing_secret` to the provider's Webhook Signing Secret to require `X-MM-Timestamp` and `X-MM-Signature` over the exact request body, with a five-minute clock tolerance. Signed mode never falls back to the legacy `webhook_secret` token. Existing accounts without this new setting continue to use their separately configured legacy shared token. Credentials remain encrypted and are never returned by the account API. Verify actual provider ingress and receipt processing in isolated staging; this change does not establish real provider delivery.
+
+### Guarded SMS arrival and stream delivery
+
+Positive arrival phrases such as “I'm here”, “I've arrived” and “I'm parked” use a short PostgreSQL guard to select confirmed bookings matching the conversation's tenant, client and provider within the configured arrival window (default 30 minutes before and 30 minutes after the booking time, measured from receipt). Exactly one candidate can be checked in automatically. Zero, multiple or unlinked candidates receive a neutral clarification and staff review without guessing a client. A missing guard or lock failure retains the inbound receipt for staff review. Migration k7b8c9d0e107 supplies the guard triggers; signed arrival links and voice signalling remain separate. Other late/reschedule concurrency remains unresolved.
+
+The guarded decision captures its non-voice arrival and appointment-workflow stream events through transactional_stream_events. Events are written to outbox_events in the same transaction as state changes; a root commit is rejected while capture is active, but nested savepoints remain supported. Message and assistant-alert bodies are referenced by tenant-scoped row ID rather than copied into outbox payloads. Event types and fields are allowlisted.
+
+Run `python -m app.worker arrival-stream` as a separate process. It claims only arrival.stream events using the existing outbox lease, backoff and attempt settings. The production compose contains the dedicated worker; the generic worker excludes this type and retains ownership of existing event types. During rolling upgrade, start the new worker and remove old generic workers that cannot recognize arrival.stream before enabling guarded arrivals. Verify actual deployment separately. Failed Redis publications retry, and stable outbox IDs support bounded per-process duplicate suppression. Alerts already acknowledged at dispatch are suppressed. An acknowledgement racing after that check can still precede a delayed workflow alert. Redis Pub/Sub does not acknowledge subscribers or replay missed messages. The workflow thread persists review messages and refreshes while open, but audible replay after disconnect is not guaranteed. Event IDs are remembered only during each connected broker process lifetime. Monitor worker health and dead letters; delivery is not exactly once.
+
+Verification: `python -m pytest -q tests/test_transactional_arrival_stream.py` and the guarded arrival PostgreSQL/Redis integration tests. Tests used disposable databases and simulated records; deployed workers and live delivery were not checked.
+
+
+Production compose gives Uvicorn and phone verification the same explicit
+`PHONE_VERIFICATION_TRUSTED_PROXIES` list (loopback only by default). Configure
+canonical CIDRs for every actual trusted proxy hop and ensure the upstream
+proxy sanitizes forwarded headers. Never configure a wildcard. With a missing
+or incorrect proxy list, the real client source and forwarded HTTPS scheme may
+not be reconstructed, so verification throttling can be shared and generated
+request-based URLs (including arrival call links) may have the wrong scheme.
+Verify the real topology, HTTPS links, OAuth callback and rate-limiting before
+release; `PUBLIC_BASE_URL` and `GOOGLE_CALENDAR_REDIRECT_URI` should be set to
+the intended public HTTPS values where supported.

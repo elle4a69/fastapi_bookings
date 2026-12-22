@@ -12,7 +12,7 @@ All SSE frames are formatted without tokens or customer PII.
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -84,6 +84,7 @@ class ArrivalEventBroker:
         self._redis_url = redis_url
         self._instance_id = uuid.uuid4().hex
         self._lock = threading.Lock()
+        self._seen_delivery_ids: OrderedDict[int, None] = OrderedDict()
         self._tenant_subscribers: dict[int, set[_SubscriberSlot]] = defaultdict(set)
         self._session_subscribers: dict[int, set[_SubscriberSlot]] = defaultdict(set)
         self._subscriber_stop_event: Optional[asyncio.Event] = None
@@ -201,6 +202,7 @@ class ArrivalEventBroker:
         target_id: int,
         event_type: str,
         data: dict[str, Any],
+        delivery_id: int | None = None,
     ) -> str:
         return json.dumps(
             {
@@ -209,10 +211,26 @@ class ArrivalEventBroker:
                 "target_id": int(target_id),
                 "event_type": str(event_type),
                 "data": dict(data),
+                "delivery_id": delivery_id,
             },
             separators=(",", ":"),
             default=str,
         )
+
+    def _mark_delivery_seen(self, delivery_id: int | None) -> bool:
+        """Return True for a recent duplicate; no durable replay guarantee."""
+        if delivery_id is None:
+            return False
+        if type(delivery_id) is not int or delivery_id <= 0:
+            raise ValueError("INVALID_DELIVERY_ID")
+        with self._lock:
+            if delivery_id in self._seen_delivery_ids:
+                self._seen_delivery_ids.move_to_end(delivery_id)
+                return True
+            self._seen_delivery_ids[delivery_id] = None
+            if len(self._seen_delivery_ids) > 10000:
+                self._seen_delivery_ids.popitem(last=False)
+            return False
 
     def handle_redis_message(self, raw_payload: Any) -> int:
         """Decode a Redis Pub/Sub payload and fan out to local queues if from another origin."""
@@ -245,6 +263,13 @@ class ArrivalEventBroker:
         ):
             return 0
 
+        if scope not in ("tenant", "session"):
+            return 0
+        try:
+            if self._mark_delivery_seen(envelope.get("delivery_id")):
+                return 0
+        except ValueError:
+            return 0
         if scope == "tenant":
             return self._publish_local_tenant(target_id, event_type, data)
         if scope == "session":
@@ -257,6 +282,7 @@ class ArrivalEventBroker:
         target_id: int,
         event_type: str,
         data: dict[str, Any],
+        delivery_id: int | None = None,
     ) -> bool:
         if os.getenv("PYTEST_CURRENT_TEST") and not self._redis_url:
             return False
@@ -272,7 +298,7 @@ class ArrivalEventBroker:
             )
             return False
 
-        payload = self.encode_redis_envelope(scope, target_id, event_type, data)
+        payload = self.encode_redis_envelope(scope, target_id, event_type, data, delivery_id)
         try:
             client = get_redis_client()
             client.publish(self._channel, payload)
@@ -290,7 +316,7 @@ class ArrivalEventBroker:
                     scope,
                     event_type,
                     self._channel,
-                    exc,
+                    type(exc).__name__,
                 )
             return False
 
@@ -300,6 +326,9 @@ class ArrivalEventBroker:
         event_type: str,
         data: dict[str, Any],
     ) -> int:
+        from .transactional_stream import capture_event
+        if capture_event("tenant", tenant_id, event_type, data):
+            return 0
         delivered = self._publish_local_tenant(tenant_id, event_type, data)
         self._publish_to_redis("tenant", tenant_id, event_type, data)
         return delivered
@@ -310,6 +339,9 @@ class ArrivalEventBroker:
         event_type: str,
         data: dict[str, Any],
     ) -> int:
+        from .transactional_stream import capture_event
+        if capture_event("session", arrival_session_id, event_type, data):
+            return 0
         delivered = self._publish_local_session(arrival_session_id, event_type, data)
         self._publish_to_redis("session", arrival_session_id, event_type, data)
         return delivered

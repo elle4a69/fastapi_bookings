@@ -28,7 +28,7 @@ services:
     container_name: fastapi_bookings_web
     restart: unless-stopped
     stop_grace_period: 30s
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7080", "--workers", "4", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7080", "--workers", "4", "--proxy-headers", "--forwarded-allow-ips", "${PHONE_VERIFICATION_TRUSTED_PROXIES:-127.0.0.1}"]
     ports:
       - "127.0.0.1:7080:7080"
     env_file:
@@ -42,6 +42,7 @@ services:
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
       - SECRET_KEY=${SECRET_KEY}
       - PUBLIC_API_KEY=${PUBLIC_API_KEY}
+      - PHONE_VERIFICATION_TRUSTED_PROXIES=${PHONE_VERIFICATION_TRUSTED_PROXIES:-127.0.0.1}
       - FRONTEND_ORIGINS=${FRONTEND_ORIGINS}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - OPENAI_EMBEDDING_MODEL=${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
@@ -108,6 +109,54 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+
+  # Arrival-stream delivery owns only the arrival.stream outbox type.
+  arrival-stream-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["python", "-m", "app.worker", "arrival-stream"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
+      - ASYNC_DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - SECRET_KEY=${SECRET_KEY}
+    networks:
+      - fastapi_bookings_internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Reconcile uncertain verification sends and dispatch explicitly enabled SMS billing.
+  sms-usage-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["python", "-m", "app.worker", "sms-usage"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
+      - ASYNC_DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fastapi_bookings}
+      - SECRET_KEY=${SECRET_KEY}
+      - SMS_USAGE_DISPATCH_ENABLED=${SMS_USAGE_DISPATCH_ENABLED:-false}
+    networks:
+      - fastapi_bookings_internal
+    depends_on:
+      postgres:
         condition: service_healthy
 
   # ----------------------------------------------------------------------------

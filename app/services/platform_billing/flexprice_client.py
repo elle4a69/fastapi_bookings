@@ -19,6 +19,15 @@ class FlexpriceOutageError(FlexpriceClientError):
     pass
 
 
+class FlexpriceUsageNotAccepted(FlexpriceClientError):
+    """Billing ingest did not provide a documented acceptance response."""
+
+    def __init__(self, code: str, *, definite_rejection: bool = False):
+        super().__init__(code)
+        self.code = code
+        self.definite_rejection = definite_rejection
+
+
 class FlexpriceClient:
     """Client for interacting with the Flexprice Billing API.
 
@@ -149,9 +158,24 @@ class FlexpriceClient:
         return self._request("GET", f"/subscriptions/{subscription_id}")
 
     def send_usage_events(self, events: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Dispatch a batch of metered usage events."""
-        payload = {"events": events}
-        return self._request("POST", "/events/batch", json_data=payload)
+        """Submit stable event IDs to the documented v1 bulk ingest endpoint."""
+        try:
+            with httpx.Client(
+                timeout=self.timeout, transport=self.transport,
+                headers={"x-api-key": self.api_key, "Accept": "application/json"},
+            ) as client:
+                response = client.post(f"{self.base_url}/events/bulk", json={"events": events})
+            if response.status_code != 202:
+                raise FlexpriceUsageNotAccepted(
+                    f"HTTP_{response.status_code}",
+                    definite_rejection=(response.status_code in {400, 401, 403, 404, 422}),
+                )
+            payload = response.json()
+        except (httpx.TransportError, ValueError):
+            raise FlexpriceUsageNotAccepted("RESPONSE_UNCONFIRMED") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("message"), str):
+            raise FlexpriceUsageNotAccepted("INVALID_ACCEPTANCE_RESPONSE")
+        return payload
 
 
 flexprice_client = FlexpriceClient()

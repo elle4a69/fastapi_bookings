@@ -318,6 +318,7 @@ class EntitlementGuardService:
                 UsageEventOutbox.tenant_id == tenant_id,
                 UsageEventOutbox.meter_key.in_(meter_keys),
                 UsageEventOutbox.occurred_at >= period_start,
+                UsageEventOutbox.delivery_state != "released",
             )
             if period_end:
                 query = query.filter(UsageEventOutbox.occurred_at <= period_end)
@@ -386,8 +387,10 @@ class EntitlementGuardService:
         quantity: int = 1,
         idempotency_key: Optional[str] = None,
         occurred_at: Optional[datetime] = None,
+        commit: bool = True,
     ) -> UsageEventOutbox:
         """Record metered consumption with idempotency deduplication."""
+        kwargs = {} if commit else {"commit": False}
         return UsageMeteringService.record_usage(
             db=db,
             tenant_id=tenant_id,
@@ -395,6 +398,7 @@ class EntitlementGuardService:
             quantity=quantity,
             idempotency_key=idempotency_key,
             occurred_at=occurred_at,
+            **kwargs,
         )
 
     # --- Platform Grant Management ---

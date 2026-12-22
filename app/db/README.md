@@ -124,3 +124,8 @@ async with async_session_scope() as session:
 # Run SQLite and PostgreSQL test suite
 .\.venv\Scripts\python.exe -m pytest tests/test_concurrency.py tests/test_track1_vector_audit.py -q
 ```
+
+
+## Google outbound staged delivery
+
+The versioned Google outbound capture installer is invoked by its migration and the fresh-PostgreSQL bootstrap. It creates PostgreSQL triggers and durable recovery state; SQLite does not install it.

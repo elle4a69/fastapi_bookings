@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .phone_verification import get_phone_verified_booking_client
 from ..deps import get_current_admin, get_current_tenant, get_db, get_public_tenant, DatabaseId
 from ...core.config import settings
 from ...core.state_machine import BookingStatus
@@ -26,7 +27,12 @@ from ...schemas.booking_form import (
     WidgetBookingRequest,
 )
 from ...schemas.booking import BookingResponse
-from ...services import scheduling_service
+from ...services import scheduling_service, slot_allocation_service
+from ...services.booking.itinerary_service import recalculate_provider_itinerary
+from ...services.calendar.google_calendar_service import run_booking_google_calendar_sync_in_background
+from ...services.outbox_service import create_outbox_event
+from ...services.scheduling_utils import resolve_effective_buffers
+from ...services.sms.arrival_event_broker import arrival_event_broker
 from ...services.booking_form_resolver import (
     BookingFormResolutionError,
     resolve_booking_form,
@@ -505,17 +511,14 @@ def widget_availability(
 def create_widget_booking(
     slug: str,
     payload: WidgetBookingRequest,
+    background_tasks: BackgroundTasks,
+    client: Client = Depends(get_phone_verified_booking_client),
     tenant: Tenant = Depends(get_public_tenant),
     db: Session = Depends(get_db),
 ):
     form = _public_form_or_404(db, tenant.id, slug)
-    client = db.query(Client).filter(
-        Client.id == payload.client_id,
-        Client.tenant_id == tenant.id,
-        Client.deleted_at.is_(None),
-    ).first()
-    if not client:
-        raise HTTPException(status_code=404, detail="Client not found")
+    if client.id != payload.client_id or client.tenant_id != tenant.id:
+        raise HTTPException(status_code=403, detail="Client identity does not match booking")
     if client.management_approval_required:
         raise HTTPException(status_code=403, detail="Client requires management approval before booking")
 
@@ -534,12 +537,37 @@ def create_widget_booking(
     )
     if not match:
         raise HTTPException(status_code=409, detail="Selected slot is no longer available")
+    if getattr(client, "_verified_booking_provider_id", None) != match["provider_id"]:
+        raise HTTPException(status_code=403, detail="Phone verification does not match the selected provider")
     context = resolved["resolved_context"]
+    if getattr(client, "_verified_booking_service_id", None) != context["service_id"]:
+        raise HTTPException(status_code=403, detail="Phone verification does not match the selected service")
+    # Serialize all booking writers for this provider, then evaluate the chosen
+    # slot again against committed state after any earlier writer completes.
+    provider = (
+        db.query(Provider)
+        .filter(Provider.id == match["provider_id"], Provider.tenant_id == tenant.id)
+        .with_for_update()
+        .first()
+    )
+    if not provider:
+        raise HTTPException(status_code=409, detail="Selected provider is no longer available")
+    db.expire_all()
+    locked_resolved = {**resolved, "resolved_context": {**context, "provider_id": provider.id}}
+    checked = _available_provider_slots(db, form, locked_resolved, start_time, end_time)
+    if not any(
+        slot["provider_id"] == provider.id
+        and datetime.fromisoformat(slot["start_time"]) == start_time
+        and datetime.fromisoformat(slot["end_time"]) == end_time
+        for slot in checked
+    ):
+        raise HTTPException(status_code=409, detail="Selected slot is no longer available")
     booking = Booking(
         tenant_id=tenant.id,
         client_id=client.id,
+        client_name=payload.client_name,
         service_id=context["service_id"],
-        provider_id=match["provider_id"],
+        provider_id=provider.id,
         location_id=context["location_id"],
         start_time=start_time,
         end_time=end_time,
@@ -549,7 +577,24 @@ def create_widget_booking(
     db.add(booking)
     try:
         db.flush()
+        before, after = resolve_effective_buffers(booking.service, booking.service_mode)
+        slot_allocation_service.create_allocations_for_booking(
+            db, booking=booking, buffer_before=before, buffer_after=after,
+        )
+        db.flush()
         scheduling_service.allocate_resources(db, booking=booking, commit=False)
+        create_outbox_event(
+            db, "booking.created", {
+                "id": booking.id,
+                "client_id": booking.client_id,
+                "provider_id": booking.provider_id,
+                "service_id": booking.service_id,
+                "start_time": booking.start_time.isoformat(),
+                "end_time": booking.end_time.isoformat(),
+                "status": booking.status,
+            }, tenant_id=tenant.id,
+        )
+        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
         db.commit()
     except HTTPException as exc:
         db.rollback()
@@ -561,6 +606,10 @@ def create_widget_booking(
         db.rollback()
         raise exc
     db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(
+        tenant.id, "calendar_refresh", {"booking_id": booking.id},
+    )
+    background_tasks.add_task(run_booking_google_calendar_sync_in_background, booking.id, tenant.id, "upsert")
     return {"ok": True, "data": booking}
 
 

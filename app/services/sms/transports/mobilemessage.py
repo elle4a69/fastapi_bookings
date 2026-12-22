@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -50,6 +52,22 @@ class MobileMessageAdapter(SmsTransportAdapter):
     async def verify_webhook(self, request: Request, account: SmsAccount) -> None:
         """Verify MobileMessage webhook shared secret using constant-time comparison."""
         creds = account.credentials or {}
+        signing_secret = str(creds.get("mobilemessage_signing_secret") or "").strip()
+        if signing_secret:
+            # Mobile Message signs the exact request bytes, not re-encoded JSON.
+            # Signed mode is exclusive: legacy shared-token headers never bypass it.
+            timestamp = request.headers.get("X-MM-Timestamp", "")
+            signature = request.headers.get("X-MM-Signature", "")
+            if (not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) > 12
+                    or not re.fullmatch(r"[0-9a-f]{64}", signature)
+                    or abs(time.time() - int(timestamp)) > 300):
+                raise HTTPException(status_code=403, detail="Invalid webhook signature.")
+            raw = await request.body()
+            expected = hmac.new(signing_secret.encode("utf-8"),
+                timestamp.encode("ascii") + b"." + raw, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected, signature):
+                raise HTTPException(status_code=403, detail="Invalid webhook signature.")
+            return
         expected_secret = str(creds.get("webhook_secret") or "").strip()
         if not expected_secret:
             logger.warning("MobileMessage webhook rejected: webhook_secret not configured for account_id=%s", account.id)

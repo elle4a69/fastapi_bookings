@@ -173,7 +173,7 @@ def stable_retry_jitter(idempotency_key: str, retry_number: int) -> float:
     return value / ((1 << 64) - 1)
 
 
-def _claim_statement(now: datetime):
+def _claim_statement(now: datetime, *, only_type: str | None = None):
     eligible = or_(
         and_(
             OutboxEvent.status.in_(OUTBOX_PENDING_STATUSES),
@@ -186,6 +186,10 @@ def _claim_statement(now: datetime):
             OutboxEvent.attempt_count < OutboxEvent.max_attempts,
         ),
     )
+    if only_type is not None:
+        eligible = and_(eligible, OutboxEvent.type == only_type)
+    else:
+        eligible = and_(eligible, OutboxEvent.type != "arrival.stream")
     return (
         select(OutboxEvent)
         .where(eligible)
@@ -210,6 +214,7 @@ def claim_next_outbox_event(
     *,
     worker_id: str,
     now: datetime,
+    only_type: str | None = None,
 ) -> OutboxClaim | None:
     """Atomically claim one due event using PostgreSQL row locking.
 
@@ -229,6 +234,10 @@ def claim_next_outbox_event(
             OutboxEvent.attempt_count >= OutboxEvent.max_attempts,
         ),
     )
+    if only_type is not None:
+        exhausted = and_(exhausted, OutboxEvent.type == only_type)
+    else:
+        exhausted = and_(exhausted, OutboxEvent.type != "arrival.stream")
     db.query(OutboxEvent).filter(exhausted).update(
         {
             OutboxEvent.status: OUTBOX_STATUS_DEAD_LETTER,
@@ -245,7 +254,7 @@ def claim_next_outbox_event(
     )
     db.commit()
 
-    event = db.execute(_claim_statement(now)).scalars().first()
+    event = db.execute(_claim_statement(now, only_type=only_type)).scalars().first()
     if event is None:
         db.rollback()
         return None
@@ -294,6 +303,16 @@ def _owned_update(db: Session, event: OutboxClaim, values: dict) -> bool:
 
 
 async def _dispatch_claimed_event(db: Session, event: OutboxClaim, payload: dict):
+    if event.type == "arrival.stream":
+        if event.tenant_id is None:
+            raise PermanentOutboxError("STREAM_TENANT_CONTEXT_MISSING")
+        from .sms.transactional_stream import strict_dispatch
+        from .sms.arrival_event_broker import arrival_event_broker
+        try:
+            strict_dispatch(db, event.tenant_id, payload, arrival_event_broker, event.id)
+        except ValueError:
+            raise PermanentOutboxError(ERROR_PAYLOAD_INVALID) from None
+        return None
     if event.type in WEBHOOK_EVENT_TYPES:
         if event.tenant_id is None:
             raise PermanentOutboxError("WEBHOOK_TENANT_CONTEXT_MISSING")
@@ -469,6 +488,21 @@ async def start_outbox_worker(stop_event: asyncio.Event | None = None):
         await _wait_for_next_poll(stop_event)
 
 
+async def start_arrival_stream_outbox_worker(stop_event: asyncio.Event | None = None):
+    """Dispatch only arrival stream events, preserving other queues' ownership."""
+    stop_event = stop_event or asyncio.Event()
+    worker_id = f"arrival-stream:{uuid.uuid4()}"
+    logger.info("arrival_stream_worker_started")
+    while not stop_event.is_set():
+        try:
+            await process_pending_outbox_events(worker_id=worker_id, stop_event=stop_event, only_type="arrival.stream")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error("arrival_stream_poll_failed")
+        await _wait_for_next_poll(stop_event)
+
+
 async def start_sms_outbox_worker(stop_event: asyncio.Event | None = None):
     """Run the existing SMS queue as its own explicitly selected process role."""
     stop_event = stop_event or asyncio.Event()
@@ -493,6 +527,7 @@ async def process_pending_outbox_events(
     clock: Callable[[], datetime] = _utcnow,
     jitter: Callable[[], float] | None = None,
     stop_event: asyncio.Event | None = None,
+    only_type: str | None = None,
 ):
     """Claim and dispatch a bounded number of events without sharing ownership.
 
@@ -509,7 +544,7 @@ async def process_pending_outbox_events(
         for _ in range(settings.OUTBOX_BATCH_SIZE):
             if stop_event is not None and stop_event.is_set():
                 break
-            event = claim_next_outbox_event(db, worker_id=owner, now=clock())
+            event = claim_next_outbox_event(db, worker_id=owner, now=clock(), only_type=only_type)
             if event is None:
                 break
             try:

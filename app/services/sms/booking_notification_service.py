@@ -411,7 +411,7 @@ def _build_template_variables(
         now_utc=now_utc,
     )
     return {
-        "name": (client.name or "there").strip() or "there",
+        "name": (booking.client_name or "").strip() or "name not recorded",
         "service": (service_obj.name if service_obj else "your appointment"),
         "provider": (provider_obj.name if provider_obj else "our team"),
         **time_tokens,
@@ -547,6 +547,7 @@ def enqueue_booking_confirmation_sms(
             author_type="system",
             status="queued",
             client_request_id=dedupe_key,
+            commit_metering=False,
             ai_metadata={
                 "notification_type": "booking_confirmation",
                 "booking_id": booking.id,

@@ -6,12 +6,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ClientOtpSendRequest(BaseModel):
-    phone_or_email: str = Field(..., description="Client phone number or email address for OTP delivery")
+    phone_or_email: str = Field(..., min_length=8, max_length=40, description="Australian mobile number")
+    provider_id: int = Field(..., gt=0)
 
 
 class ClientOtpVerifyRequest(BaseModel):
     phone_or_email: str = Field(..., description="Client phone number or email address")
-    code: str = Field(..., min_length=4, max_length=10, description="6-digit verification code")
+    code: str = Field(..., min_length=6, max_length=6, description="6-digit verification code")
+    provider_id: int = Field(..., gt=0)
+    challenge_id: str = Field(..., min_length=16, max_length=128)
 
 
 class ClientProfile(BaseModel):
@@ -39,6 +42,7 @@ class ClientPortalAuthResponse(BaseModel):
 
 
 class ClientBookingItem(BaseModel):
+    client_name: Optional[str] = None
     id: int
     tenant_id: int
     client_id: int

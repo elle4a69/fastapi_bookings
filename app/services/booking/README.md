@@ -151,3 +151,25 @@ Run full operational window, Batch B1 availability/calendar, and routing regress
 ```bash
 .\.venv\Scripts\python.exe -m pytest tests/test_batch_b1_availability_calendar_p0.py tests/test_scheduling_constraints.py tests/test_scheduling_edge_cases.py tests/test_scheduling_intervals.py tests/test_multi_location_availability.py tests/test_booking_policies_remediation.py tests/test_slot_allocation_repair.py tests/test_appointment_workflow.py tests/test_dynamic_itinerary_phase4.py tests/test_operational_window_phase3.py tests/test_travel_service_phase2.py -v
 ```
+
+
+## Booking and reply safety (remediation)
+
+Widget creation serializes the selected provider, rechecks availability, and records slot/resource allocations and a booking event transactionally. Portal rescheduling and cancellation synchronize allocations and events with the application calendar; optional Google synchronization runs in the background. Other booking paths and shared-resource concurrency require independent verification.
+
+When a client reply matches multiple active appointment cases, automatic action pauses and each case is escalated to staff review. Candidate cases are rechecked after asynchronous classification before automation acts.
+
+SMS conversational booking matches tenant client identities using normalized sender phone numbers. Equivalent formats reuse the same client. Duplicate, inactive, missing-phone or mismatched conversation/proposal links require staff review; no shared client name is created. Booking names remain on each booking. The tenant-wide phone scan needs performance testing on large datasets.
+
+### SMS reply post-model state checks
+
+Late and reschedule SMS replies use the per-client PostgreSQL transaction guard for short decision phases. Model calls occur outside the guard; after each call the workflow reacquires it and reloads the conversation, case, booking, options and takeover state. A reply naming another appointment or person, multiple plausible bookings or an unclear choice among several offered times is routed for staff review. For this free-text workflow, another active booking for the same client and provider on either relevant local calendar day is considered potentially ambiguous, even when hours apart; cancelled bookings, other providers and distant dates do not create that ambiguity. The inbound message remains recorded.
+
+A successful move and a staff-visible pending-confirmation notice commit together before confirmation drafting. Queueing the confirmation and its SMS quota reservation updates the notice to say the message is queued. Staff must check and dismiss that notice after every queued reschedule, including successful sends; this conservative manual step remains until delivery-aware automatic closure is implemented and verified. A failed or interrupted follow-up leaves staff a durable notice. Staff takeover or changed options suppress a stale draft. The event worker is required for notification delivery; these guarantees do not imply provider delivery or replay to disconnected staff.
+
+
+### Guarded SMS arrival decisions
+
+Affirmative SMS arrival phrases are evaluated in a short PostgreSQL transaction against confirmed bookings in the existing configured arrival window, scoped to the sender's client, tenant and provider. Per-client transaction guards and eligibility-write triggers serialize the arrival decision against booking, session, workflow, conversation and identity changes. The inbound message is committed first. A single match uses the canonical arrival transition; no match or multiple matches queues a neutral clarification and staff alert without choosing a booking. An unlinked sender is asked for the appointment time without creating or linking a client. Signed arrival links remain booking-bound. Guard failure or unsupported database routes the retained message for staff review; it does not establish availability of automatic check-in on SQLite.
+
+The guard also protects the bounded late/reschedule reply phases described above. PostgreSQL statement, lock and idle transaction timeouts reduce some stalls but do not establish a total transaction deadline. Event delivery requires the dedicated stream worker. See `tests/test_sms_arrival_policy.py` and the isolated PostgreSQL webhook/concurrency probe for coverage; a representative production migration, voice call and workload checks remain outstanding.

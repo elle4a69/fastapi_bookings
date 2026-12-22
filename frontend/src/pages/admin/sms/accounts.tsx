@@ -69,6 +69,7 @@ export default function SmsAccountsTab() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [mobileSigningSecret, setMobileSigningSecret] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [simNumber, setSimNumber] = useState("");
 
@@ -116,6 +117,7 @@ export default function SmsAccountsTab() {
     setUsername("");
     setPassword("");
     setWebhookSecret("");
+    setMobileSigningSecret("");
     setBaseUrl("");
     setSimNumber("");
     setDialogOpen(true);
@@ -146,6 +148,7 @@ export default function SmsAccountsTab() {
     setUsername("");
     setPassword("");
     setWebhookSecret("");
+    setMobileSigningSecret("");
     setBaseUrl("");
     setSimNumber("");
     setDialogOpen(true);
@@ -161,6 +164,7 @@ export default function SmsAccountsTab() {
     if (username) credentials.username = username;
     if (password) credentials.password = password;
     if (webhookSecret) credentials.webhook_secret = webhookSecret;
+    if (transportType === "mobilemessage" && mobileSigningSecret) credentials.mobilemessage_signing_secret = mobileSigningSecret;
     if (transportType === "android_gateway") {
       if (baseUrl.trim()) credentials.base_url = baseUrl.trim();
       if (simNumber.trim()) {
@@ -401,6 +405,13 @@ export default function SmsAccountsTab() {
                   <Label>Webhook Auth Token / Secret</Label>
                   <Input type="password" placeholder="shared-secret" value={webhookSecret} onChange={e => setWebhookSecret(e.target.value)} />
                 </div>
+                {transportType === "mobilemessage" && (
+                  <div className="space-y-1">
+                    <Label>Mobile Message Webhook Signing Secret</Label>
+                    <Input type="password" placeholder="Signing secret from Mobile Message" value={mobileSigningSecret} onChange={e => setMobileSigningSecret(e.target.value)} />
+                    <p className="text-muted-foreground text-[10px] leading-tight">When set, signed Mobile Message webhooks are required. Leave blank to keep the current setting.</p>
+                  </div>
+                )}
               </Card>
             )}
 

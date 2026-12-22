@@ -184,3 +184,36 @@ All migrations must implement both `upgrade()` and `downgrade()` functions. When
 # Verify parity between PostgreSQL ports
 .\.venv\Scripts\python.exe scripts/verify_db_parity.py
 ```
+
+Revision `i5f6a7b8c905` adds a PostgreSQL tenant-scoped partial unique index on normalized active Australian mobile numbers. It deliberately fails when legacy duplicates exist; staff must review conflicts before retrying. It leaves existing records and non-Australian numbers unchanged. SQLite migrations skip the index and verified phone onboarding remains unavailable there.
+
+
+Fresh database bootstrap: `alembic upgrade head` builds ORM tables and also runs the
+`i5f6a7b8c905` SQL-only phone-identity migration before stamping head. This creates
+the PostgreSQL normalization function and uniqueness index; SQLite intentionally
+does not enable verified onboarding. Future migration-only database objects need
+a corresponding bootstrap step or a metadata declaration. Existing databases
+continue through the normal migration chain.
+
+Fresh PostgreSQL bootstrap installs the `vector` extension before ORM tables are
+created, then runs revision `j1k2m3n4p5q6` to create the HNSW index. The database
+role must have permission to install the extension; a failure rolls back bootstrap.
+
+
+## Google outbound staged delivery
+
+Google outbound capture revision j6a7b8c9d006 installs PostgreSQL-only triggers and recovery state; fresh bootstrap invokes it explicitly. Conflicting legacy links stop migration rather than being merged.
+
+Fresh PostgreSQL bootstrap also runs `k7b8c9d0e107` after the calendar
+capture migration so its SMS arrival association guard functions and triggers
+are installed before the database is stamped at head.
+
+Revision `m8c9d0e1f208` adds trusted SMS usage provenance and fenced billing claim columns/index. Fresh bootstrap obtains these from the ORM metadata. Existing usage rows remain unlabelled for operator reconciliation. Downgrade refuses to discard the provenance once new SMS usage exists.
+
+
+Revision `n9d0e1f2a319` repairs the curated-memory HNSW index on older
+metadata-bootstrapped PostgreSQL databases. It preserves an existing valid
+equivalent index, refuses an invalid/conflicting same-name object, and does not
+drop indexes on downgrade. The transactional index build uses a five-second
+lock-acquisition timeout but may block writes while building; assess table size,
+permissions and a suitable maintenance window before rollout. SQLite skips it.

@@ -45,6 +45,7 @@ interface BookingItem {
   provider: string;
   providerId: number;
   client: string;
+  clientName: string | null;
   clientId: number;
   clientEmail: string;
   clientPhone: string;
@@ -95,6 +96,9 @@ export default function BookingsAdminPage() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [selectedBooking, setSelectedBooking] = useState<BookingItem | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [bookingName, setBookingName] = useState("");
+
+  useEffect(() => { setBookingName(selectedBooking?.clientName || ""); }, [selectedBooking]);
 
   useEffect(() => {
     loadData();
@@ -122,7 +126,8 @@ export default function BookingsAdminPage() {
           serviceId: b.service_id,
           provider: b.provider?.name || "Unassigned",
           providerId: b.provider_id,
-          client: b.client?.name || "Client",
+          client: b.client_name || "Name not recorded",
+          clientName: b.client_name ?? null,
           clientId: b.client_id,
           clientEmail: b.client?.email || "",
           clientPhone: b.client?.phone || "",
@@ -639,6 +644,18 @@ export default function BookingsAdminPage() {
                         <div className="font-bold text-sm truncate">{selectedBooking.client}</div>
                         <div className="text-xs text-muted-foreground">ID #{selectedBooking.clientId}</div>
                       </div>
+                    </div>
+                    <div className="space-y-2">
+                      <label htmlFor="booking-name" className="text-xs font-medium">Name for this booking</label>
+                      <Input id="booking-name" maxLength={200} value={bookingName} onChange={e => setBookingName(e.target.value)} />
+                      <Button size="sm" variant="outline" onClick={async () => {
+                        try {
+                          await apiClient.put(`/api/bookings/${selectedBooking.id}`, { client_name: bookingName.trim() || null });
+                          toast.success("Booking name updated");
+                          setDialogOpen(false);
+                          loadData();
+                        } catch (err: any) { toast.error(err.message || "Failed to update booking name."); }
+                      }}>Save booking name</Button>
                     </div>
                     <Separator />
                     {selectedBooking.clientEmail && (

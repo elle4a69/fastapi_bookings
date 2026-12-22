@@ -36,6 +36,7 @@ from app.services.sms.arrival_service import (
     create_arrival_session,
     handle_inbound_sms_arrival_tunnel,
     process_arrival_lifecycle_tick,
+    SmsArrivalDecisionUnavailable,
 )
 from app.services.sms.operational_settings_service import (
     get_or_create_operational_settings,
@@ -396,32 +397,26 @@ def test_in_room_collision_deferral_busy_wait_and_close_promotion(
     assert sl1.revoked_at is not None
 
 
-def test_inbound_sms_arrival_tunnel_checks_in_and_mirrors(db_session, port2b_fixture):
+def test_inbound_sms_arrival_tunnel_fails_closed_without_postgres_guard(db_session, port2b_fixture):
     conv1 = port2b_fixture["conv1"]
     inv1 = port2b_fixture["inv1"]
 
-    result = handle_inbound_sms_arrival_tunnel(
-        db_session,
-        conversation=conv1,
-        inbound_body="Hey I have arrived outside!",
-        now=port2b_fixture["now"],
-    )
-    assert result is not None
-    assert result["checked_in"] is True
-    assert result["mirrored"] is True
+    with pytest.raises(SmsArrivalDecisionUnavailable):
+        handle_inbound_sms_arrival_tunnel(
+            db_session, conversation=conv1,
+            inbound_body="Hey I have arrived outside!", now=port2b_fixture["now"],
+        )
 
     db_session.refresh(inv1.session)
-    assert inv1.session.arrived_at is not None
-    assert inv1.session.status == "arrived"
+    assert inv1.session.arrived_at is None
+    assert inv1.session.status == "invited"
 
     msgs = (
         db_session.query(SmsArrivalMessage)
         .filter(SmsArrivalMessage.arrival_session_id == inv1.session.id)
         .all()
     )
-    assert len(msgs) == 1
-    assert msgs[0].sender_type == "customer"
-    assert "arrived" in msgs[0].body
+    assert len(msgs) == 0
 
 
 def test_stateful_webrtc_call_wake_sms_and_ringing_timeout(

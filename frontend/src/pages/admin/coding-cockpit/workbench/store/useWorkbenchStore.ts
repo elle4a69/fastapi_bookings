@@ -1187,7 +1187,7 @@ export function useWorkbenchStore() {
           ])
         })
         .then(([projectsData, threadsData, boundariesData, telemetryData]) => {
-          const mappedThreads: Thread[] = Array.isArray(threadsData) ? threadsData.map(t => {
+          const mappedThreads: Thread[] = Array.isArray(threadsData) ? threadsData.map((t): Thread => {
             const existing = state.threads.find(et => et.id === t.id)
             return {
               id: t.id,

@@ -101,6 +101,27 @@ class Client(ClientInDBBase):
     pass
 
 
+class PublicSelfProfile(BaseModel):
+    id: int
+    tenant_id: int
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    address_line1: Optional[str] = None
+    address_line2: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    postcode: Optional[str] = None
+    country: Optional[str] = None
+    timezone: Optional[str] = None
+    accepts_marketing: bool = False
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PublicSelfProfileResponse(BaseModel):
+    ok: bool
+    data: PublicSelfProfile
+
+
 class ClientAuthResponse(BaseModel):
     ok: bool
     data: dict
@@ -117,7 +138,13 @@ class ClientResponse(BaseModel):
     data: Client
 
 
-class ClientIdentifyData(Client):
+class ClientIdentifyInput(BaseModel):
+    phone: Optional[str] = None
+    email: Optional[str] = None
+
+
+class ClientIdentifyData(BaseModel):
+    id: int
     created: bool
 
 

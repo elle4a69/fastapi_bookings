@@ -1,4 +1,4 @@
-"""Google Calendar OAuth 2-way sync router for FastAPI Bookings.
+"""Google Calendar OAuth and outbound booking-mirror router for FastAPI Bookings.
 
 Exposes tenant-scoped admin integration endpoints under
 ``/api/admin/integrations/google-calendar/*`` and the signed-state OAuth2
@@ -13,18 +13,18 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from ..deps import get_current_admin, get_current_tenant, get_db
+from ...core.config import settings
 from ...models.google_calendar import (
-    GoogleCalendarBusyBlock,
     GoogleCalendarConnection,
 )
 from ...models.provider import Provider
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...schemas.google_calendar import (
-    GoogleCalendarBusyBlockItem,
     GoogleCalendarBusyBlocksResponse,
     GoogleCalendarConnectData,
     GoogleCalendarConnectRequest,
@@ -42,7 +42,6 @@ from ...schemas.google_calendar import (
     GoogleCalendarSyncNowResponse,
 )
 from ...services.calendar.google_calendar_service import (
-    GCAL_BUSY_SUMMARY,
     GoogleCalendarConfigError,
     GoogleCalendarStateError,
     GoogleCalendarSyncError,
@@ -51,7 +50,6 @@ from ...services.calendar.google_calendar_service import (
     exchange_code_for_connection,
     is_google_calendar_configured,
     list_google_calendars,
-    pull_google_calendar_busy_blocks,
     resolve_redirect_uri,
     validate_return_origin,
     verify_oauth_state,
@@ -121,6 +119,28 @@ def get_google_calendar_status(
     """Return Google Calendar OAuth configuration and connection status for the active tenant."""
     configured = is_google_calendar_configured()
     conn = _get_tenant_connection(db, tenant.id, provider_id=provider_id)
+    outbound_state = "paused"
+    pending_count = error_count = unresolved_count = 0
+    oldest_pending = None
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        outbound_state = "unavailable"
+    elif not inspect(bind).has_table("google_calendar_sync_queue"):
+        outbound_state = "unavailable"
+    else:
+        if settings.GOOGLE_CALENDAR_OUTBOUND_DURABLE_ENABLED:
+            healthy = db.execute(text("""SELECT coalesce((SELECT last_heartbeat_at > clock_timestamp()-interval '60 seconds'
+                            FROM google_calendar_sync_maintenance WHERE name='worker_heartbeat'),false)""")).scalar_one()
+            outbound_state = "enabled" if healthy else "unavailable"
+        counts = db.execute(text("""SELECT count(*) FILTER (WHERE completed_generation < generation OR recheck_requested),
+                                      count(*) FILTER (WHERE error_code IS NOT NULL),
+                                      min(pending_since) FILTER (WHERE completed_generation < generation OR recheck_requested)
+                               FROM google_calendar_sync_queue WHERE tenant_id=:tenant_id"""),
+                            {"tenant_id": tenant.id}).one()
+        pending_count, error_count, oldest_pending = counts
+        unresolved_count = db.execute(text("""SELECT count(*) FROM google_calendar_sync_tombstones t
+                  LEFT JOIN google_calendar_connections c ON c.id=t.connection_id AND c.tenant_id=t.tenant_id
+                  WHERE t.tenant_id=:tenant_id AND c.id IS NULL"""), {"tenant_id": tenant.id}).scalar_one()
     if conn is None:
         return GoogleCalendarStatusResponse(
             ok=True,
@@ -129,24 +149,26 @@ def get_google_calendar_status(
                 connected=False,
                 connection=None,
                 busy_block_count=0,
+                outbound_state=outbound_state,
+                outbound_pending_count=pending_count,
+                outbound_error_count=error_count,
+                outbound_oldest_pending_at=oldest_pending,
+                outbound_unresolved_count=unresolved_count,
             ),
         )
 
-    busy_count = (
-        db.query(GoogleCalendarBusyBlock)
-        .filter(
-            GoogleCalendarBusyBlock.tenant_id == tenant.id,
-            GoogleCalendarBusyBlock.connection_id == conn.id,
-        )
-        .count()
-    )
     return GoogleCalendarStatusResponse(
         ok=True,
         data=GoogleCalendarStatusData(
             configured=configured,
             connected=True,
             connection=GoogleCalendarConnectionMeta.model_validate(conn),
-            busy_block_count=busy_count,
+            busy_block_count=0,
+            outbound_state=outbound_state,
+            outbound_pending_count=pending_count,
+            outbound_error_count=error_count,
+            outbound_oldest_pending_at=oldest_pending,
+            outbound_unresolved_count=unresolved_count,
         ),
     )
 
@@ -389,10 +411,8 @@ def update_google_calendar_settings(
         new_cal_id = payload.calendar_id.strip()
         if new_cal_id != conn.calendar_id:
             conn.calendar_id = new_cal_id
+            # Retain historically imported rows; they never constrain availability.
             conn.sync_token = None
-            db.query(GoogleCalendarBusyBlock).filter(
-                GoogleCalendarBusyBlock.connection_id == conn.id
-            ).delete(synchronize_session=False)
 
     if payload.sync_enabled is not None:
         conn.sync_enabled = payload.sync_enabled
@@ -417,38 +437,10 @@ def trigger_google_calendar_sync_now(
     tenant: Tenant = Depends(get_current_tenant),
     current_user: User = Depends(get_current_admin),
 ) -> GoogleCalendarSyncNowResponse:
-    """Trigger an immediate inbound pull of Google Calendar busy blocks."""
-    if not is_google_calendar_configured():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Google Calendar OAuth is not configured on this server.",
-        )
-
-    conn = _get_tenant_connection(db, tenant.id, provider_id=provider_id)
-    if conn is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Google Calendar is not connected for this tenant.",
-        )
-
-    try:
-        result = pull_google_calendar_busy_blocks(db, conn)
-    except GoogleCalendarSyncError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from None
-
-    db.refresh(conn)
-    return GoogleCalendarSyncNowResponse(
-        ok=True,
-        data=GoogleCalendarSyncNowData(
-            pulled=result["pulled"],
-            deleted=result["deleted"],
-            full_resync=result["full_resync"],
-            last_synced_at=conn.last_synced_at,
-            skipped_locked=result.get("skipped_locked", False),
-        ),
+    """Retired inbound action: never contacts Google or changes app availability."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Google Calendar availability import is no longer supported.",
     )
 
 
@@ -489,54 +481,5 @@ def get_google_calendar_busy_blocks(
     tenant: Tenant = Depends(get_current_tenant),
     current_user: User = Depends(get_current_admin),
 ) -> GoogleCalendarBusyBlocksResponse:
-    """Return active inbound Google Calendar busy blocks for the tenant's admin calendar."""
-    query = (
-        db.query(GoogleCalendarBusyBlock)
-        .join(
-            GoogleCalendarConnection,
-            GoogleCalendarBusyBlock.connection_id == GoogleCalendarConnection.id,
-        )
-        .filter(
-            GoogleCalendarBusyBlock.tenant_id == tenant.id,
-            GoogleCalendarConnection.tenant_id == tenant.id,
-            GoogleCalendarConnection.sync_enabled.is_(True),
-        )
-    )
-
-    if provider_id is not None:
-        query = query.filter(
-            (GoogleCalendarBusyBlock.provider_id == provider_id)
-            | (GoogleCalendarBusyBlock.provider_id.is_(None))
-        )
-
-    if start is not None:
-        start_utc = (
-            start.replace(tzinfo=timezone.utc)
-            if start.tzinfo is None
-            else start.astimezone(timezone.utc)
-        )
-        query = query.filter(GoogleCalendarBusyBlock.end_time > start_utc)
-
-    if end is not None:
-        end_utc = (
-            end.replace(tzinfo=timezone.utc)
-            if end.tzinfo is None
-            else end.astimezone(timezone.utc)
-        )
-        query = query.filter(GoogleCalendarBusyBlock.start_time < end_utc)
-
-    rows = query.order_by(GoogleCalendarBusyBlock.start_time.asc()).all()
-    items = [
-        GoogleCalendarBusyBlockItem(
-            id=row.id,
-            connection_id=row.connection_id,
-            provider_id=row.provider_id,
-            google_event_id=row.google_event_id,
-            summary=row.summary or GCAL_BUSY_SUMMARY,
-            start_time=row.start_time,
-            end_time=row.end_time,
-            is_all_day=bool(row.is_all_day),
-        )
-        for row in rows
-    ]
-    return GoogleCalendarBusyBlocksResponse(ok=True, data=items)
+    """Legacy overlay contract: Google never contributes app busy times."""
+    return GoogleCalendarBusyBlocksResponse(ok=True, data=[])

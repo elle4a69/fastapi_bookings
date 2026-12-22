@@ -1,22 +1,14 @@
-"""Per-tenant Google Calendar OAuth 2-way sync service.
+"""Google Calendar authentication and outbound booking-mirror support.
 
-Provides:
-- Signed HMAC-SHA256 OAuth state tokens with allowlisted multi-tenant return_origin
-- OAuth2 authorization URL generation, code exchange, and refresh-token rotation
-- Outbound booking push (create / update / reschedule / cancel / no_show) with
-  FastAPI BackgroundTasks helper and fail-safe booking-commit isolation
-- Inbound incremental syncToken pull with 410 Gone full-resync recovery,
-  echo-loop suppression (fb_booking_id), transparent/cancelled filtering,
-  zero-PII fixed summary ("Google Calendar Busy"), UTC storage, and atomic
-  per-connection multi-worker sync leases
-- Periodic 5-minute background worker loop for active connections
+The application calendar is authoritative. Google events and free/busy
+data never become application availability constraints.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -26,21 +18,17 @@ import secrets
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode, urlparse
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from ...core.config import settings
 from ...db.database import SessionLocal
 from ...models.booking import Booking
 from ...models.google_calendar import (
-    GoogleCalendarBusyBlock,
     GoogleCalendarConnection,
     GoogleCalendarEventLink,
 )
-from ...models.tenant import Tenant
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +40,12 @@ GOOGLE_CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 
 GOOGLE_CALENDAR_SCOPES = (
     "https://www.googleapis.com/auth/calendar.events "
-    "https://www.googleapis.com/auth/calendar.readonly "
+    "https://www.googleapis.com/auth/calendar.calendarlist.readonly "
     "openid email"
 )
 
 GCAL_BUSY_SUMMARY = "Google Calendar Busy"
 GCAL_HTTP_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
-GCAL_SYNC_LEASE_SECONDS = 120
 
 _DNS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 
@@ -317,7 +304,7 @@ def exchange_code_for_connection(
     redirect_uri: str,
     http_client: Optional[httpx.Client] = None,
 ) -> GoogleCalendarConnection:
-    """Exchange OAuth authorization code, persist encrypted connection, and run initial pull."""
+    """Exchange OAuth authorization code and persist the encrypted connection."""
     client_id, client_secret = _require_configured()
     state_payload = verify_oauth_state(state)
     tenant_id = int(state_payload["tenant_id"])
@@ -406,18 +393,7 @@ def exchange_code_for_connection(
     db.commit()
     db.refresh(conn)
 
-    # Run initial pull; capture sync errors on conn without discarding the saved connection
-    try:
-        pull_google_calendar_busy_blocks(db, conn, http_client=http_client)
-    except GoogleCalendarSyncError as exc:
-        logger.warning(
-            "Initial Google Calendar pull failed for tenant_id=%s connection_id=%s: %s",
-            conn.tenant_id,
-            conn.id,
-            exc,
-        )
-
-    db.refresh(conn)
+    # Google is outbound-only; connecting never imports events or availability.
     return conn
 
 
@@ -542,509 +518,34 @@ def list_google_calendars(
 
 
 def sync_booking_to_google_calendar(
-    db: Session,
-    booking: Booking,
-    *,
-    action: str = "upsert",
+    db: Session, booking: Booking, *, action: str = "upsert",
     http_client: Optional[httpx.Client] = None,
 ) -> None:
-    """Push a booking create/update/reschedule/cancel/no_show to matching Google Calendars."""
-    if not is_google_calendar_configured():
-        return
-
-    connections = (
-        db.query(GoogleCalendarConnection)
-        .filter(
-            GoogleCalendarConnection.tenant_id == booking.tenant_id,
-            GoogleCalendarConnection.sync_enabled.is_(True),
-            sa.or_(
-                GoogleCalendarConnection.provider_id == booking.provider_id,
-                GoogleCalendarConnection.provider_id.is_(None),
-            ),
-        )
-        .all()
-    )
-    if not connections:
-        return
-
-    client, should_close = _get_client(http_client)
-    try:
-        for conn in connections:
-            try:
-                _sync_booking_for_connection(
-                    db=db,
-                    conn=conn,
-                    booking=booking,
-                    action=action,
-                    client=client,
-                )
-            except GoogleCalendarSyncError:
-                raise
-            except httpx.HTTPError as exc:
-                conn.last_sync_error = "Network error pushing booking to Google Calendar."
-                db.commit()
-                raise GoogleCalendarSyncError(conn.last_sync_error) from exc
-    finally:
-        if should_close:
-            client.close()
-
-
-def _sync_booking_for_connection(
-    *,
-    db: Session,
-    conn: GoogleCalendarConnection,
-    booking: Booking,
-    action: str,
-    client: httpx.Client,
-) -> None:
-    access_token = ensure_valid_access_token(db, conn, http_client=client)
-    headers = {"Authorization": f"Bearer {access_token}"}
-
-    link = (
-        db.query(GoogleCalendarEventLink)
-        .filter(
-            GoogleCalendarEventLink.connection_id == conn.id,
-            GoogleCalendarEventLink.booking_id == booking.id,
-        )
-        .first()
-    )
-
-    if action == "delete":
-        if link is None:
-            return
-        cal_seg = quote(link.google_calendar_id, safe="")
-        evt_seg = quote(link.google_event_id, safe="")
-        resp = client.delete(
-            f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_seg}/events/{evt_seg}",
-            headers=headers,
-        )
-        if resp.status_code not in (200, 204, 404, 410):
-            conn.last_sync_error = (
-                f"Google Calendar event delete failed (HTTP {resp.status_code})."
-            )
-            db.commit()
-            raise GoogleCalendarSyncError(conn.last_sync_error)
-        db.delete(link)
-        conn.last_sync_error = None
-        db.commit()
-        return
-
-    # Upsert (create or patch)
-    if not booking.start_time or not booking.end_time:
-        return
-
-    service_obj = getattr(booking, "service", None)
-    service_name = (
-        getattr(service_obj, "name", None) if service_obj is not None else None
-    ) or "Appointment"
-    summary = f"{service_name} — Booking #{booking.id}"
-    start_utc = _as_utc(booking.start_time)
-    end_utc = _as_utc(booking.end_time)
-
-    body = {
-        "summary": summary,
-        "start": {"dateTime": start_utc.isoformat()},
-        "end": {"dateTime": end_utc.isoformat()},
-        "extendedProperties": {
-            "private": {
-                "fb_booking_id": str(booking.id),
-                "fb_tenant_id": str(booking.tenant_id),
-            }
-        },
-    }
-
-    cal_seg = quote(conn.calendar_id, safe="")
-    now_utc = datetime.now(timezone.utc)
-
-    if link is not None and link.google_calendar_id == conn.calendar_id:
-        evt_seg = quote(link.google_event_id, safe="")
-        patch_resp = client.patch(
-            f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_seg}/events/{evt_seg}",
-            headers=headers,
-            json=body,
-        )
-        if patch_resp.status_code in (200, 201):
-            payload = patch_resp.json()
-            link.etag = payload.get("etag")
-            link.last_pushed_at = now_utc
-            conn.last_sync_error = None
-            db.commit()
-            return
-        if patch_resp.status_code not in (404, 410):
-            conn.last_sync_error = (
-                f"Google Calendar event update failed (HTTP {patch_resp.status_code})."
-            )
-            db.commit()
-            raise GoogleCalendarSyncError(conn.last_sync_error)
-        # 404/410 -> fall through and recreate event
-
-    post_resp = client.post(
-        f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_seg}/events",
-        headers=headers,
-        json=body,
-    )
-    if post_resp.status_code not in (200, 201):
-        conn.last_sync_error = (
-            f"Google Calendar event create failed (HTTP {post_resp.status_code})."
-        )
-        db.commit()
-        raise GoogleCalendarSyncError(conn.last_sync_error)
-
-    created = post_resp.json()
-    google_event_id = (created.get("id") or "").strip()
-    if not google_event_id:
-        conn.last_sync_error = "Google Calendar event create returned no event ID."
-        db.commit()
-        raise GoogleCalendarSyncError(conn.last_sync_error)
-
-    if link is None:
-        link = GoogleCalendarEventLink(
-            tenant_id=booking.tenant_id,
-            connection_id=conn.id,
-            booking_id=booking.id,
-            google_event_id=google_event_id,
-            google_calendar_id=conn.calendar_id,
-            etag=created.get("etag"),
-            last_pushed_at=now_utc,
-        )
-        db.add(link)
-    else:
-        link.google_event_id = google_event_id
-        link.google_calendar_id = conn.calendar_id
-        link.etag = created.get("etag")
-        link.last_pushed_at = now_utc
-
-    conn.last_sync_error = None
-    db.commit()
+    """Legacy direct writes are disabled; durable capture is the sole writer."""
+    raise GoogleCalendarSyncError("Direct booking updates to Google Calendar are disabled.")
 
 
 def safe_sync_booking_to_google_calendar(
-    db: Session,
-    booking: Booking,
-    *,
-    action: str = "upsert",
+    db: Session, booking: Booking, *, action: str = "upsert",
     http_client: Optional[httpx.Client] = None,
 ) -> None:
-    """Booking-safe wrapper: catches all sync failures so committed bookings never fail."""
-    try:
-        sync_booking_to_google_calendar(
-            db, booking, action=action, http_client=http_client
-        )
-    except Exception as exc:
-        logger.warning(
-            "Google Calendar outbound sync failed for tenant_id=%s booking_id=%s action=%s: %s",
-            getattr(booking, "tenant_id", None),
-            getattr(booking, "id", None),
-            action,
-            exc,
-        )
-
-
-def run_booking_google_calendar_sync_in_background(
-    booking_id: int,
-    tenant_id: int,
-    action: str = "upsert",
-) -> None:
-    """FastAPI BackgroundTasks entrypoint using an isolated SessionLocal()."""
-    if not is_google_calendar_configured():
-        return
-    db = SessionLocal()
-    try:
-        booking = (
-            db.query(Booking)
-            .filter(Booking.id == booking_id, Booking.tenant_id == tenant_id)
-            .first()
-        )
-        if booking is None:
-            return
-        safe_sync_booking_to_google_calendar(db, booking, action=action)
-    except Exception as exc:
-        logger.warning(
-            "Background Google Calendar sync failed for tenant_id=%s booking_id=%s action=%s: %s",
-            tenant_id,
-            booking_id,
-            action,
-            exc,
-        )
-    finally:
-        db.close()
-
-
-def _parse_google_event_window(
-    item: Dict[str, Any], tenant_tz: ZoneInfo | timezone
-) -> Optional[tuple[datetime, datetime, bool]]:
-    start_obj = item.get("start") or {}
-    end_obj = item.get("end") or {}
-
-    if start_obj.get("dateTime") and end_obj.get("dateTime"):
-        try:
-            start_dt = datetime.fromisoformat(
-                str(start_obj["dateTime"]).replace("Z", "+00:00")
-            )
-            end_dt = datetime.fromisoformat(
-                str(end_obj["dateTime"]).replace("Z", "+00:00")
-            )
-        except ValueError:
-            return None
-        start_utc = _as_utc(start_dt)
-        end_utc = _as_utc(end_dt)
-        if end_utc <= start_utc:
-            return None
-        return start_utc, end_utc, False
-
-    if start_obj.get("date") and end_obj.get("date"):
-        try:
-            s_date = date.fromisoformat(str(start_obj["date"]))
-            e_date = date.fromisoformat(str(end_obj["date"]))
-        except ValueError:
-            return None
-        start_local = datetime(s_date.year, s_date.month, s_date.day, 0, 0, 0, tzinfo=tenant_tz)
-        end_local = datetime(e_date.year, e_date.month, e_date.day, 0, 0, 0, tzinfo=tenant_tz)
-        start_utc = start_local.astimezone(timezone.utc)
-        end_utc = end_local.astimezone(timezone.utc)
-        if end_utc <= start_utc:
-            return None
-        return start_utc, end_utc, True
-
+    """Compatibility hook: the database transaction captures booking changes."""
     return None
 
 
-def _resolve_tenant_tz(db: Session, tenant_id: int) -> ZoneInfo | timezone:
-    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tz_name = (getattr(tenant, "timezone", None) or "").strip() if tenant else ""
-    if not tz_name:
-        return timezone.utc
-    try:
-        return ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        return timezone.utc
+def run_booking_google_calendar_sync_in_background(
+    booking_id: int, tenant_id: int, action: str = "upsert",
+) -> None:
+    """Compatibility hook: no external write; the durable worker owns delivery."""
+    return None
 
 
 def pull_google_calendar_busy_blocks(
-    db: Session,
-    connection: GoogleCalendarConnection,
-    *,
+    db: Session, connection: GoogleCalendarConnection, *,
     http_client: Optional[httpx.Client] = None,
 ) -> Dict[str, Any]:
-    """Pull inbound busy blocks from Google Calendar using incremental syncToken.
-
-    Acquires an atomic conditional lease on ``sync_locked_until`` (120s) before
-    calling the Google Calendar API and always releases it in ``finally:``.
-    Persists fixed safe summary ``"Google Calendar Busy"`` (zero PII).
-    """
-    now_utc = datetime.now(timezone.utc)
-    lease_until = now_utc + timedelta(seconds=GCAL_SYNC_LEASE_SECONDS)
-    lease_stmt = (
-        sa.update(GoogleCalendarConnection)
-        .where(
-            GoogleCalendarConnection.id == connection.id,
-            sa.or_(
-                GoogleCalendarConnection.sync_locked_until.is_(None),
-                GoogleCalendarConnection.sync_locked_until < now_utc,
-            ),
-        )
-        .values(sync_locked_until=lease_until)
-        .execution_options(synchronize_session=False)
-    )
-    lease_result = db.execute(lease_stmt)
-    db.commit()
-    if lease_result.rowcount == 0:
-        return {
-            "pulled": 0,
-            "deleted": 0,
-            "full_resync": False,
-            "skipped_locked": True,
-        }
-
-    connection_id = connection.id
-    try:
-        db.refresh(connection)
-        access_token = ensure_valid_access_token(
-            db, connection, http_client=http_client
-        )
-        tenant_tz = _resolve_tenant_tz(db, connection.tenant_id)
-        cal_seg = quote(connection.calendar_id, safe="")
-        headers = {"Authorization": f"Bearer {access_token}"}
-
-        client, should_close = _get_client(http_client)
-        try:
-            full_resync = False
-            all_items: List[Dict[str, Any]] = []
-            next_sync_token: Optional[str] = None
-
-            def _fetch_all_pages(use_sync_token: Optional[str]) -> tuple[List[Dict[str, Any]], Optional[str], int]:
-                items_acc: List[Dict[str, Any]] = []
-                page_token: Optional[str] = None
-                final_sync_token: Optional[str] = None
-                while True:
-                    params: Dict[str, str] = {"singleEvents": "true"}
-                    if use_sync_token:
-                        params["syncToken"] = use_sync_token
-                    else:
-                        params["timeMin"] = (now_utc - timedelta(days=7)).isoformat()
-                        params["timeMax"] = (now_utc + timedelta(days=90)).isoformat()
-                    if page_token:
-                        params["pageToken"] = page_token
-                    try:
-                        resp = client.get(
-                            f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_seg}/events",
-                            headers=headers,
-                            params=params,
-                        )
-                    except httpx.HTTPError as exc:
-                        connection.last_sync_error = (
-                            "Network error pulling events from Google Calendar."
-                        )
-                        db.commit()
-                        raise GoogleCalendarSyncError(connection.last_sync_error) from exc
-
-                    if resp.status_code == 410 and use_sync_token:
-                        return [], None, 410
-                    if resp.status_code != 200:
-                        connection.last_sync_error = (
-                            f"Google Calendar events pull failed (HTTP {resp.status_code})."
-                        )
-                        db.commit()
-                        raise GoogleCalendarSyncError(connection.last_sync_error)
-
-                    payload = resp.json()
-                    items_acc.extend(payload.get("items") or [])
-                    page_token = payload.get("nextPageToken")
-                    if payload.get("nextSyncToken"):
-                        final_sync_token = payload.get("nextSyncToken")
-                    if not page_token:
-                        break
-                return items_acc, final_sync_token, 200
-
-            if connection.sync_token:
-                all_items, next_sync_token, status_code = _fetch_all_pages(
-                    connection.sync_token
-                )
-                if status_code == 410:
-                    # Sync token invalidated by Google -> clear blocks and perform full resync
-                    full_resync = True
-                    connection.sync_token = None
-                    db.query(GoogleCalendarBusyBlock).filter(
-                        GoogleCalendarBusyBlock.connection_id == connection.id
-                    ).delete(synchronize_session=False)
-                    db.commit()
-                    all_items, next_sync_token, _ = _fetch_all_pages(None)
-            else:
-                full_resync = True
-                all_items, next_sync_token, _ = _fetch_all_pages(None)
-        finally:
-            if should_close:
-                client.close()
-
-        upserted_count = 0
-        deleted_count = 0
-        sync_ts = datetime.now(timezone.utc)
-
-        for item in all_items:
-            google_event_id = (item.get("id") or "").strip()
-            if not google_event_id:
-                continue
-
-            # Echo-loop suppression: skip events pushed by FastAPI Bookings
-            private_props = (
-                (item.get("extendedProperties") or {}).get("private") or {}
-            )
-            if private_props.get("fb_booking_id"):
-                stale = (
-                    db.query(GoogleCalendarBusyBlock)
-                    .filter(
-                        GoogleCalendarBusyBlock.connection_id == connection.id,
-                        GoogleCalendarBusyBlock.google_event_id == google_event_id,
-                    )
-                    .first()
-                )
-                if stale is not None:
-                    db.delete(stale)
-                    deleted_count += 1
-                continue
-
-            # Cancelled or transparent ("free") events must not block availability
-            if (
-                item.get("status") == "cancelled"
-                or item.get("transparency") == "transparent"
-            ):
-                existing = (
-                    db.query(GoogleCalendarBusyBlock)
-                    .filter(
-                        GoogleCalendarBusyBlock.connection_id == connection.id,
-                        GoogleCalendarBusyBlock.google_event_id == google_event_id,
-                    )
-                    .first()
-                )
-                if existing is not None:
-                    db.delete(existing)
-                    deleted_count += 1
-                continue
-
-            parsed = _parse_google_event_window(item, tenant_tz)
-            if parsed is None:
-                continue
-            start_utc, end_utc, is_all_day = parsed
-
-            existing = (
-                db.query(GoogleCalendarBusyBlock)
-                .filter(
-                    GoogleCalendarBusyBlock.connection_id == connection.id,
-                    GoogleCalendarBusyBlock.google_event_id == google_event_id,
-                )
-                .first()
-            )
-            if existing is None:
-                db.add(
-                    GoogleCalendarBusyBlock(
-                        tenant_id=connection.tenant_id,
-                        connection_id=connection.id,
-                        provider_id=connection.provider_id,
-                        google_event_id=google_event_id,
-                        summary=GCAL_BUSY_SUMMARY,
-                        start_time=start_utc,
-                        end_time=end_utc,
-                        is_all_day=is_all_day,
-                        updated_at=sync_ts,
-                    )
-                )
-            else:
-                existing.provider_id = connection.provider_id
-                existing.summary = GCAL_BUSY_SUMMARY
-                existing.start_time = start_utc
-                existing.end_time = end_utc
-                existing.is_all_day = is_all_day
-                existing.updated_at = sync_ts
-            upserted_count += 1
-
-        if next_sync_token:
-            connection.sync_token = next_sync_token
-        connection.last_synced_at = sync_ts
-        connection.last_sync_error = None
-        connection.updated_at = sync_ts
-        db.commit()
-
-        return {
-            "pulled": upserted_count,
-            "deleted": deleted_count,
-            "full_resync": full_resync,
-            "skipped_locked": False,
-        }
-    finally:
-        try:
-            db.execute(
-                sa.update(GoogleCalendarConnection)
-                .where(GoogleCalendarConnection.id == connection_id)
-                .values(sync_locked_until=None)
-                .execution_options(synchronize_session=False)
-            )
-            db.commit()
-        except Exception as release_exc:
-            logger.warning(
-                "Failed releasing Google Calendar sync lease for connection_id=%s: %s",
-                connection_id,
-                release_exc,
-            )
+    """Retired legacy entry point: importing Google availability is unsupported."""
+    raise GoogleCalendarSyncError("Google Calendar availability import is no longer supported.")
 
 
 def disconnect_google_calendar_connection(
@@ -1082,57 +583,8 @@ def disconnect_google_calendar_connection(
     db.commit()
 
 
-def _run_periodic_sync_tick() -> None:
-    if not is_google_calendar_configured():
-        return
-    db = SessionLocal()
-    try:
-        conn_ids = [
-            row[0]
-            for row in db.query(GoogleCalendarConnection.id)
-            .filter(GoogleCalendarConnection.sync_enabled.is_(True))
-            .all()
-        ]
-    finally:
-        db.close()
-
-    for conn_id in conn_ids:
-        conn_db = SessionLocal()
-        try:
-            conn = (
-                conn_db.query(GoogleCalendarConnection)
-                .filter(
-                    GoogleCalendarConnection.id == conn_id,
-                    GoogleCalendarConnection.sync_enabled.is_(True),
-                )
-                .first()
-            )
-            if conn is None:
-                continue
-            pull_google_calendar_busy_blocks(conn_db, conn)
-        except Exception as exc:
-            logger.warning(
-                "Periodic Google Calendar pull failed for connection_id=%s: %s",
-                conn_id,
-                exc,
-            )
-        finally:
-            conn_db.close()
-
-
 async def start_google_calendar_sync_worker_loop(
-    *,
-    interval_seconds: float = 300.0,
-    stop_event: Optional[asyncio.Event] = None,
+    *, interval_seconds: float = 300.0, stop_event: Optional[asyncio.Event] = None,
 ) -> None:
-    """Periodic background loop pulling Google Calendar busy blocks every 5 minutes."""
-    local_stop = stop_event or asyncio.Event()
-    while not local_stop.is_set():
-        try:
-            await asyncio.to_thread(_run_periodic_sync_tick)
-        except Exception as exc:
-            logger.warning("Google Calendar sync worker tick failed: %s", exc)
-        try:
-            await asyncio.wait_for(local_stop.wait(), timeout=interval_seconds)
-        except asyncio.TimeoutError:
-            continue
+    """Retired legacy entry point; inbound Google polling cannot be started."""
+    raise GoogleCalendarSyncError("Google Calendar availability import is no longer supported.")

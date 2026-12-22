@@ -46,6 +46,18 @@ def is_allowed_au_mobile_sender(raw_sender: str) -> bool:
     return cleaned.startswith("614") or cleaned.startswith("04")
 
 
+def _matching_clients(db: Session, tenant_id: int, address: str, adapter) -> list[Client]:
+    """Find every normalized match in this tenant, stopping once ambiguity is known."""
+    matches = []
+    candidates = db.query(Client).filter(Client.tenant_id == tenant_id, Client.phone.isnot(None))
+    for client in candidates.yield_per(500):
+        if adapter.normalise_address(client.phone) == address:
+            matches.append(client)
+            if len(matches) == 2:
+                break
+    return matches
+
+
 def _has_active_arrival_session(db: Session, conversation_id: int) -> bool:
     """Return True when the conversation has an open, arrived, unacknowledged arrival session."""
     return (
@@ -290,42 +302,13 @@ async def process_inbound_webhook(
     if conversation is not None and getattr(conversation, "deleted_at", None) is not None:
         conversation.deleted_at = None
 
+    # Do not choose a client when multiple existing records share this number.
+    matching_clients = _matching_clients(db, account.tenant_id, customer_address, adapter)
+    ambiguous_client = len(matching_clients) > 1
+    matching_client = matching_clients[0] if len(matching_clients) == 1 else None
     is_new_conversation = False
     if not conversation:
         is_new_conversation = True
-        # Try to find matching Client in the tenant
-        candidate_phones = [customer_address]
-        if not customer_address.startswith("+"):
-            candidate_phones.append(f"+{customer_address}")
-        if customer_address.startswith("61") and len(customer_address) == 11:
-            candidate_phones.append(f"0{customer_address[2:]}")
-        elif customer_address.startswith("+61") and len(customer_address) == 12:
-            candidate_phones.append(f"0{customer_address[3:]}")
-
-        matching_client = (
-            db.query(Client)
-            .filter(
-                Client.tenant_id == account.tenant_id,
-                Client.phone.in_(candidate_phones),
-            )
-            .first()
-        )
-        if not matching_client and len(customer_address) >= 8:
-            suffix = customer_address[-8:]
-            candidates = (
-                db.query(Client)
-                .filter(
-                    Client.tenant_id == account.tenant_id,
-                    Client.phone.like(f"%{suffix}"),
-                )
-                .limit(10)
-                .all()
-            )
-            for c in candidates:
-                if c.phone and adapter.normalise_address(c.phone) == customer_address:
-                    matching_client = c
-                    break
-                
         conversation = SmsConversation(
             tenant_id=account.tenant_id,
             provider_id=account.provider_id,
@@ -409,25 +392,93 @@ async def process_inbound_webhook(
             "opt_out_keyword": opt_out_result["keyword"],
         }
 
+    # Keep the message for staff, but do not run arrival, booking or automated replies
+    # against an ambiguous client identity. Existing links are preserved for review.
+    if ambiguous_client:
+        conversation.state = "needs-review"
+        db.query(SmsAiJob).filter(
+            SmsAiJob.conversation_id == conversation.id,
+            SmsAiJob.status == "PENDING",
+        ).update({"status": "CANCELLED"}, synchronize_session=False)
+        db.add(SmsConversationEvent(
+            tenant_id=account.tenant_id,
+            conversation_id=conversation.id,
+            type="ai_reply_skipped",
+            meta={"reason": "ambiguous_client_identity", "message_id": inbound_message.id},
+        ))
+        db.commit()
+        return {
+            "status": "success", "duplicate": False, "conversation_id": conversation.id,
+            "autoresponder_sent": False, "ai_job_enqueued": False,
+            "skipped_reason": "ambiguous_client_identity",
+        }
+
     # 6b-i. Inbound SMS -> Arrival v2 tunnel (keyword check-in + live chat mirror)
     # Runs before the workflow LLM classifier so arrival keywords immediately resolve any
     # active late-client case via resolve_case_on_arrival without an OpenAI round-trip.
     from .arrival_service import handle_inbound_sms_arrival_tunnel
 
+    # Persist the real inbound message before any guarded decision. A failed
+    # or contested decision must never erase the customer's message.
+    receipt_message_id = inbound_message.id
+    receipt_time = inbound_message.received_at or now_utc
+    receipt_conversation_id = conversation.id
+    receipt_tenant_id = conversation.tenant_id
+    db.commit()
+    from .arrival_service import SmsArrivalDecisionUnavailable
+    from sqlalchemy.exc import DBAPIError
+
     arrival_tunnel_result = None
-    try:
-        arrival_tunnel_result = handle_inbound_sms_arrival_tunnel(
-            db,
-            conversation=conversation,
-            inbound_body=norm_msg.body,
-            now=now_utc,
-        )
-    except Exception:
-        logger.warning(
-            "Inbound SMS arrival tunnel failed for conversation_id=%s",
-            conversation.id,
-            exc_info=True,
-        )
+    for decision_attempt in range(3):
+        try:
+            conversation = db.query(SmsConversation).filter(
+                SmsConversation.id == receipt_conversation_id,
+                SmsConversation.tenant_id == receipt_tenant_id).one()
+            arrival_tunnel_result = handle_inbound_sms_arrival_tunnel(
+                db, conversation=conversation, inbound_body=norm_msg.body,
+                now=receipt_time, inbound_message_id=receipt_message_id)
+            # Release the advisory guard before all model or transport calls.
+            db.commit()
+            break
+        except (SmsArrivalDecisionUnavailable, DBAPIError):
+            db.rollback()
+            if decision_attempt < 2:
+                continue
+            conversation = db.query(SmsConversation).filter(
+                SmsConversation.id == receipt_conversation_id,
+                SmsConversation.tenant_id == receipt_tenant_id).one()
+            db.add(SmsConversationEvent(tenant_id=receipt_tenant_id,
+                conversation_id=receipt_conversation_id, type='arrival_sms_needs_review',
+                meta={'reason':'decision_unavailable','message_id':receipt_message_id}))
+            from ..booking.appointment_workflow_service import _post_assistant_message
+            from .transactional_stream import transactional_stream_events
+            with transactional_stream_events(db, receipt_tenant_id):
+                _post_assistant_message(db, tenant_id=receipt_tenant_id,
+                    provider_id=conversation.provider_id, sender='system',
+                    text=f'Please review the arrival SMS in conversation #{receipt_conversation_id}.',
+                    metadata={'conversation_id':receipt_conversation_id,'message_id':receipt_message_id},
+                    requires_alert=True,emit_sse=True)
+            db.commit()
+            arrival_tunnel_result = {'checked_in':False,'mirrored':False,'reason':'decision_unavailable'}
+        except Exception:
+            db.rollback()
+            logger.warning('Inbound SMS arrival decision failed; preserved message needs staff review')
+            conversation = db.query(SmsConversation).filter(
+                SmsConversation.id == receipt_conversation_id,
+                SmsConversation.tenant_id == receipt_tenant_id).one()
+            db.add(SmsConversationEvent(tenant_id=receipt_tenant_id, conversation_id=receipt_conversation_id,
+                type='arrival_sms_needs_review', meta={'reason':'decision_failed','message_id':receipt_message_id}))
+            from ..booking.appointment_workflow_service import _post_assistant_message
+            from .transactional_stream import transactional_stream_events
+            with transactional_stream_events(db, receipt_tenant_id):
+                _post_assistant_message(db, tenant_id=receipt_tenant_id,
+                    provider_id=conversation.provider_id, sender='system',
+                    text=f'Please review the arrival SMS in conversation #{receipt_conversation_id}.',
+                    metadata={'conversation_id':receipt_conversation_id,'message_id':receipt_message_id},
+                    requires_alert=True,emit_sse=True)
+            db.commit()
+            arrival_tunnel_result = {'checked_in':False,'mirrored':False,'reason':'decision_failed'}
+            break
 
     # 6b-ii. Commit inbound receipt/message/conversation BEFORE awaiting async workflow LLM classifier
     # so zero PostgreSQL row locks are held across OpenAI HTTP calls.
@@ -540,11 +591,7 @@ async def process_inbound_webhook(
                 )
                 autoresponder_scheduled = True
             else:
-                reply_body = account.autoresponder_text
-                if conversation.client:
-                    reply_body = reply_body.replace("{name}", conversation.client.name or "there")
-                else:
-                    reply_body = reply_body.replace("{name}", "there")
+                reply_body = account.autoresponder_text.replace("{name}", "there")
 
                 enqueue_outbound_message_transactional(
                     db=db,

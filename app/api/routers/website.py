@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -46,8 +47,11 @@ router = APIRouter(tags=["website"])
 
 def generate_chat_session_token(tenant_id: int, conversation_id: int) -> str:
     """Generate a tenant-scoped HMAC-SHA256 session token for a website chat conversation."""
-    secret = (getattr(settings, "SECRET_KEY", None) or "default-chat-secret").encode("utf-8")
-    msg = f"tenant:{tenant_id}:conversation:{conversation_id}".encode("utf-8")
+    secret_value = getattr(settings, "SECRET_KEY", None)
+    if not secret_value or secret_value == "changeme":
+        raise HTTPException(status_code=503, detail="Website chat is not configured")
+    secret = secret_value.encode("utf-8")
+    msg = f"website-chat-v2:tenant:{tenant_id}:conversation:{conversation_id}".encode("utf-8")
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 
@@ -397,12 +401,13 @@ def _resolve_public_website_static_faq(
 async def public_website_chat(
     payload: WebsiteChatRequest,
     request: Request,
+    x_chat_session_token: Optional[str] = Header(None, alias="X-Chat-Session-Token"),
     db: Session = Depends(get_db),
 ) -> WebsiteChatResponse:
     """Public chat endpoint for visitor interactions via the website chat widget.
 
     - Resolves tenant context from payload.tenant_id, X-Tenant header, or host subdomain.
-    - Creates or re-uses an SmsConversation with source 'web_chat'.
+    - Creates a fresh web chat or resumes one with its session token.
     - Stores the incoming visitor message.
     - Generates an immediate contextual autoresponder or AI assistant answer.
     - Stores the outgoing response in the conversation thread.
@@ -433,7 +438,6 @@ async def public_website_chat(
     from ...models.sms_account import SmsAccount
     from ...models.sms_conversation import SmsConversation
     from ...models.sms_message import SmsMessage
-    from ...models.client import Client
     from ...models.service import Service as ServiceModel
 
     provider = db.query(Provider).filter(Provider.tenant_id == target_tenant.id).first()
@@ -452,84 +456,40 @@ async def public_website_chat(
         .first()
     )
 
-    # 3. Match or create Client if contact info provided
-    client: Optional[Client] = None
-    clean_contact = (payload.visitor_contact or "").strip()
-    is_email = "@" in clean_contact
-
-    if clean_contact:
-        client = (
-            db.query(Client)
-            .filter(
-                Client.tenant_id == target_tenant.id,
-                (Client.phone == clean_contact) | (Client.email == clean_contact),
-            )
-            .first()
-        )
-        if not client:
-            client = Client(
-                tenant_id=target_tenant.id,
-                name=payload.visitor_name or "Web Visitor",
-                phone=clean_contact if not is_email else None,
-                email=clean_contact if is_email else None,
-                notes="Created via Website Chat Widget",
-            )
-            db.add(client)
-            db.flush()
-
-    # 4. Resolve or create SmsConversation
-    conversation: Optional[SmsConversation] = None
+    # Anonymous contacts are unverified. Never use them to select or create a
+    # client or a prior conversation. A continuation requires its own token.
     if payload.conversation_id:
         conversation = (
             db.query(SmsConversation)
             .filter(
                 SmsConversation.id == payload.conversation_id,
                 SmsConversation.tenant_id == target_tenant.id,
+                SmsConversation.source == "web_chat",
             )
             .first()
         )
-
-    if not conversation:
-        if clean_contact:
-            customer_address = clean_contact
-        else:
-            v_slug = (payload.visitor_name or "guest").lower().replace(" ", "_")
-            customer_address = f"web_{v_slug}_{int(datetime.now(timezone.utc).timestamp())}"
-
-        conversation = (
-            db.query(SmsConversation)
-            .filter(
-                SmsConversation.tenant_id == target_tenant.id,
-                SmsConversation.customer_address == customer_address,
-            )
-            .first()
-        )
-
-        if not conversation:
-            conversation = SmsConversation(
-                tenant_id=target_tenant.id,
-                provider_id=provider.id,
-                sms_account_id=sms_account.id if sms_account else None,
-                customer_address=customer_address,
-                client_id=client.id if client else None,
-                state="auto-reply",
-                source="web_chat",
-                unread_count=1,
-                last_activity_at=datetime.now(timezone.utc),
-            )
-            db.add(conversation)
-            db.flush()
-        else:
-            conversation.source = conversation.source or "web_chat"
-            conversation.unread_count += 1
-            conversation.last_activity_at = datetime.now(timezone.utc)
-            if client and not conversation.client_id:
-                conversation.client_id = client.id
-    else:
+        if not conversation or not verify_chat_session_token(
+            x_chat_session_token, target_tenant.id, payload.conversation_id
+        ):
+            raise HTTPException(status_code=403, detail="Invalid website chat session")
         conversation.unread_count += 1
         conversation.last_activity_at = datetime.now(timezone.utc)
-        if client and not conversation.client_id:
-            conversation.client_id = client.id
+    else:
+        # Ensure signing is configured before mutating anything.
+        generate_chat_session_token(target_tenant.id, 0)
+        conversation = SmsConversation(
+            tenant_id=target_tenant.id,
+            provider_id=provider.id,
+            sms_account_id=sms_account.id if sms_account else None,
+            customer_address=f"web_{secrets.token_urlsafe(24)}",
+            client_id=None,
+            state="auto-reply",
+            source="web_chat",
+            unread_count=1,
+            last_activity_at=datetime.now(timezone.utc),
+        )
+        db.add(conversation)
+        db.flush()
 
     # 5. Record Inbound Message
     inbound_msg = SmsMessage(
@@ -645,7 +605,7 @@ async def public_website_chat(
     event = SmsConversationEvent(
         conversation_id=conversation.id,
         type="web_chat_message",
-        meta={"visitor_name": payload.visitor_name, "requires_handoff": requires_handoff},
+        meta={"visitor_name": payload.visitor_name, "visitor_contact_unverified": payload.visitor_contact, "requires_handoff": requires_handoff},
     )
     db.add(event)
     db.commit()
@@ -653,7 +613,7 @@ async def public_website_chat(
     # 8. Return all messages
     all_msgs = (
         db.query(SmsMessage)
-        .filter(SmsMessage.conversation_id == conversation.id)
+        .filter(SmsMessage.conversation_id == conversation.id, SmsMessage.tenant_id == target_tenant.id)
         .order_by(SmsMessage.occurred_at.asc())
         .all()
     )
@@ -682,18 +642,15 @@ async def public_website_chat(
 def get_public_website_chat_messages(
     conversation_id: int,
     request: Request,
-    token: Optional[str] = Query(None, description="HMAC session token"),
     x_chat_session_token: Optional[str] = Header(None, alias="X-Chat-Session-Token"),
-    x_token: Optional[str] = Header(None, alias="X-Token"),
     db: Session = Depends(get_db),
 ) -> WebsiteChatResponse:
     """Retrieve message history for an active web chat conversation.
 
-    Enforces tenant-scoped HMAC session token verification or caller authentication.
+    Requires the tenant- and conversation-bound visitor session token.
     """
     from ...models.sms_conversation import SmsConversation
     from ...models.sms_message import SmsMessage
-    from ...core.security import decode_access_token
 
     conversation = db.query(SmsConversation).filter(SmsConversation.id == conversation_id).first()
     if not conversation:
@@ -710,30 +667,12 @@ def get_public_website_chat_messages(
         if req_tenant and req_tenant.id != conversation.tenant_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found in active tenant.")
 
-    # 2. Authenticate caller: verify HMAC session token or staff/admin JWT
-    session_token = x_chat_session_token or token or request.query_params.get("session_token")
-    is_authorized = False
-
-    if session_token and verify_chat_session_token(session_token, conversation.tenant_id, conversation.id):
-        is_authorized = True
-    elif x_token:
-        try:
-            payload = decode_access_token(x_token)
-            if payload and "sub" in payload:
-                user = db.query(User).filter(
-                    User.id == int(payload["sub"]),
-                    User.tenant_id == conversation.tenant_id,
-                ).first()
-                if user and user.role in ("owner", "admin", "manager", "provider"):
-                    is_authorized = True
-        except Exception:
-            is_authorized = False
-
-    if not is_authorized:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Invalid or missing tenant chat session token.",
-        )
+    # Public history requires the exact session token; a staff JWT alone must
+    # not mint a visitor token or grant access to an unrelated SMS thread.
+    if conversation.source != "web_chat" or not verify_chat_session_token(
+        x_chat_session_token, conversation.tenant_id, conversation.id
+    ):
+        raise HTTPException(status_code=403, detail="Invalid website chat session")
 
     all_msgs = (
         db.query(SmsMessage)

@@ -464,7 +464,8 @@ def test_api_validation_and_cross_tenant_isolation(client, db_session):
     assert resp_ok.status_code == 201
     camp_id = resp_ok.json()["id"]
     assert "Reply STOP to opt out." in resp_ok.json()["recipients"][0]["rendered_body"]
-    assert "Alice" in resp_ok.json()["recipients"][0]["rendered_body"]
+    assert "Alice" not in resp_ok.json()["recipients"][0]["rendered_body"]
+    assert "Hi there" in resp_ok.json()["recipients"][0]["rendered_body"]
 
     # Invalid state transition: cannot pause a draft -> 409
     resp_pause_draft = client.post(f"/api/admin/bulk-sms/campaigns/{camp_id}/pause")
@@ -521,6 +522,11 @@ def test_timezone_window_gating_and_rate_and_throughput_caps(db_session):
             ],
         ),
     )
+    # A legacy pending recipient may already have an old shared name rendered.
+    legacy = db_session.query(BulkSmsRecipient).filter_by(campaign_id=camp.id).order_by(BulkSmsRecipient.id).first()
+    legacy.recipient_name = "Old alias"
+    legacy.rendered_body = "Hello Old alias"
+    db_session.commit()
     start_campaign(db_session, tenant.id, camp.id)
 
     fake_adapter = _RecordingAdapter()
@@ -543,6 +549,8 @@ def test_timezone_window_gating_and_rate_and_throughput_caps(db_session):
         )
         assert s2["dispatched"] == 2
         assert len(fake_adapter.sent) == 2
+        assert all("Old alias" not in message.body for message in fake_adapter.sent)
+        assert all("Hello there" in message.body for message in fake_adapter.sent)
 
         # 10:00:30 UTC -> same 60s window -> 0 more sent
         in_window_2 = datetime(2026, 6, 1, 10, 0, 30, tzinfo=timezone.utc)
@@ -714,14 +722,14 @@ def test_crash_recovery_marks_expired_sending_lease_interrupted_send(client, db_
     assert camp.failed_count == 1
     assert camp.status == "completed"
 
-    # Retry failed via API endpoint re-queues recipient and resumes campaign
+    # An expired sending lease does not prove the carrier rejected delivery.
+    # A blind retry could make the recipient receive two copies.
     _override_auth(tenant, admin)
     resp_retry = client.post(f"/api/admin/bulk-sms/campaigns/{camp.id}/retry-failed")
-    assert resp_retry.status_code == 200
-    assert resp_retry.json()["status"] == "running"
-    assert resp_retry.json()["failed_count"] == 0
+    assert resp_retry.status_code == 409
     db_session.refresh(rcpt)
-    assert rcpt.status == "pending"
+    assert rcpt.status == "failed" and rcpt.error_code == "INTERRUPTED_SEND"
+    assert not fake_adapter.sent
 
 
 def test_opted_out_sender_non_keyword_inbound_persists_cleanly_without_autoresponder_or_ai(

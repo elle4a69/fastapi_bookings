@@ -17,6 +17,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -231,8 +232,8 @@ class ProviderEventInbox(Base):
 class UsageEventOutbox(Base):
     """Outbox for metering events dispatched to the external billing provider.
 
-    Enforces stable idempotency keys and retry semantics so consumption events
-    (SMS messages, AI tokens, appointments booked) are reliably delivered exactly once.
+    Stores stable billing event IDs and worker claims. Provider deduplication is
+    required across the interval between remote acceptance and local completion.
 
     Attributes:
         id: Primary key.
@@ -250,6 +251,7 @@ class UsageEventOutbox(Base):
     __tablename__ = "usage_event_outbox"
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_usage_event_outbox_idempotency_key"),
+        Index("ix_usage_event_outbox_sms_dispatch", "sms_source", "delivery_state", "id"),
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -275,6 +277,10 @@ class UsageEventOutbox(Base):
         nullable=False,
     )
     delivered_at = Column(DateTime(timezone=True), nullable=True)
+    sms_source = Column(String(24), nullable=True)
+    dispatch_claim_token = Column(String(36), nullable=True)
+    dispatch_claim_expires_at = Column(DateTime(timezone=True), nullable=True)
+    dispatch_next_attempt_at = Column(DateTime(timezone=True), nullable=True)
 
     tenant = relationship("Tenant", backref="usage_events")
 
