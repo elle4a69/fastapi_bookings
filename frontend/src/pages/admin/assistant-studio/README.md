@@ -11,7 +11,7 @@ The Assistant Studio owns:
 - **Database Persistence**: State mutations persist directly to `Tenant`, `SmsBootcampSettings`, `SmsPromptProfile`, `MessageStyleExample`, `CuratedMemory`, and `KnowledgeProposal` database tables.
 - **Unified 8-Section Control Center**:
   1. *Overview*: Real-time tenant operational statistics (total channel accounts, active conversations, approved curated facts in `CuratedMemory`, approved style examples in `MessageStyleExample`, message volume, and readiness score).
-  2. *Prompt Composer*: Visual multi-layer editor backed by `GET` and `PUT` `/api/admin/assistant-studio/policy` persisting `tenant_policy` directly to `Tenant.assistant_policy`, provider overlay to `SmsPromptProfile`, and training notes / all 8 Style Lab priors (`warmth`, `directness`, `wit`, `sarcasm`, `patience`, `flirtiness`, `cheerfulness`, `chattiness`) to `SmsBootcampSettings`.
+  2. *Prompt Composer*: Visual multi-layer editor backed by `GET` and `PUT` `/api/admin/assistant-studio/policy` persisting `tenant_policy` directly to `Tenant.assistant_policy`, the enlarged resizable Tier 5 **Main AI System Prompt & Voice Instructions** editor (`min-h-[280px]`, with live character count badge) to `SmsPromptProfile`, and training notes / all 8 Style Lab priors (`warmth`, `directness`, `wit`, `sarcasm`, `patience`, `flirtiness`, `cheerfulness`, `chattiness`) to `SmsBootcampSettings`. When a tenant has exactly one active provider, Assistant Studio automatically selects that provider on initial load (unless the operator has already picked a scope), while keeping `Tenant Default (All Providers)` available in the selector.
   3. *Simulator Sandbox*: Conversational simulation turns backed by `POST /api/admin/assistant-studio/simulate`, executing `RuntimeContext`, `PromptPolicyAssembler`, and `AssistantToolEngine` against live database tables with full 8-trait `StyleLabPriors` telemetry.
   4. *Example Library*: Live CRUD operations on `MessageStyleExample` via `GET`, `POST`, `PUT`, `DELETE` `/api/admin/assistant-studio/examples`. Platform seeds (`tenant_id === null`) are locked system-wide with read-only badges and disabled mutation controls. Tenant-owned examples support full edit, active toggle, and deletion.
   5. *Knowledge Review & Curator*: Human-in-the-loop review queue, real OpenAI 1536-dim embedding status & backfill, inline proposal editing & AI redraft, bulk approval, historical SMS pair mining modal, 11-check Knowledge Integrity Audit with 409 stale-revision protection, and tenant-scoped Knowledge Files (CRUD, search, line purge, 2 MiB cap).
@@ -30,12 +30,12 @@ This module deliberately avoids direct SQL execution by LLM models, exposure of 
 ├── app/main.py                         # Mounts router under /api/admin/assistant-studio
 ├── tests/test_assistant_studio_api.py  # Comprehensive integration test suite
 └── frontend/src/pages/admin/assistant-studio/
-    ├── index.tsx                         # Master shell: Provider Selector, Channel Pills, 8-Tab Navigation
+    ├── index.tsx                         # Master shell: Provider Selector (with single-provider auto-selection), Channel Pills, 8-Tab Navigation
     ├── types.ts                         # Strongly typed TypeScript interfaces matching backend models
     ├── README.md                        # Living module architecture documentation
     └── tabs/
         ├── overview-tab.tsx             # Tab 1: Live database stats & channel orchestration
-        ├── prompt-composer-tab.tsx      # Tab 2: 10-tier hierarchy editor, 8-trait Style Lab sliders, persistent Tenant Policy
+        ├── prompt-composer-tab.tsx      # Tab 2: 10-tier hierarchy editor, enlarged Tier 5 Main AI System Prompt editor with char count, 8-trait Style Lab sliders, persistent Tenant Policy
         ├── simulator-tab.tsx            # Tab 3: Interactive chat simulator with live tool execution, 8-trait priors & prompt assembly
         ├── example-library-tab.tsx      # Tab 4: MessageStyleExample CRUD, platform seed read-only lockdown, edit modal
         ├── knowledge-curator-tab.tsx    # Tab 5: Truthful KnowledgeProposal curation (canonical badges, destination routing)
@@ -45,10 +45,10 @@ This module deliberately avoids direct SQL execution by LLM models, exposure of 
 ```
 
 ### Key Files:
-- [index.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/assistant-studio/index.tsx): Main layout coordinating active provider and channel selection with sub-tab routing.
+- [index.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/assistant-studio/index.tsx): Main layout coordinating active provider (auto-selecting the sole active provider on initial load when a tenant has exactly one, while retaining `Tenant Default (All Providers)`) and channel selection with sub-tab routing.
 - [types.ts](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/assistant-studio/types.ts): TypeScript type definitions matching Pydantic response models.
 - [app/api/routers/assistant_studio.py](file:///f:/Projects/fastapi_bookings/app/api/routers/assistant_studio.py): Backend FastAPI router providing all administrative and simulation endpoints.
-- [tabs/prompt-composer-tab.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/assistant-studio/tabs/prompt-composer-tab.tsx): 10-tier prompt hierarchy visualizer and Style Lab controls.
+- [tabs/prompt-composer-tab.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/assistant-studio/tabs/prompt-composer-tab.tsx): 10-tier prompt hierarchy visualizer, enlarged resizable Tier 5 Main AI System Prompt & Voice Instructions editor (`min-h-[280px]`) with live character count badge, and Style Lab controls.
 - [tabs/knowledge-curator-tab.tsx](file:///f:/Projects/fastapi_bookings/frontend/src/pages/admin/assistant-studio/tabs/knowledge-curator-tab.tsx): 4-screen epistemic knowledge curation interface.
 
 ---

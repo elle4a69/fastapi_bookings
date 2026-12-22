@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { apiClient } from '@/lib/api';
 import { Badge } from '@/components/ui/badge';
@@ -54,6 +54,7 @@ export default function AssistantStudioPage() {
     { id: null, name: 'Tenant Default (All Providers)', is_active: true },
   ]);
   const [selectedProviderId, setSelectedProviderId] = useState<number | null>(null);
+  const userSelectedProviderRef = useRef(false);
 
   // Channel Neutrality Indicator & Selector
   const [activeChannel, setActiveChannel] = useState<ChannelType>('sms');
@@ -67,16 +68,24 @@ export default function AssistantStudioPage() {
         if (!isMounted) return;
         const list = Array.isArray(res) ? res : res?.data || [];
         if (list.length > 0) {
+          const mappedProviders: ProviderItem[] = list.map((p: any) => ({
+            id: Number(p.id),
+            name: p.name || `Provider #${p.id}`,
+            email: p.email,
+            is_active: p.is_active ?? p.active ?? true,
+          }));
           const mapped: ProviderItem[] = [
             { id: null, name: 'Tenant Default (All Providers)', is_active: true },
-            ...list.map((p: any) => ({
-              id: Number(p.id),
-              name: p.name || `Provider #${p.id}`,
-              email: p.email,
-              is_active: p.active ?? true,
-            })),
+            ...mappedProviders,
           ];
           setProviders(mapped);
+
+          const activeProviders = mappedProviders.filter(
+            (p) => p.is_active && p.id !== null && Number.isFinite(p.id)
+          );
+          if (!userSelectedProviderRef.current && activeProviders.length === 1) {
+            setSelectedProviderId(activeProviders[0].id);
+          }
         }
       })
       .catch(() => {
@@ -133,6 +142,7 @@ export default function AssistantStudioPage() {
             <select
               value={selectedProviderId ?? ''}
               onChange={(e) => {
+                userSelectedProviderRef.current = true;
                 const val = e.target.value === '' ? null : Number(e.target.value);
                 setSelectedProviderId(val);
                 toast.info(

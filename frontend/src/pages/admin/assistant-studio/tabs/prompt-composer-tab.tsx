@@ -312,14 +312,19 @@ export const PromptComposerTab: React.FC<PromptComposerTabProps> = ({ selectedPr
                 </div>
 
                 <div>
-                  <Label className="text-xs text-muted-foreground">
-                    Provider Instructions & Voice Overlay (Cannot override Tier 1 or Tier 2):
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="text-xs font-medium text-foreground">
+                      Main AI System Prompt & Voice Instructions (Cannot override Tier 1 or Tier 2):
+                    </Label>
+                    <Badge variant="outline" className="text-[10px] font-mono">
+                      {providerOverlay.length.toLocaleString()} chars
+                    </Badge>
+                  </div>
                   <Textarea
                     value={providerOverlay}
                     onChange={(e) => setProviderOverlay(e.target.value)}
-                    className="font-mono text-xs min-h-[85px] mt-1 resize-y"
-                    placeholder="Enter provider-specific instructions and conversational style..."
+                    className="font-mono text-xs min-h-[280px] mt-1.5 resize-y"
+                    placeholder="Enter the main AI system prompt, provider-specific instructions, and conversational voice style..."
                   />
                 </div>
 
