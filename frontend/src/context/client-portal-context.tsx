@@ -23,15 +23,14 @@ interface ClientPortalContextType {
   tenantSlug: string;
   isAuthenticated: boolean;
   isLoading: boolean;
-  sendOtp: (phoneOrEmail: string) => Promise<{
+  sendOtp: (phoneOrEmail: string, providerId: number) => Promise<{
     ok: boolean;
     message: string;
-    demo_code?: string;
-    active_code?: string;
+    challenge_id: string;
   }>;
   verifyOtp: (
     phoneOrEmail: string,
-    code: string
+    code: string, challengeId: string, providerId: number
   ) => Promise<{ ok: boolean; client?: ClientProfile; error?: string }>;
   logout: () => void;
   refreshClient: () => Promise<void>;
@@ -142,20 +141,19 @@ export const ClientPortalProvider: React.FC<{ children: React.ReactNode }> = ({
     refreshClient();
   }, [refreshClient]);
 
-  const sendOtp = async (phoneOrEmail: string) => {
+  const sendOtp = async (phoneOrEmail: string, providerId: number) => {
     const res = await clientApi<{
       ok: boolean;
       message: string;
-      demo_code?: string;
-      active_code?: string;
+      challenge_id: string;
     }>("/api/portal/auth/send-otp", {
       method: "POST",
-      data: { phone_or_email: phoneOrEmail },
+      data: { phone_or_email: phoneOrEmail, provider_id: providerId },
     });
     return res;
   };
 
-  const verifyOtp = async (phoneOrEmail: string, code: string) => {
+  const verifyOtp = async (phoneOrEmail: string, code: string, challengeId: string, providerId: number) => {
     try {
       const res = await clientApi<{
         ok: boolean;
@@ -166,7 +164,7 @@ export const ClientPortalProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       }>("/api/portal/auth/verify-otp", {
         method: "POST",
-        data: { phone_or_email: phoneOrEmail, code },
+        data: { phone_or_email: phoneOrEmail, code, challenge_id: challengeId, provider_id: providerId },
       });
 
       if (res.ok && res.data) {

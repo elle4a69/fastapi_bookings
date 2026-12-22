@@ -64,3 +64,12 @@ Validate this Living Documentation file against Rule 10 standards:
 ```bash
 .venv\Scripts\python.exe scripts/verify_living_docs.py --root . --path app/schemas/README.md
 ```
+
+Portal OTP requests require an Australian mobile and provider ID. Verification additionally requires the returned challenge ID and six-digit code. Fixed demo codes and email-only sign-in are not accepted. Client names belong to individual bookings, not the shared profile.
+
+
+## Google outbound staged delivery
+
+Google Calendar status exposes outbound state and tenant-scoped pending/error counts without revealing credentials or booking details.
+
+PlatformTenantDiagnostics includes sms_usage_delivery counts by state and the sms_usage_dispatch_enabled configuration flag. Billing ingest receipt does not establish invoice processing or worker uptime.

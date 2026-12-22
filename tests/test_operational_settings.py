@@ -259,7 +259,7 @@ def test_centralized_blocked_contacts_merge_and_unblock_preserves_audit(
     items_a = {item["phone_e164"]: item for item in list_a.json()["items"]}
     assert set(items_a.keys()) == {"+61411222333", "+61499888777"}
     assert set(items_a["+61411222333"]["sources"]) == {"conversation_block", "sms_opt_out"}
-    assert items_a["+61411222333"]["client_name"] == "Blocked Bob"
+    assert items_a["+61411222333"]["client_name"] is None
 
     # Unblock +61411222333 on Tenant A
     unblock_resp = client.delete(

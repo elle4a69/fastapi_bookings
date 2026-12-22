@@ -47,6 +47,7 @@ from .. import scheduling_service, slot_allocation_service
 from ..scheduling_utils import resolve_effective_buffers
 from ..outbox_service import create_outbox_event
 from ..sms.arrival_event_broker import arrival_event_broker
+from ..sms.transports.base import normalize_sms_destination
 from .itinerary_service import recalculate_provider_itinerary
 
 logger = logging.getLogger(__name__)
@@ -261,40 +262,31 @@ def _check_slot_conflicts(
     return None
 
 
+class SmsClientIdentityNeedsReview(ValueError):
+    """The conversation cannot be safely linked to exactly one client."""
+
+
 def _lookup_existing_client(
-    db: Session,
-    *,
-    tenant_id: int,
-    conversation: SmsConversation,
+    db: Session, *, tenant_id: int, conversation: SmsConversation,
     proposal_client_id: Optional[int] = None,
 ) -> Optional[Client]:
-    """Find an existing tenant-scoped client linked to the proposal or conversation."""
-    candidate_id = proposal_client_id or conversation.client_id
-    if candidate_id is not None:
-        client = (
-            db.query(Client)
-            .filter(
-                Client.id == candidate_id,
-                Client.tenant_id == tenant_id,
-                Client.deleted_at.is_(None),
-            )
-            .first()
-        )
-        if client:
-            return client
-
-    phone = (conversation.customer_address or "").strip()
-    if phone:
-        return (
-            db.query(Client)
-            .filter(
-                Client.tenant_id == tenant_id,
-                Client.phone == phone,
-                Client.deleted_at.is_(None),
-            )
-            .first()
-        )
-    return None
+    """Match the sender's normalized phone and reject ambiguous or mismatched links."""
+    phone = normalize_sms_destination(conversation.customer_address or "")
+    if not phone:
+        raise SmsClientIdentityNeedsReview()
+    rows = []
+    for client in db.query(Client).filter(Client.tenant_id == tenant_id,
+            Client.phone.is_not(None), Client.deleted_at.is_(None)).yield_per(500):
+        if normalize_sms_destination(client.phone) == phone:
+            rows.append(client)
+            if len(rows) > 1:
+                raise SmsClientIdentityNeedsReview()
+    linked_ids = {value for value in (proposal_client_id, conversation.client_id) if value is not None}
+    if len(linked_ids) > 1 or (linked_ids and (not rows or rows[0].id not in linked_ids)):
+        raise SmsClientIdentityNeedsReview()
+    if rows and not rows[0].active:
+        raise SmsClientIdentityNeedsReview()
+    return rows[0] if rows else None
 
 
 def get_active_sms_proposal(
@@ -450,11 +442,11 @@ def propose_sms_booking(
         }
 
     # Fail-closed check 2: Management approval required on existing client
-    existing_client = _lookup_existing_client(
-        db,
-        tenant_id=tenant_id,
-        conversation=conversation,
-    )
+    try:
+        existing_client = _lookup_existing_client(db, tenant_id=tenant_id, conversation=conversation)
+    except SmsClientIdentityNeedsReview:
+        return {"success": False, "requires_escalation": True, "escalation_reason": "client_identity_ambiguous",
+                "error": "Client identity needs staff review before booking."}
     if existing_client and existing_client.management_approval_required:
         return {
             "success": False,
@@ -713,17 +705,18 @@ def confirm_sms_booking_proposal(
         return {"success": False, "status": "invalid_mode", "error": str(exc)}
 
     # Resolve or create tenant-scoped Client
-    client_obj = _lookup_existing_client(
-        db,
-        tenant_id=tenant_id,
-        conversation=conversation,
-        proposal_client_id=proposal.client_id,
-    )
+    try:
+        client_obj = _lookup_existing_client(db, tenant_id=tenant_id, conversation=conversation,
+                                             proposal_client_id=proposal.client_id)
+    except SmsClientIdentityNeedsReview:
+        return {"success": False, "requires_escalation": True, "escalation_reason": "client_identity_ambiguous",
+                "error": "Client identity needs staff review before booking."}
     if not client_obj:
         client_obj = Client(
             tenant_id=tenant_id,
-            name=(proposal.client_name or "").strip() or "SMS Client",
-            phone=(conversation.customer_address or "").strip() or None,
+            # The appointment name is recorded on the booking, never this identity.
+            name=None,
+            phone=normalize_sms_destination(conversation.customer_address),
             active=True,
             management_approval_required=False,
         )
@@ -810,6 +803,7 @@ def confirm_sms_booking_proposal(
     booking = Booking(
         tenant_id=tenant_id,
         client_id=client_obj.id,
+        client_name=proposal.client_name,
         provider_id=provider_obj.id,
         service_id=service_obj.id,
         location_id=location_obj.id if location_obj else None,

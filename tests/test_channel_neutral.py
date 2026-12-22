@@ -282,7 +282,8 @@ def test_compatibility_facade_with_legacy_sms(db_session, setup_channel_test_dat
     assert adapted_conv.id == sms_conv.id
     assert adapted_conv.channel_type == ChannelType.SMS
     assert adapted_conv.contact_identifier == client.phone
-    assert adapted_conv.contact_name == client.name
+    assert adapted_conv.contact_name is None
+    assert client.name == "Alice Inbound"
     assert adapted_conv.metadata_payload["is_legacy_sms"] is True
 
     # 5. Read detail with messages through facade

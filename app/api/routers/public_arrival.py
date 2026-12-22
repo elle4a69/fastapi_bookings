@@ -597,6 +597,7 @@ async def post_public_arrival_reschedule(
                 author_type="system",
                 status="queued",
                 client_request_id=f"public-reschedule:{updated_booking.id}:{int(new_start_utc.timestamp())}",
+                commit_metering=False,
                 ai_metadata={
                     "arrival_session_id": scoped.session.id,
                     "booking_id": updated_booking.id,

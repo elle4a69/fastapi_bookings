@@ -206,8 +206,8 @@ async def app_lifespan(app: FastAPI):
     curator_worker_task = None
     arrival_alert_stop_event = None
     arrival_alert_worker_task = None
-    gcal_sync_stop_event = None
-    gcal_sync_worker_task = None
+    gcal_outbound_stop_event = None
+    gcal_outbound_worker_task = None
 
     if not os.getenv("PYTEST_CURRENT_TEST"):
         try:
@@ -250,21 +250,13 @@ async def app_lifespan(app: FastAPI):
             except Exception as exc:
                 logging.getLogger(__name__).warning("Failed starting curator worker: %s", exc)
 
-        if settings.GOOGLE_CALENDAR_SYNC_WORKER_ENABLED:
+        if settings.GOOGLE_CALENDAR_OUTBOUND_DURABLE_ENABLED:
             try:
-                from .services.calendar.google_calendar_service import (
-                    start_google_calendar_sync_worker_loop,
-                )
-                gcal_sync_stop_event = asyncio.Event()
-                gcal_sync_worker_task = asyncio.create_task(
-                    start_google_calendar_sync_worker_loop(
-                        interval_seconds=300.0,
-                        stop_event=gcal_sync_stop_event,
-                    )
-                )
-                logging.getLogger(__name__).info("Google Calendar background sync worker task started")
-            except Exception as exc:
-                logging.getLogger(__name__).warning("Failed starting Google Calendar sync worker: %s", exc)
+                from .services.calendar.google_outbound_dispatch import start_google_outbound_worker
+                gcal_outbound_stop_event = asyncio.Event()
+                gcal_outbound_worker_task = asyncio.create_task(start_google_outbound_worker(gcal_outbound_stop_event))
+            except Exception:
+                logging.getLogger(__name__).error("Google outbound worker could not start")
 
     # Codex Control Centre initialization and startup sweep
     try:
@@ -322,12 +314,12 @@ async def app_lifespan(app: FastAPI):
         except Exception as exc:
             logging.getLogger(__name__).warning("Curator worker shutdown error: %s", exc)
 
-    if gcal_sync_stop_event and gcal_sync_worker_task:
+    if gcal_outbound_stop_event and gcal_outbound_worker_task:
         try:
-            gcal_sync_stop_event.set()
-            await asyncio.wait_for(gcal_sync_worker_task, timeout=5.0)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Google Calendar sync worker shutdown error: %s", exc)
+            gcal_outbound_stop_event.set()
+            await asyncio.wait_for(gcal_outbound_worker_task, timeout=10.0)
+        except Exception:
+            logging.getLogger(__name__).warning("Google outbound worker shutdown did not complete")
 
     try:
         from .services.resident_agent import sentinel_scheduler

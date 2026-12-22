@@ -18,7 +18,7 @@ class ServiceMode(str, Enum):
 
 class BookingBase(BaseModel):
     client_id: Optional[int] = Field(None, description="Identifier of the client")
-    client_name: Optional[str] = Field(None, description="Name of the client for public bookings")
+    client_name: Optional[str] = Field(None, max_length=200, description="Name recorded for this booking")
     client_email: Optional[str] = Field(None, description="Email of the client for public bookings")
     client_phone: Optional[str] = Field(None, description="Phone of the client for public bookings")
     provider_id: int = Field(..., description="Identifier of the provider")
@@ -43,6 +43,7 @@ class BookingCreate(BookingBase):
 
 
 class BookingUpdate(BaseModel):
+    client_name: Optional[str] = Field(None, max_length=200, description="Name recorded for this booking")
     provider_id: Optional[int] = None
     service_id: Optional[int] = None
     start_time: Optional[datetime] = None
@@ -61,7 +62,7 @@ class BookingUpdate(BaseModel):
 
 class BookingClientInfo(BaseModel):
     id: int
-    name: str
+    name: Optional[str] = None
     email: Optional[str] = None
     phone: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)

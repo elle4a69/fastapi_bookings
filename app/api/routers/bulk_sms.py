@@ -344,7 +344,7 @@ def preview_historical_audience(
             BulkAudiencePreviewItem(
                 phone_e164=norm_phone,
                 client_id=client.id if client is not None else None,
-                name=client.name if client is not None else None,
+                name=None,
                 last_message_at=msg.occurred_at,
                 sample_snippet=snippet or None,
                 sms_account_id=conv.sms_account_id,
@@ -426,7 +426,7 @@ def export_messages_csv(
                     _escape_csv_cell(occurred_str),
                     _escape_csv_cell(msg.direction or ""),
                     _escape_csv_cell(conv.customer_address or ""),
-                    _escape_csv_cell(client.name if client is not None else ""),
+                    _escape_csv_cell(""),
                     _escape_csv_cell(msg.status or ""),
                     _escape_csv_cell(msg.body or ""),
                 ]

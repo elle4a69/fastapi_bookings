@@ -43,9 +43,8 @@ class ChannelCompatibilityFacade:
     @staticmethod
     def adapt_sms_conversation(sms_conv: SmsConversation) -> ConversationOut:
         """Project a legacy SmsConversation into the channel-neutral ConversationOut schema."""
+        # A conversation can span bookings with different names.
         client_name = None
-        if getattr(sms_conv, "client", None) and hasattr(sms_conv.client, "name"):
-            client_name = sms_conv.client.name
 
         metadata = {
             "is_legacy_sms": True,

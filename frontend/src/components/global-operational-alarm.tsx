@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { BellRing, Check, ExternalLink, VolumeX } from "lucide-react";
 import { toast } from "sonner";
@@ -12,6 +12,7 @@ import {
 } from "@/lib/api";
 import { isAndroidApp } from "@/lib/android-bridge";
 import { connectHeaderSse } from "@/lib/arrival-webrtc";
+import { isStaleArrivalActivation, rememberArrivalAcknowledgement } from "@/lib/arrival-alert-order";
 import {
   getIncomingAlarmSettings,
   playBookingAlarm,
@@ -120,6 +121,7 @@ export function GlobalOperationalAlarm() {
   const { user } = useAuth();
   const isAuthenticated = Boolean(user || getAdminAccessToken());
   const [alerts, setAlerts] = useState<ActiveOperationalAlert[]>([]);
+  const acknowledgedArrivals = useRef(new Set<string>());
   const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
 
   // Unlock Web Audio on first user interaction (skipped inside Android WebView where native ForegroundService plays hardware audio)
@@ -179,6 +181,7 @@ export function GlobalOperationalAlarm() {
 
   useEffect(() => {
     if (!isAuthenticated) {
+      acknowledgedArrivals.current.clear();
       return;
     }
 
@@ -250,6 +253,7 @@ export function GlobalOperationalAlarm() {
             (typeof payload.targetAlertId === "string" && payload.targetAlertId.trim()) ||
             (typeof payload.alertId === "string" && payload.alertId.trim()) ||
             "";
+          rememberArrivalAcknowledgement(eventType, targetId, acknowledgedArrivals.current);
           setAlerts((prev) => {
             if (targetId === "workflow:all") {
               return prev.filter((item) => item.category !== "appointment_workflow");
@@ -272,7 +276,7 @@ export function GlobalOperationalAlarm() {
         }
 
         const parsed = parseAlertEnvelope(payload);
-        if (!parsed) return;
+        if (!parsed || isStaleArrivalActivation(eventType, parsed.alertId, acknowledgedArrivals.current)) return;
 
         triggerAudioForAlert(parsed);
         if (

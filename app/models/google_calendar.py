@@ -2,7 +2,7 @@
 
 Stores Fernet-encrypted OAuth access/refresh tokens (domain-separated from
 SMS credentials), outbound booking-to-Google-event links, and inbound
-Google Calendar busy blocks used by the availability engine and admin calendar.
+Historical Google Calendar busy blocks retained for compatibility and never used for app availability.
 """
 
 from __future__ import annotations
@@ -193,7 +193,7 @@ class GoogleCalendarEventLink(Base):
 
 
 class GoogleCalendarBusyBlock(Base):
-    """Inbound busy interval pulled from Google Calendar (stored in UTC, zero PII)."""
+    """Historical imported interval; never an application availability constraint."""
 
     __tablename__ = "google_calendar_busy_blocks"
     __table_args__ = (

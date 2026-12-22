@@ -11,6 +11,7 @@ from ...models.booking import Booking
 from ...models.location import Location
 from ...services.scheduling_service import compute_availability, allocate_resources, release_resources
 from ...services.outbox_service import create_outbox_event
+from ...services.sms.transports.base import normalize_sms_destination
 
 logger = logging.getLogger(__name__)
 
@@ -266,16 +267,24 @@ def create_booking(
             return {"booking_id": existing.id, "status": existing.status.value, "duplicate": True}
 
     # 1. Resolve or create Client
-    client = db.query(Client).filter(
-        Client.tenant_id == tenant_id,
-        Client.phone == client_phone
-    ).first()
-    
+    normalized_phone = normalize_sms_destination(client_phone)
+    if not normalized_phone:
+        raise ValueError("Invalid client phone number.")
+    matches = []
+    for candidate in db.query(Client).filter(
+        Client.tenant_id == tenant_id, Client.phone.is_not(None),
+        Client.deleted_at.is_(None),
+    ).yield_per(500):
+        if normalize_sms_destination(candidate.phone) == normalized_phone:
+            matches.append(candidate)
+            if len(matches) > 1:
+                raise ValueError("Client phone is ambiguous; staff review is required.")
+    client = matches[0] if matches else None
+
     if not client:
         client = Client(
             tenant_id=tenant_id,
-            name=client_name,
-            phone=client_phone,
+            phone=normalized_phone,
             active=True
         )
         db.add(client)
@@ -292,6 +301,7 @@ def create_booking(
     booking = Booking(
         tenant_id=tenant_id,
         client_id=client.id,
+        client_name=client_name,
         provider_id=provider_id,
         service_id=service_id,
         start_time=start_time,

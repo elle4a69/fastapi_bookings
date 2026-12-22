@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ...models.bulk_sms import BulkSmsCampaign, BulkSmsRecipient, SmsOptOut
@@ -26,9 +26,6 @@ from ...schemas.bulk_sms import (
     validate_iana_timezone,
 )
 from ..platform_billing.entitlement_guard import (
-    ENTITLEMENT_SMS_ENABLED,
-    ENTITLEMENT_SMS_MONTHLY_MESSAGES,
-    EntitlementGuardService,
     EntitlementRequiredError,
     QuotaExceededError,
 )
@@ -430,7 +427,8 @@ def _render_campaign_body(
     recipient_name: Optional[str],
     include_opt_out_footer: bool,
 ) -> str:
-    safe_name = (recipient_name or "").strip() or "there"
+    # Campaigns do not identify a specific booking; use a neutral greeting.
+    safe_name = "there"
     rendered = template.replace("{name}", safe_name).strip()
     if include_opt_out_footer and "stop" not in rendered.lower():
         rendered = f"{rendered}\n{OPT_OUT_FOOTER}"
@@ -486,13 +484,13 @@ def create_campaign(
             norm = _normalize_phone(client.phone)
             if not norm or norm in deduped:
                 continue
-            deduped[norm] = (client, client.name)
+            deduped[norm] = (client, None)
 
     for manual in payload.manual_recipients:
         norm = _normalize_phone(manual.phone)
         if not norm or norm in deduped:
             continue
-        deduped[norm] = (None, manual.name)
+        deduped[norm] = (None, None)
 
     if not deduped:
         raise BulkSmsValidationError(
@@ -696,14 +694,14 @@ def retry_failed_campaign(
         raise BulkSmsConflictError(
             f"Cannot retry failed recipients while campaign is '{campaign.status}'."
         )
-    failed_count = (
-        db.query(BulkSmsRecipient)
-        .filter(
-            BulkSmsRecipient.campaign_id == campaign.id,
-            BulkSmsRecipient.status == "failed",
-        )
-        .count()
+    from .quota_reservations import UNCONFIRMED
+    retryable_recipients = db.query(BulkSmsRecipient).filter(
+        BulkSmsRecipient.campaign_id == campaign.id,
+        BulkSmsRecipient.status == "failed",
+        or_(BulkSmsRecipient.error_code.is_(None),
+            BulkSmsRecipient.error_code.notin_(("INTERRUPTED_SEND", UNCONFIRMED))),
     )
+    failed_count = retryable_recipients.count()
     if failed_count == 0:
         raise BulkSmsConflictError("Campaign has no failed recipients to retry.")
 
@@ -721,10 +719,7 @@ def retry_failed_campaign(
         )
 
     now = datetime.now(timezone.utc)
-    db.query(BulkSmsRecipient).filter(
-        BulkSmsRecipient.campaign_id == campaign.id,
-        BulkSmsRecipient.status == "failed",
-    ).update(
+    retryable_recipients.update(
         {
             "status": "pending",
             "error_code": None,
@@ -885,7 +880,10 @@ async def process_bulk_sms_campaigns(
        enforcing fail-closed IANA send windows, per-minute campaign rate caps,
        account throughput limits, dispatch-time opt-out checks, and quota pauses.
     """
+    from .quota_reservations import UNCONFIRMED, bulk_key, reserve_sms_usage, settle_sms_usage
+
     now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    is_pg = db.get_bind().dialect.name == "postgresql"
     summary = {
         "recovered_interrupted": 0,
         "promoted_scheduled": 0,
@@ -904,10 +902,13 @@ async def process_bulk_sms_campaigns(
     )
     if tenant_id is not None:
         stale_query = stale_query.filter(BulkSmsRecipient.tenant_id == tenant_id)
+    if is_pg:
+        stale_query = stale_query.with_for_update(skip_locked=True)
     stale_recipients = stale_query.all()
     if stale_recipients:
         affected_campaigns = set()
         for rcpt in stale_recipients:
+            settle_sms_usage(db, rcpt.tenant_id, bulk_key(rcpt.tenant_id, rcpt.id), "unknown")
             rcpt.status = "failed"
             rcpt.error_code = "INTERRUPTED_SEND"
             rcpt.lease_token = None
@@ -946,7 +947,6 @@ async def process_bulk_sms_campaigns(
         running_query = running_query.filter(BulkSmsCampaign.tenant_id == tenant_id)
     running_campaigns = running_query.order_by(BulkSmsCampaign.id.asc()).all()
 
-    is_pg = (db.get_bind().dialect.name == "postgresql") if db.get_bind() else False
     window_cutoff = now_utc - timedelta(seconds=60)
 
     for campaign in running_campaigns:
@@ -1060,7 +1060,7 @@ async def process_bulk_sms_campaigns(
 
         # Fetch up to dispatch_budget pending recipients (plus a small buffer for opt-out skips)
         rcpt_query = (
-            db.query(BulkSmsRecipient)
+            db.query(BulkSmsRecipient.id)
             .filter(
                 BulkSmsRecipient.campaign_id == campaign.id,
                 BulkSmsRecipient.status == "pending",
@@ -1068,15 +1068,24 @@ async def process_bulk_sms_campaigns(
             .order_by(BulkSmsRecipient.position.asc(), BulkSmsRecipient.id.asc())
             .limit(dispatch_budget)
         )
-        if is_pg:
-            rcpt_query = rcpt_query.with_for_update(skip_locked=True)
-        candidates = rcpt_query.all()
+        candidate_ids = [row.id for row in rcpt_query.all()]
 
         adapter = get_transport_adapter(account.transport_type)
         paused_mid_campaign = False
         sent_in_tick = 0
 
-        for rcpt in candidates:
+        for recipient_id in candidate_ids:
+            # The previous iteration committed before transport. Reclaim each
+            # still-pending recipient; a previously selected row is not a lease.
+            recipient_query = db.query(BulkSmsRecipient).filter_by(
+                id=recipient_id, tenant_id=campaign.tenant_id, campaign_id=campaign.id,
+                status="pending",
+            )
+            if is_pg:
+                recipient_query = recipient_query.with_for_update(skip_locked=True)
+            rcpt = recipient_query.populate_existing().one_or_none()
+            if rcpt is None:
+                continue
             # 1. Dispatch-time opt-out & consent re-check
             client = None
             if rcpt.client_id is not None:
@@ -1100,19 +1109,20 @@ async def process_bulk_sms_campaigns(
                 summary["skipped_opt_out"] += 1
                 continue
 
-            # 2. Entitlement & quota check before committing 'sending'
+            # 2. Reserve quota atomically with the carrier-attempt lease.
+            reservation_key = bulk_key(campaign.tenant_id, rcpt.id)
             try:
-                if not EntitlementGuardService.has_entitlement(
-                    db, campaign.tenant_id, ENTITLEMENT_SMS_ENABLED, True
-                ):
-                    raise EntitlementRequiredError(ENTITLEMENT_SMS_ENABLED)
-                EntitlementGuardService.check_quota(
-                    db=db,
-                    tenant_id=campaign.tenant_id,
-                    quota_key=ENTITLEMENT_SMS_MONTHLY_MESSAGES,
-                    requested_quantity=1,
-                    raise_exception=True,
+                _, reserved = reserve_sms_usage(
+                    db, campaign.tenant_id, reservation_key, "bulk", occurred_at=now_utc,
                 )
+                if not reserved:
+                    rcpt.status = "failed"
+                    rcpt.error_code = UNCONFIRMED
+                    rcpt.updated_at = now_utc
+                    campaign.failed_count += 1
+                    db.commit()
+                    summary["failed"] += 1
+                    continue
             except QuotaExceededError:
                 campaign.status = "paused"
                 campaign.paused_at = now_utc
@@ -1132,6 +1142,13 @@ async def process_bulk_sms_campaigns(
                 summary["paused"] += 1
                 break
 
+            # Pending legacy templates may contain a client-wide name. Re-render
+            # them neutrally before committing the send lease; sent history stays intact.
+            if "{name}" in campaign.body_template:
+                rcpt.rendered_body = _render_campaign_body(
+                    campaign.body_template, None, campaign.include_opt_out_footer
+                )
+
             # 3. Commit 'sending' lease BEFORE carrier I/O (crash-safe)
             lease_token = str(uuid.uuid4())
             rcpt.status = "sending"
@@ -1145,10 +1162,19 @@ async def process_bulk_sms_campaigns(
             command = OutboundSmsCommand(
                 to=rcpt.phone_e164,
                 body=rcpt.rendered_body,
-                idempotency_key=f"bulk-{campaign.id}-{rcpt.id}",
+                idempotency_key=f"bulk-{campaign.id}-{rcpt.id}-{rcpt.attempt_count}",
             )
             try:
                 result = await adapter.send(account, command)
+                # Never update a recipient after another worker recovered its
+                # expired lease. Reconciliation retains that uncertain usage.
+                rcpt = db.query(BulkSmsRecipient).filter_by(
+                    id=recipient_id, tenant_id=campaign.tenant_id, lease_token=lease_token,
+                    status="sending",
+                ).populate_existing().with_for_update().one_or_none()
+                if rcpt is None:
+                    db.rollback()
+                    continue
                 if result.status == "success":
                     rcpt.status = "sent"
                     rcpt.provider_message_id = result.provider_message_id
@@ -1161,14 +1187,7 @@ async def process_bulk_sms_campaigns(
                     campaign.last_dispatched_at = now_utc
                     campaign.updated_at = now_utc
 
-                    EntitlementGuardService.record_usage_with_deduplication(
-                        db=db,
-                        tenant_id=campaign.tenant_id,
-                        meter_key="sms_outbound",
-                        quantity=1,
-                        idempotency_key=f"bulk_sms:{campaign.tenant_id}:rcpt_{rcpt.id}",
-                        occurred_at=now_utc,
-                    )
+                    settle_sms_usage(db, campaign.tenant_id, reservation_key, "accepted")
 
                     if not campaign.hide_from_thread:
                         conv = (
@@ -1204,9 +1223,9 @@ async def process_bulk_sms_campaigns(
                     sent_in_tick += 1
                 else:
                     rcpt.status = "failed"
-                    rcpt.error_code = (
-                        result.error_code or result.error_message or "SEND_FAILED"
-                    )[:128]
+                    rcpt.error_code = UNCONFIRMED if result.retryable else "SEND_REJECTED"
+                    settle_sms_usage(db, campaign.tenant_id, reservation_key,
+                                     "unknown" if result.retryable else "rejected")
                     rcpt.lease_token = None
                     rcpt.lease_expires_at = None
                     rcpt.updated_at = now_utc
@@ -1214,11 +1233,13 @@ async def process_bulk_sms_campaigns(
                     campaign.updated_at = now_utc
                     db.commit()
                     summary["failed"] += 1
-            except Exception as exc:
+            except Exception:
                 db.rollback()
                 rcpt_ref = (
                     db.query(BulkSmsRecipient)
-                    .filter(BulkSmsRecipient.id == rcpt.id)
+                    .filter_by(id=recipient_id, tenant_id=campaign.tenant_id,
+                               lease_token=lease_token, status="sending")
+                    .with_for_update()
                     .first()
                 )
                 camp_ref = (
@@ -1227,8 +1248,9 @@ async def process_bulk_sms_campaigns(
                     .first()
                 )
                 if rcpt_ref is not None:
+                    settle_sms_usage(db, campaign.tenant_id, reservation_key, "unknown")
                     rcpt_ref.status = "failed"
-                    rcpt_ref.error_code = f"{type(exc).__name__}"[:128]
+                    rcpt_ref.error_code = UNCONFIRMED
                     rcpt_ref.lease_token = None
                     rcpt_ref.lease_expires_at = None
                     rcpt_ref.updated_at = now_utc

@@ -1,5 +1,7 @@
 # HTTP REST API Layer (`app/api/routers`)
 
+> **Google Calendar is outbound-only.** The application calendar, native working hours and manual blocks determine availability. Historical Google busy rows remain stored but are ignored; explicit user-initiated disconnect retains its existing cleanup behavior. New consent requests use the CalendarList read-only and events scopes; prior grants are not automatically revoked. Older inbound-import descriptions below are historical and do not describe current behavior.
+
 ### Platform-only route dependency
 
 Mounted Control Centre, resident-agent, and platform-support routes depend on
@@ -374,3 +376,45 @@ Designed specifically for Kubernetes pod readiness probes and AWS/GCP Applicatio
 
 
 
+
+
+## Client identity and booking safety (remediation)
+
+Public widget and full-page booking submissions bind the booking to the tenant-scoped authenticated client; an arbitrary client ID or supplied phone number is not proof of ownership. Portal client tokens and scoped public client tokens are accepted by `get_verified_client`; conflicting credentials are rejected. Existing public registration does not prove phone ownership, so verified onboarding and end-to-end frontend integration remain release blockers. Guest booking without a client token is not supported by these routes. Public client identification requires same-tenant staff authentication, accepts phone/email in the request body, returns only the ID and creation flag, and rejects multiple exact matches. Device registration requires an authenticated same-tenant owner and prevents token reassignment.
+
+Portal rescheduling checks availability and updates slot/resource allocations and booking events in one transaction. Cancellation releases allocations and emits the cancellation event. Both publish a calendar refresh and schedule optional Google synchronization; this background synchronization is not a durable delivery guarantee.
+
+Bulk SMS audience previews and message exports do not expose legacy shared client names; only booking records carry appointment names.
+
+Unlinked client disputes display the client ID rather than the historical shared client name; disputes tied to a booking use that booking’s recorded name.
+
+
+Website chat starts a fresh anonymous conversation without linking unverified contact details to a client. Continuations and history require the tenant/conversation-bound X-Chat-Session-Token header. Previous website chat tokens are invalidated; existing client records are not modified.
+
+The staff-only website-contact endpoint is tenant scoped and returns visitor-supplied contact as unverified metadata, never as client identity.
+
+### Verified mobile booking and portal sign-in
+
+Public bookings now require `X-Booking-Verification`, obtained from `/api/public/phone-verification/challenge` and `/verify` after selecting a service and provider. The credential is scoped to the tenant, client, provider, service and current normalized phone; ordinary client tokens are not phone ownership evidence. The widget booking endpoint accepts the same credential and rejects provider or service changes. The challenge is one-use and its code is not returned in the response.
+
+Portal sign-in uses `/api/portal/auth/providers`, `/send-otp` and `/verify-otp`; callers must submit the selected provider and challenge ID. Legacy portal credentials and the previous fixed/demo OTPs are invalid. Portal access tokens are tied to the current phone and cease working if it changes. A provider with no unique active supported SMS account cannot send a code. Email-only portal sign-in is not available. The recipient sees their own profile, while historic client names are not presented as booking names.
+
+The former password-only public-client registration and login return 410 because they could preclaim a phone without proof. Existing credentials and records are retained; clients use mobile portal sign-in. Anonymous public contact creation is disabled. The public self-profile accepts only a phone-verified portal token, excludes staff-only fields and does not allow phone edits until a separate verified-change workflow exists. External clients relying on the retired contracts require migration.
+
+Phone verification fails closed if Redis or the PostgreSQL identity constraint is unavailable. The mobile uniqueness migration rejects active equivalent Australian numbers within a tenant; existing duplicates stop the migration for staff review and are never merged. Non-Australian numbers are unaffected by the index but cannot use this SMS verification flow. Full production migration-chain validation and real provider delivery remain required.
+
+
+## Google outbound staged delivery
+
+Google Calendar status includes outbound paused/enabled/unavailable state and tenant-scoped pending/error counts. Booking delivery stays paused by default.
+
+SMS draft approvals and manual retries reserve quota before queueing. A message with an unconfirmed carrier outcome cannot be explicitly retried through the ordinary retry routes. The generic usage intake does not accept SMS meters or reserved SMS event identifiers. Platform-owner billing diagnostics expose tenant-scoped counts for reservation, carrier review, billing receipt and legacy reconciliation.
+
+Public-arrival reschedule queues its SMS confirmation within the reschedule transaction; the route owns the final commit or rollback.
+
+Mobile Message account credentials may include `mobilemessage_signing_secret`; account responses expose only a credential-present boolean and never the signing value. A blank update preserves the existing secret.
+
+
+## Google outbound-only behavior
+
+The app never pulls Google events for availability. Google may mirror app booking create, update and cancellation when the staged outbound worker is enabled. The existing inbound worker flag is ignored. Legacy busy-block reads return an empty list; the former import action returns HTTP 410. No existing rows are deleted by this change.

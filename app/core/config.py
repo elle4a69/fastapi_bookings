@@ -68,6 +68,11 @@ class Settings(BaseSettings):
             return url.replace("sqlite://", "sqlite+aiosqlite://", 1)
         return url
 
+    # Verification request source accounting. Forwarded headers are ignored
+    # unless the socket peer is explicitly included in these CIDR ranges.
+    PHONE_VERIFICATION_TRUSTED_PROXIES: str = ""
+    PHONE_VERIFICATION_SOURCE_LIMIT: int = 100
+
     # Security
     SECRET_KEY: str = Field(
         "changeme",
@@ -100,7 +105,12 @@ class Settings(BaseSettings):
     )
     GOOGLE_CALENDAR_SYNC_WORKER_ENABLED: bool = Field(
         True,
-        description="Enable periodic 5-minute background Google Calendar inbound sync worker in FastAPI lifespan",
+        description="Legacy compatibility setting; Google Calendar inbound sync is disabled and this value is ignored",
+    )
+
+    GOOGLE_CALENDAR_OUTBOUND_DURABLE_ENABLED: bool = Field(
+        False,
+        description="Enable the staged PostgreSQL Google booking-update worker; default is paused",
     )
 
     # Logto Identity Configuration (WP1)
@@ -154,6 +164,9 @@ class Settings(BaseSettings):
     FLEXPRICE_API_KEY: str = Field(
         "test-flexprice-api-key",
         description="Flexprice API key",
+    )
+    SMS_USAGE_DISPATCH_ENABLED: bool = Field(
+        False, description="Allow the dedicated worker to submit confirmed SMS usage to Flexprice",
     )
     FLEXPRICE_WEBHOOK_SECRET: str = Field(
         "test-flexprice-webhook-secret",

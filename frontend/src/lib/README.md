@@ -111,3 +111,7 @@ Runtime checks confirm `getActiveTenantFromHost()` returns `null` for
 omits `X-Tenant` when no valid tenant host or `DEV` `VITE_DEV_TENANT` is set,
 and an anonymous `/api/admin/auth/me` request remains HTTP 401. Do not use real
 account credentials or create business records for this check.
+
+### Arrival alert ordering
+
+`arrival-alert-order.ts` provides a bounded current-session acknowledgement/closure tombstone for delayed arrival activation events. It leaves later arrival messages and workflow-case alerts untouched. Run `node --experimental-strip-types --test src/lib/arrival-alert-order.test.ts`.

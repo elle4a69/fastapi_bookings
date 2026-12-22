@@ -34,6 +34,7 @@ interface DailyTallyBooking {
   arrived_at?: string | null;
   admin_status?: string;
   chargeable_travel_fee?: number | string | null;
+  client_name?: string | null;
   client?: { id: number; name?: string | null } | null;
   service?: { id: number; name?: string | null; price?: number | string | null } | null;
   provider?: { id: number; name?: string | null } | null;
@@ -272,7 +273,7 @@ export default function DailyTallyPage() {
                         <tr key={b.id} className="hover:bg-muted/30 transition-colors">
                           <td className="py-2.5 px-3">
                             <div className="font-semibold text-foreground">
-                              {b.client?.name || `Client #${b.id}`}
+                              {b.client_name || "Name not recorded"}
                             </div>
                             <div className="text-[11px] text-muted-foreground">
                               {b.service?.name || "Service"} · {providerName}

@@ -81,8 +81,7 @@ test('media file size formatting', () => {
 });
 
 test('media upload validation rejects invalid files and enforces 25MB limit', () => {
-  // @ts-expect-error testing null input
-  const nullCheck = validateMediaUploadFile(null);
+  const nullCheck = validateMediaUploadFile(null as unknown as File);
   assert.equal(nullCheck.valid, false);
 
   const oversizedFile = {

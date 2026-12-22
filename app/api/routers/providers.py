@@ -601,7 +601,7 @@ def get_provider_me_bookings(
             } if b.service else None,
             "client": {
                 "id": b.client.id,
-                "name": b.client.name,
+                "name": b.client_name or "name not recorded",
                 "phone": b.client.phone,
                 "email": b.client.email,
                 "address": f"{b.client.address_line1 or ''} {b.client.city or ''}".strip() if b.client else None,

@@ -7,6 +7,10 @@ from ....models.sms_account import SmsAccount
 
 def normalize_sms_destination(to_phone: str) -> Optional[str]:
     """Return an E.164-style destination without '+', or None when malformed."""
+    # PostgreSQL identity enforcement uses ASCII digits; reject Unicode digits
+    # rather than assigning them a different identity from the index.
+    if any(char.isdigit() and not char.isascii() for char in (to_phone or "")):
+        return None
     digits = re.sub(r"\D", "", to_phone or "")
     if digits.startswith("6104") and len(digits) == 12:
         digits = "614" + digits[4:]

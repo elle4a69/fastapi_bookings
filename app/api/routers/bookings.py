@@ -342,7 +342,7 @@ def create_booking(
         )
 
     # 9. Atomic single-transaction booking, slot allocation, and resource reservation
-    booking_dict = booking_in.model_dump(exclude={"client_name", "client_email", "client_phone"})
+    booking_dict = booking_in.model_dump(exclude={"client_email", "client_phone"})
     booking_dict["start_time"] = start_time
     booking_dict["end_time"] = end_time
 

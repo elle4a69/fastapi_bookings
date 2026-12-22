@@ -93,3 +93,7 @@ To run client portal backend tests and frontend validation:
 # 2. Verify frontend compilation
 npm run build
 ```
+
+Portal-wide greetings are neutral; names belong to individual bookings rather than the shared client record.
+
+Portal sign-in requires an Australian mobile and a provider with one active supported SMS sender. The user requests a one-use code and enters it; fixed demo codes and email-only sign-in are unavailable. A changed phone invalidates existing sessions. The application must have the verified-phone database migration and shared Redis available.

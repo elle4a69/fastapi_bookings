@@ -221,6 +221,10 @@ async def get_current_user(
     except (TypeError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
 
+    # A portal-client token is not a staff identity, even when numeric IDs overlap.
+    if str(payload.get("role", "")).lower() == "client" or payload.get("scope") == "client":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid staff token")
+
     # Enforce tenant isolation from token claim
     token_tenant_id = payload.get("tenant_id")
     if token_tenant_id is not None and token_tenant_id != tenant.id:
@@ -521,12 +525,24 @@ async def get_current_client(
             detail="Invalid token",
         )
 
+    # Numeric subjects are shared with staff tokens; only explicitly issued
+    # client-portal tokens may authorize a client identity.
+    # Legacy portal tokens were issued without proof of phone ownership. They
+    # cannot authorize portal data. No new tokens are issued until the portal
+    # verification journey has been rebuilt and bound to the current phone.
+    if str(payload.get("role", "")).lower() != "client" or payload.get("phone_verified") is not True:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Client verification is required")
+
     token_tenant_id = payload.get("tenant_id")
-    if token_tenant_id is not None and int(token_tenant_id) != tenant.id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token tenant mismatch",
-        )
+    if token_tenant_id is None:
+        raise HTTPException(status_code=401, detail="Client verification is required")
+    if token_tenant_id is not None:
+        try:
+            token_tenant_id = int(token_tenant_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid client token")
+        if token_tenant_id != tenant.id:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token tenant mismatch")
 
     try:
         client_id = int(payload["sub"])
@@ -542,6 +558,7 @@ async def get_current_client(
             Client.id == client_id,
             Client.tenant_id == tenant.id,
             Client.active == True,
+            Client.deleted_at.is_(None),
         )
         .first()
     )
@@ -550,4 +567,41 @@ async def get_current_client(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Client not found in this tenant",
         )
+    # A verified session is valid only while the client retains the phone
+    # that was checked; this invalidates sessions after a number change.
+    import hmac
+    from ..services.sms.transports.base import normalize_sms_destination
+    from .routers.phone_verification import _phone_digest
+    normalized_phone = normalize_sms_destination(client.phone)
+    if not normalized_phone or not hmac.compare_digest(str(payload.get("phone_digest", "")), _phone_digest(normalized_phone)):
+        raise HTTPException(status_code=401, detail="Client verification is required")
     return client
+
+
+async def get_verified_client(
+    request: Request,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+) -> Client:
+    """Resolve a tenant client from either issued client-token format, without ID fallback.
+
+    Portal tokens use X-Token (or Bearer) with a numeric subject and role=client.
+    Public login/register tokens use X-Client-Token with a client-prefixed subject
+    and scope=client. Conflicting credentials are rejected.
+    """
+    public_token = request.headers.get("X-Client-Token")
+    portal_token = request.headers.get("X-Token")
+    authorization = request.headers.get("Authorization")
+    bearer = None
+    if authorization:
+        parts = authorization.split()
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            raise HTTPException(status_code=401, detail="Invalid client token")
+        bearer = parts[1]
+    if public_token and (portal_token or bearer):
+        raise HTTPException(status_code=400, detail="Use a single client identity")
+    if portal_token and bearer and portal_token != bearer:
+        raise HTTPException(status_code=400, detail="Use a single client identity")
+    if public_token:
+        return await get_current_client(x_token=public_token, db=db, tenant=tenant)
+    return await get_current_client(x_token=portal_token or bearer, db=db, tenant=tenant)

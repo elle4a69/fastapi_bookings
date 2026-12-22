@@ -239,6 +239,10 @@ export default function PublicBookingPage() {
   const [clientName, setClientName] = useState("");
   const [clientEmail, setClientEmail] = useState("");
   const [clientPhone, setClientPhone] = useState("");
+  const [challenge, setChallenge] = useState<{ id: string; phone: string; provider: number; service: number } | null>(null);
+  const [verificationCode, setVerificationCode] = useState("");
+  const [verifiedBooking, setVerifiedBooking] = useState<{ token: string; clientId: number; phone: string; provider: number; service: number } | null>(null);
+  const [verifyingPhone, setVerifyingPhone] = useState(false);
   const [bookingNotes, setBookingNotes] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
@@ -677,11 +681,27 @@ export default function PublicBookingPage() {
       }
     });
 
-    if (!tabs.some(t => t.id === "datetime") && enabledModules["datetime"] !== false) {
+    // Booking requires an appointment and a verified mobile, even when an
+    // older form configuration omitted or disabled these formerly optional steps.
+    if (!tabs.some(t => t.id === "datetime")) {
       tabs.push({ id: "datetime", label: "Date & Time" });
     }
-    if (!tabs.some(t => t.id === "client") && enabledModules["client"] !== false) {
+    if (!tabs.some(t => t.id === "client")) {
       tabs.push({ id: "client", label: "Client Details" });
+    }
+    const dateIndex = tabs.findIndex(t => t.id === "datetime");
+    const clientIndex = tabs.findIndex(t => t.id === "client");
+    if (clientIndex < dateIndex) {
+      const [clientTab] = tabs.splice(clientIndex, 1);
+      tabs.splice(tabs.findIndex(t => t.id === "datetime") + 1, 0, clientTab);
+    }
+    for (const finalTab of ["checkout", "outcome"]) {
+      const index = tabs.findIndex(t => t.id === finalTab);
+      const required = tabs.findIndex(t => t.id === "client");
+      if (index !== -1 && index < required) {
+        const [tab] = tabs.splice(index, 1);
+        tabs.splice(tabs.findIndex(t => t.id === "client") + 1, 0, tab);
+      }
     }
 
     return tabs;
@@ -840,13 +860,55 @@ export default function PublicBookingPage() {
   const settings = formData?.settings || {};
   const primaryIdentifier = settings.primary_identifier || "email";
   const showEmail = settings.show_email_field !== false;
-  const showPhone = settings.show_phone_field !== false;
 
   const selectedAddonsList = allAddons.filter((a) => selectedAddonIds.includes(String(a.id)));
   const selectedProductsList = allProducts.filter((p) => selectedProductIds.includes(String(p.id)));
 
   const addonsDuration = selectedAddonsList.reduce((sum, addon) => sum + Number(addon.duration || 0), 0);
   const totalDuration = (Number(selectedService?.duration) || 60) + addonsDuration;
+
+  const selectedVerificationProvider = selectedSlot?.provider_id ??
+    (selectedProvider ? Number(normId(selectedProvider.id)) : (allProviders[0] ? Number(normId(allProviders[0].id)) : null));
+
+  const sendVerificationCode = async () => {
+    if (!clientPhone || !selectedService || !selectedSlot || !selectedVerificationProvider) {
+      toast.error("Select an appointment and enter your mobile number first.");
+      return;
+    }
+    const context = { phone: clientPhone, provider_id: selectedVerificationProvider, service_id: Number(normId(selectedService.id)) };
+    setVerifyingPhone(true);
+    setChallenge(null);
+    setVerifiedBooking(null);
+    try {
+      const response: any = await apiClient.post("/api/public/phone-verification/challenge", context);
+      setChallenge({ id: response.data.challenge_id, phone: context.phone, provider: context.provider_id, service: context.service_id });
+      setVerificationCode("");
+      if (response.data.delivery_status === "unknown") toast.message("We could not confirm delivery. If a code arrives, enter it below.");
+      else toast.success("Verification code requested. Check your messages.");
+    } catch (err: any) { toast.error(err.message || "Could not send a verification code."); }
+    finally { setVerifyingPhone(false); }
+  };
+
+  const verifyPhone = async () => {
+    if (!challenge || challenge.phone !== clientPhone || challenge.provider !== selectedVerificationProvider ||
+        challenge.service !== Number(normId(selectedService?.id))) {
+      toast.error("Please request a new code for this appointment.");
+      return;
+    }
+    setVerifyingPhone(true);
+    try {
+      const response: any = await apiClient.post("/api/public/phone-verification/verify", {
+        phone: challenge.phone, provider_id: challenge.provider, service_id: challenge.service,
+        challenge_id: challenge.id, code: verificationCode,
+      });
+      setVerifiedBooking({ token: response.data.booking_token, clientId: response.data.client_id,
+        phone: challenge.phone, provider: challenge.provider, service: challenge.service });
+      setChallenge(null);
+      setVerificationCode("");
+      toast.success("Mobile number verified.");
+    } catch (err: any) { toast.error(err.message || "Could not verify the code."); }
+    finally { setVerifyingPhone(false); }
+  };
 
   const handleCreateBookingSubmit = async () => {
     const isProviderRequired = wizardTabs.some((t) => t.id === "provider");
@@ -866,6 +928,12 @@ export default function PublicBookingPage() {
 
     if ((primaryIdentifier === "phone" || primaryIdentifier === "both") && !clientPhone) {
       toast.error("Phone number is required.");
+      return;
+    }
+
+    if (!verifiedBooking || verifiedBooking.phone !== clientPhone || verifiedBooking.provider !== selectedVerificationProvider ||
+        verifiedBooking.service !== Number(normId(selectedService.id))) {
+      toast.error("Please verify your mobile number for this appointment.");
       return;
     }
 
@@ -905,6 +973,7 @@ export default function PublicBookingPage() {
         (selectedLocation?.id ? Number(normId(selectedLocation.id)) : (allLocations[0]?.id ? Number(normId(allLocations[0].id)) : null));
 
       const payload = {
+        client_id: verifiedBooking.clientId,
         client_name: clientName,
         client_email: clientEmail || null,
         client_phone: clientPhone || null,
@@ -924,10 +993,10 @@ export default function PublicBookingPage() {
         chargeable_travel_fee: serviceMode === "out_call" ? (travelQuote ? Number(travelQuote.travel_fee) : (travelEstimate ? Number(travelEstimate.travel_fee) : null)) : null,
       };
 
-      const bookingRes: any = await apiClient.post("/api/public/bookings", payload);
+      const bookingRes: any = await apiClient.post("/api/public/bookings", payload, { headers: { "X-Booking-Verification": verifiedBooking.token } });
 
       setCompletedBooking({
-        id: bookingRes?.data?.id || bookingRes?.id || Math.floor(1000 + Math.random() * 9000),
+        id: bookingRes?.data?.id || bookingRes?.id,
         service: selectedService.name,
         provider: selectedSlot.provider_name || selectedProvider?.name || "Any Available Provider",
         location: selectedLocation?.name || "Main Branch",
@@ -1552,14 +1621,25 @@ export default function PublicBookingPage() {
             </div>
           )}
 
-          {showPhone && (
+          {true && (
             <div className="space-y-1.5">
               <Label htmlFor="pub_phone" className="text-xs font-semibold">
-                Phone Number {(primaryIdentifier === "phone" || primaryIdentifier === "both") ? "*" : ""}
+                Mobile Number *
               </Label>
-              <Input id="pub_phone" placeholder="(555) 000-0000" value={clientPhone} onChange={(e) => setClientPhone(e.target.value)} className="h-10" />
+              <Input id="pub_phone" placeholder="04xx xxx xxx" value={clientPhone} onChange={(e) => setClientPhone(e.target.value)} className="h-10" />
             </div>
           )}
+
+          <div className="space-y-2">
+            <Button type="button" variant="outline" disabled={verifyingPhone} onClick={sendVerificationCode}>Send verification code</Button>
+            {challenge && <div className="flex gap-2">
+              <Input aria-label="Verification code" inputMode="numeric" autoComplete="one-time-code" maxLength={6}
+                value={verificationCode} onChange={(event) => setVerificationCode(event.target.value)} />
+              <Button type="button" disabled={verifyingPhone || verificationCode.length !== 6} onClick={verifyPhone}>Verify</Button>
+            </div>}
+            {verifiedBooking && verifiedBooking.phone === clientPhone && verifiedBooking.provider === selectedVerificationProvider &&
+              verifiedBooking.service === Number(normId(selectedService?.id)) && <p>Mobile number verified.</p>}
+          </div>
 
           {serviceMode === "out_call" && (
             <div className="space-y-1.5 p-3 rounded-xl bg-primary/5 border border-primary/20">

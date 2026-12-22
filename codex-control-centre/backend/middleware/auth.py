@@ -42,7 +42,7 @@ async def _verify_mounted_platform_owner(request: Request, token: str | None):
     try:
         try:
             tenant = await get_current_tenant(request=request, db=db)
-            user = await get_current_user(x_token=token, tenant=tenant, db=db)
+            user = await get_current_user(request=request, x_token=token, authorization=None, tenant=tenant, db=db)
             return await require_platform_owner(current_user=user)
         except HTTPException as exc:
             if exc.status_code == 403:

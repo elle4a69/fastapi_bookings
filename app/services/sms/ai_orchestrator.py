@@ -243,11 +243,7 @@ async def _process_first_contact_autoresponder_job(
         db.commit()
         return True
 
-    reply_body = account.autoresponder_text
-    if conversation.client:
-        reply_body = reply_body.replace("{name}", conversation.client.name or "there")
-    else:
-        reply_body = reply_body.replace("{name}", "there")
+    reply_body = account.autoresponder_text.replace("{name}", "there")
 
     enqueue_outbound_message_transactional(
         db=db,
@@ -811,6 +807,23 @@ async def run_ai_orchestration(
             if turn_result.runtime_context:
                 for exec_rec in turn_result.runtime_context.tool_executions:
                     res = exec_rec.result if isinstance(exec_rec.result, dict) else {}
+                    if exec_rec.tool_name == "signal_customer_arrival" and res.get("status") == "needs_review":
+                        db.refresh(conversation, with_for_update=True)
+                        if (conversation.state or '').lower() not in {'taken-over', 'human_takeover'}:
+                            conversation.state = 'needs-review'
+                        db.add(SmsConversationEvent(tenant_id=conversation.tenant_id,
+                            conversation_id=conversation.id, type='arrival_sms_needs_review',
+                            meta={'reason':'unbound_assistant_arrival','message_id':source_message_id}))
+                        from ..booking.appointment_workflow_service import _post_assistant_message
+                        from .transactional_stream import transactional_stream_events
+                        with transactional_stream_events(db, conversation.tenant_id):
+                            _post_assistant_message(db, tenant_id=conversation.tenant_id,
+                                provider_id=conversation.provider_id, sender='system',
+                                requires_alert=True, emit_sse=True,
+                                text=f'Please review the arrival SMS in conversation #{conversation.id} and select the appointment.',
+                                metadata={'conversation_id':conversation.id,'message_id':source_message_id})
+                        db.commit()
+                        return True
                     if exec_rec.tool_name == "propose_booking" and res.get("requires_escalation"):
                         conversation.state = "needs-review"
                         db.add(
@@ -850,7 +863,7 @@ async def run_ai_orchestration(
             ai_reply = (turn_result.reply_text or "").strip()
             verified_via_tools = bool(turn_result.executed_tools)
         else:
-            ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref)
+            ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref, burst_messages=burst_msgs)
     except Exception:
         logger.exception(
             "OpenAI completion failed for SMS conversation %s; failing closed to staff review.",
@@ -1079,7 +1092,8 @@ async def call_openai_chat_completions(
     account: Optional[SmsAccount], 
     conversation: SmsConversation, 
     message_body: str,
-    turn_ref: str
+    turn_ref: str,
+    burst_messages: Optional[List[SmsMessage]] = None,
 ) -> str:
     """Extract credentials, assemble prompt payload, call OpenAI, and parse response."""
     import os
@@ -1182,7 +1196,11 @@ async def call_openai_chat_completions(
         prior_db_query = prior_db_query.filter(SmsMessage.sms_account_id.is_(None))
     prior_db_messages = prior_db_query.order_by(SmsMessage.occurred_at.asc()).all()
 
-    prior_messages = [m for m in prior_db_messages if m.customer_turn_ref != turn_ref]
+    burst_ids = {m.id for m in (burst_messages or [])}
+    prior_messages = [
+        m for m in prior_db_messages
+        if m.id not in burst_ids and (burst_ids or m.customer_turn_ref != turn_ref)
+    ]
 
     # Customer familiarity
     is_new_customer = getattr(conversation, "client_id", None) is None or len(prior_db_messages) <= 1

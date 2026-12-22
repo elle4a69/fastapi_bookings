@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..deps import get_public_tenant, get_db
+from .phone_verification import router as phone_verification_router, get_phone_verified_booking_client
 from ...models.tenant import Tenant
 from ...core.state_machine import BookingStatus
 from ...core.capability_validator import validate_booking_service_mode, ServiceModeValidationError
@@ -30,12 +31,14 @@ from ...services.calendar.google_calendar_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/public", tags=["public-bookings"])
+router.include_router(phone_verification_router)
 
 
 @router.post("/bookings", response_model=BookingResponse)
 def create_public_booking(
     booking_in: BookingCreate,
     background_tasks: BackgroundTasks,
+    client: Client = Depends(get_phone_verified_booking_client),
     db: Session = Depends(get_db),
     tenant: Tenant = Depends(get_public_tenant),
 ) -> dict:
@@ -44,6 +47,13 @@ def create_public_booking(
     Public bookings are created with status `pending`. Re-checks live
     availability and buffers inside a single transaction with row locking.
     """
+    if getattr(client, "_verified_booking_provider_id", None) != booking_in.provider_id:
+        raise HTTPException(status_code=403, detail="Phone verification does not match the selected provider")
+    if getattr(client, "_verified_booking_service_id", None) != booking_in.service_id:
+        raise HTTPException(status_code=403, detail="Phone verification does not match the selected service")
+    if client.tenant_id != tenant.id or (booking_in.client_id is not None and booking_in.client_id != client.id):
+        raise HTTPException(status_code=403, detail="Client identity does not match booking")
+
     # 0. Check idempotency key if provided
     if booking_in.idempotency_key:
         existing_booking = (
@@ -51,6 +61,7 @@ def create_public_booking(
             .filter(
                 BookingModel.tenant_id == tenant.id,
                 BookingModel.idempotency_key == booking_in.idempotency_key,
+                BookingModel.client_id == client.id,
             )
             .first()
         )
@@ -128,46 +139,9 @@ def create_public_booking(
     except ServiceModeValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    # 5. Resolve or verify client belonging to active tenant
-    client_obj = None
-    if booking_in.client_id is not None:
-        client_obj = db.query(Client).filter(
-            Client.id == booking_in.client_id,
-            Client.tenant_id == tenant.id,
-            Client.deleted_at.is_(None)
-        ).first()
-        if not client_obj:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
-    elif booking_in.client_email or booking_in.client_phone or booking_in.client_name:
-        if booking_in.client_email:
-            client_obj = db.query(Client).filter(
-                Client.tenant_id == tenant.id,
-                Client.email == booking_in.client_email.strip().lower(),
-                Client.deleted_at.is_(None)
-            ).first()
-        if not client_obj and booking_in.client_phone:
-            client_obj = db.query(Client).filter(
-                Client.tenant_id == tenant.id,
-                Client.phone == booking_in.client_phone.strip(),
-                Client.deleted_at.is_(None)
-            ).first()
-        if not client_obj:
-            client_name = (booking_in.client_name or "").strip() or (booking_in.client_email.split('@')[0] if booking_in.client_email else "Guest Client")
-            client_obj = Client(
-                tenant_id=tenant.id,
-                name=client_name,
-                email=booking_in.client_email.strip().lower() if booking_in.client_email else None,
-                phone=booking_in.client_phone.strip() if booking_in.client_phone else None,
-                active=True,
-                management_approval_required=False
-            )
-            db.add(client_obj)
-            db.flush()
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Client identification (client_id or client_name/email/phone) is required."
-        )
+    # Identity comes from the authenticated tenant-scoped principal, never a
+    # supplied ID, name, email or phone number.
+    client_obj = client
 
     if client_obj.management_approval_required:
         raise HTTPException(
@@ -250,7 +224,7 @@ def create_public_booking(
         )
 
     # 10. Atomic single-transaction booking, slot allocation, and resource reservation
-    booking_data = booking_in.model_dump(exclude={"client_name", "client_email", "client_phone"})
+    booking_data = booking_in.model_dump(exclude={"client_email", "client_phone"})
     booking_data["client_id"] = client_obj.id
     booking_data["status"] = BookingStatus.PENDING
     booking_data["tenant_id"] = tenant.id

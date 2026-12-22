@@ -16,6 +16,7 @@ from app.models.tenant import Tenant
 from app.models.user import User
 from app.models.client import Client
 from app.models.provider import Provider
+from app.models.schedule import ProviderWorkDay
 from app.models.service import Service
 from app.models.booking import Booking
 from app.models.client_dispute import ClientDispute
@@ -51,6 +52,12 @@ def portal_setup(db_session):
         db_session.add(prov)
         db_session.commit()
         db_session.refresh(prov)
+
+    for weekday in range(7):
+        if not db_session.query(ProviderWorkDay).filter_by(provider_id=prov.id, weekday=weekday).first():
+            db_session.add(ProviderWorkDay(tenant_id=tenant.id, provider_id=prov.id, weekday=weekday,
+                                           start_time="00:00", end_time="23:59", is_working=True))
+    db_session.commit()
 
     # 4. Service
     srv = db_session.query(Service).filter(Service.tenant_id == tenant.id, Service.name == "Portal Service 1").first()
@@ -205,7 +212,7 @@ def test_client_reschedule_flow(client, portal_setup):
     c1_token = create_access_token({"sub": str(c1.id), "tenant_id": tenant.id, "role": "client"})
     headers = {"X-Token": c1_token, "X-Tenant": tenant.subdomain}
 
-    new_time = (datetime.now(timezone.utc) + timedelta(days=5, hours=10)).isoformat()
+    new_time = (datetime.now(timezone.utc) + timedelta(days=5)).replace(hour=12, minute=0, second=0, microsecond=0).isoformat()
 
     resched_resp = client.post(
         f"/api/portal/bookings/{bk1.id}/reschedule",
@@ -319,6 +326,21 @@ def test_client_dispute_and_admin_resolution(client, portal_setup):
     assert resolved_data["status"] == "resolved"
     assert "partial refund" in resolved_data["resolution_notes"]
     assert resolved_data["resolved_at"] is not None
+
+
+def test_unlinked_dispute_uses_id_not_legacy_client_name(client, portal_setup):
+    from app.api.routers.phone_verification import _normalise, _phone_digest
+    tenant, customer = portal_setup["tenant"], portal_setup["c1"]
+    token = create_access_token({"sub": str(customer.id), "tenant_id": tenant.id, "role": "client",
+        "phone_verified": True, "phone_digest": _phone_digest(_normalise(customer.phone))})
+    headers = {"X-Token": token, "X-Tenant": tenant.subdomain}
+    response = client.post("/api/portal/disputes", headers=headers, json={
+        "reason": "other", "description": "Synthetic unlinked concern", "preferred_resolution": "redo_service"})
+    assert response.status_code == 200, response.text
+    assert response.json()["client_name"] == f"Client #{customer.id}"
+    listed = client.get("/api/portal/disputes", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()[0]["client_name"] == f"Client #{customer.id}"
 
 
 def test_client_otp_rate_limiting_and_atomic_consumption(client, portal_setup, monkeypatch):

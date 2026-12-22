@@ -179,3 +179,8 @@ To run the complete test suite for assistant tools, variables, prompt assembly, 
 ```bash
 .venv\Scripts\python.exe -m pytest tests/test_assistant_tools_and_prompts.py tests/test_batch_c_p0.py tests/test_bootcamp_style_and_tool_audit.py tests/test_sms_conversational_booking.py -v
 ```
+
+
+### SMS arrival selection safety
+
+The SMS arrival tool does not select a booking from an unbound conversation; it requests staff review. Ordinary affirmative arrival SMS are handled earlier by the PostgreSQL-guarded intake path, which chooses exactly one nearby scoped booking or requests clarification. A signed arrival link remains explicitly booking-bound. The SMS assistant stops its automatic reply when the tool requests review. Voice behavior is not intentionally changed, but full voice-call regression is still required.

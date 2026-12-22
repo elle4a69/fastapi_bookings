@@ -1,5 +1,9 @@
 # Google Calendar OAuth 2-Way Sync Service (`app/services/calendar/`)
 
+> **Google Calendar is outbound-only.** The application calendar, native working hours and manual blocks determine availability. Historical Google busy rows remain stored but are ignored; explicit user-initiated disconnect retains its existing cleanup behavior. New consent requests use the CalendarList read-only and events scopes; prior grants are not automatically revoked. Older inbound-import descriptions below are historical and do not describe current behavior.
+
+> Staged booking-update delivery is paused by default. This notice and the staged-delivery section supersede older direct-push descriptions below.
+
 ## 1. Purpose & Scope
 
 The `app/services/calendar/` package owns per-tenant Google Calendar OAuth 2.0 2-way synchronization for **FastAPI Bookings**:
@@ -100,3 +104,13 @@ app/services/calendar/
 # Verify Living Documentation compliance
 .\.venv\Scripts\python.exe scripts/verify_living_docs.py --path app/services/calendar/README.md
 ```
+
+
+## Google outbound staged delivery
+
+Booking updates are captured transactionally on PostgreSQL and remain queued while outbound delivery is paused (the default). The staged worker is the only outbound writer; recovery is eventual, requires a running worker, and has not been verified with a live provider. SQLite outbound is unavailable. Missing, disabled or failing old connections retain cleanup records and leave a visible pending delivery error while other eligible calendars can still be updated; cleanup retries when the old connection becomes available. Failures updating an eligible connection likewise leave the booking pending for retry without blocking other eligible connections.
+
+
+## Google outbound-only behavior
+
+The app never pulls Google events for availability. Google may mirror app booking create, update and cancellation when the staged outbound worker is enabled. The existing inbound worker flag is ignored. Legacy busy-block reads return an empty list; the former import action returns HTTP 410. No existing rows are deleted by this change.

@@ -385,6 +385,74 @@ def test_mobilemessage_webhook_auth_inbound_and_dlr():
     assert dlr.status == "delivered"
 
 
+def test_mobilemessage_signing_credential_is_encrypted_redacted_and_preserved(client: TestClient, db_session):
+    tenant, provider, admin = _seed_tenant_provider(db_session, "signed-account")
+    fastapi_app.dependency_overrides[get_current_tenant] = lambda: tenant
+    fastapi_app.dependency_overrides[get_current_admin] = lambda: admin
+    secret = "synthetic-signing-secret"
+    try:
+        response=client.post("/api/admin/sms/accounts",json={"display_name":"Synthetic signed line",
+            "provider_id":provider.id,"transport_type":"mobilemessage","sender_address":"0411000001",
+            "credentials":{"mobilemessage_signing_secret":secret}})
+        assert response.status_code == 201 and response.json()["has_credentials"] is True
+        assert secret not in response.text and "credentials" not in response.json()
+        account_id=response.json()["id"]
+        account=db_session.query(SmsAccount).filter_by(id=account_id).one()
+        assert secret not in json.dumps(account._credentials)
+        assert account.credentials["mobilemessage_signing_secret"] == secret
+        updated=client.put(f"/api/admin/sms/accounts/{account_id}",json={"display_name":"Updated line",
+            "credentials":{"mobilemessage_signing_secret":""}})
+        assert updated.status_code == 200 and secret not in updated.text
+        db_session.expire_all()
+        assert db_session.query(SmsAccount).filter_by(id=account_id).one().credentials["mobilemessage_signing_secret"] == secret
+    finally:
+        fastapi_app.dependency_overrides.pop(get_current_tenant,None)
+        fastapi_app.dependency_overrides.pop(get_current_admin,None)
+
+
+def test_mobilemessage_native_signed_webhooks_use_exact_raw_body_and_exclusive_mode():
+    import hashlib
+    import hmac
+    import json
+
+    adapter = MobileMessageAdapter()
+    account = SmsAccount(id=77, tenant_id=1, provider_id=1, transport_type="mobilemessage",
+        display_name="Synthetic signed line", sender_address="61411000001")
+    account.credentials = {"mobilemessage_signing_secret": "abc123", "webhook_secret": "legacy-test-only"}
+    timestamp = "1754640000"
+    vector = b'{"test":1}'
+    signature = "52344b9592722e0241d82036e0920f4286bc0d47ba4624c5a1588193490a1efb"
+    with patch("app.services.sms.transports.mobilemessage.time.time", return_value=1754640000):
+        asyncio.run(adapter.verify_webhook(_build_request(body=vector, headers={
+            "X-MM-Timestamp": timestamp, "X-MM-Signature": signature}), account))
+        # Legacy credentials never bypass signed mode.
+        for headers, body in [
+            ({"X-Webhook-Secret":"legacy-test-only"}, vector),
+            ({"X-MM-Timestamp":timestamp, "X-MM-Signature":signature}, b'{ "test":1}'),
+            ({"X-MM-Timestamp":"bad", "X-MM-Signature":signature}, vector),
+            ({"X-MM-Timestamp":timestamp, "X-MM-Signature":"0"*64}, vector),
+        ]:
+            with pytest.raises(HTTPException) as err:
+                asyncio.run(adapter.verify_webhook(_build_request(body=body, headers=headers), account))
+            assert err.value.status_code == 403
+        def verify_and_parse(body, parser):
+            sig=hmac.new(b"abc123",timestamp.encode()+b"."+body,hashlib.sha256).hexdigest()
+            request=_build_request(body=body,headers={"X-MM-Timestamp":timestamp,"X-MM-Signature":sig})
+            asyncio.run(adapter.verify_webhook(request,account))
+            return asyncio.run(parser(request,account))
+        inbound=verify_and_parse(json.dumps({"message_id":"synthetic-1","sender":"0411000002",
+            "to":"0411000001","message":"Synthetic reply"}).encode(),adapter.parse_inbound)
+        assert inbound.event_key=="synthetic-1" and inbound.body=="Synthetic reply"
+        receipt=verify_and_parse(json.dumps({"message_id":"synthetic-2","status":"delivered"}).encode(),
+                                 adapter.parse_delivery_receipt)
+        assert receipt.provider_message_id=="synthetic-2" and receipt.status=="delivered"
+    with patch("app.services.sms.transports.mobilemessage.time.time", return_value=1754640301):
+        with pytest.raises(HTTPException) as err:
+            asyncio.run(adapter.verify_webhook(_build_request(body=vector,headers={
+                "X-MM-Timestamp":timestamp,"X-MM-Signature":signature}),account))
+        assert err.value.status_code == 403
+
+
 # ---------------------------------------------------------------------------
 # 4. AndroidSmsGatewayAdapter (SMS + MMS)
 # ---------------------------------------------------------------------------

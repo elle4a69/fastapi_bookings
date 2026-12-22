@@ -40,13 +40,14 @@ import json
 import logging
 import math
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from fastapi import HTTPException
 import httpx
 from sqlalchemy import or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, DBAPIError
 from sqlalchemy.orm import Session, selectinload
 
 from ...core.config import settings
@@ -79,6 +80,7 @@ from ..sms.operational_settings_service import (
 )
 from ..sms.outbound_service import enqueue_outbound_message_transactional
 from . import slot_allocation_service
+from .association_guard import try_arrival_decision_guard
 from .itinerary_service import recalculate_provider_itinerary
 from .operational_window import normalize_to_utc
 
@@ -128,7 +130,7 @@ ACTIVE_APPOINTMENT_WORKFLOW_STATES = frozenset(
     }
 )
 
-_HUMAN_TAKEOVER_CONVERSATION_STATES = frozenset({"taken-over", "human_takeover"})
+_HUMAN_TAKEOVER_CONVERSATION_STATES = frozenset({"taken-over", "human_takeover", "needs-review"})
 _ALLOWED_REPLY_INTENTS = frozenset(
     {"running_late", "accept_alternative", "cancel", "arrived", "unclear"}
 )
@@ -446,6 +448,185 @@ def _record_event_idempotent(
         return None
 
 
+
+class WorkflowReplyGuardUnavailable(Exception):
+    """A reply could not be safely bound to an appointment in this transaction."""
+
+
+def _workflow_guard_active(db: Session) -> bool:
+    tx = db.get_transaction()
+    return tx is not None and db.info.get("workflow_reply_guard_tx") is tx
+
+
+def _publish_workflow_tenant_event(db: Session, tenant_id: int, event_type: str, payload: dict) -> None:
+    if _workflow_guard_active(db):
+        from ..sms.transactional_stream import transactional_stream_events
+        with transactional_stream_events(db, tenant_id):
+            arrival_event_broker.publish_tenant_event(tenant_id, event_type, payload)
+    else:
+        arrival_event_broker.publish_tenant_event(tenant_id, event_type, payload)
+
+
+def _lock_workflow_reply_guard(db: Session, *, tenant_id: int, client_id: int,
+                               conversation_id: int, provider_id: int,
+                               sms_account_id: int, message_id: int) -> SmsConversation:
+    """Lock one client scope without waiting through a conflicting row writer."""
+    if not try_arrival_decision_guard(db, tenant_id=tenant_id, client_id=client_id):
+        raise WorkflowReplyGuardUnavailable("scope unavailable")
+    current = (db.query(SmsConversation).populate_existing()
+        .filter(SmsConversation.id == conversation_id, SmsConversation.tenant_id == tenant_id)
+        .with_for_update(nowait=True).first())
+    if (current is None or current.client_id != client_id or current.provider_id != provider_id
+            or current.sms_account_id != sms_account_id or current.deleted_at is not None):
+        raise WorkflowReplyGuardUnavailable("conversation changed")
+    from ..sms.transports.base import normalize_sms_destination
+    client = (db.query(Client).populate_existing().filter(Client.id == client_id,
+        Client.tenant_id == tenant_id).with_for_update(nowait=True).first())
+    account = (db.query(SmsAccount).populate_existing().filter(SmsAccount.id == sms_account_id,
+        SmsAccount.tenant_id == tenant_id).with_for_update(nowait=True).first())
+    address = normalize_sms_destination(current.customer_address or "")
+    if (client is None or not client.active or account is None or not account.is_enabled
+            or account.provider_id != provider_id or address is None
+            or normalize_sms_destination(client.phone or "") != address):
+        raise WorkflowReplyGuardUnavailable("sender identity changed")
+    if _workflow_review_exists(db, tenant_id=tenant_id, conversation_id=conversation_id, message_id=message_id):
+        raise WorkflowReplyGuardUnavailable("reply already requires review")
+    db.info["workflow_reply_guard_tx"] = db.get_transaction()
+    return current
+
+
+def _workflow_booking_is_unique(db: Session, *, conversation: SmsConversation, booking: Booking, now_utc: datetime) -> bool:
+    """A reply is unambiguous only if one active booking falls on either relevant local date."""
+    from datetime import time
+    tenant = db.query(Tenant).filter(Tenant.id == conversation.tenant_id).first()
+    tz = resolve_tenant_timezone(tenant)
+    days = {normalize_to_utc(now_utc).astimezone(tz).date(),
+            normalize_to_utc(booking.start_time).astimezone(tz).date()}
+    windows = [(datetime.combine(day, time.min, tzinfo=tz).astimezone(timezone.utc),
+                datetime.combine(day + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc))
+               for day in days]
+    rows = (db.query(Booking.id).filter(Booking.tenant_id == conversation.tenant_id,
+        Booking.client_id == conversation.client_id, Booking.provider_id == conversation.provider_id,
+        Booking.status.notin_(TERMINAL_BOOKING_STATUSES),
+        or_(*[(Booking.start_time >= start) & (Booking.start_time < end) for start,end in windows]))
+        .limit(2).all())
+    return len(rows) == 1 and rows[0][0] == booking.id
+
+
+def _mentions_other_appointment(db: Session, *, body: str, booking: Booking) -> bool:
+    """Do not treat an explicitly different person or appointment as this case."""
+    normalized = (body or "").replace("’", "'").casefold()
+    if re.search(r"\b(?:another|other)\s+(?:client|customer|person)|\bsomeone\s+else(?:'s)?\b|\bmy\s+(?:friend|partner|wife|husband|son|daughter)\b|\b[a-z]+'s\s+(?:\d[^,.;!?]*)?(?:appointment|booking)\b", normalized):
+        return True
+    if re.search(r"\b(?:appointment|booking)\b", normalized) and re.search(
+            r"\b(?:tomorrow|yesterday|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|\d{1,2}/\d{1,2})\b", normalized):
+        return True
+    clock = r"(?P<clock>(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)"
+    patterns = [rf"\b{clock}\s+(?:appointment|booking)\b",
+                rf"\b(?:appointment|booking)\s+(?:at|for)\s+{clock}\b"]
+    tenant = db.query(Tenant).filter(Tenant.id == booking.tenant_id).first()
+    local_start = normalize_to_utc(booking.start_time).astimezone(resolve_tenant_timezone(tenant))
+    for pattern in patterns:
+        for match in re.finditer(pattern, normalized):
+            raw = re.sub(r"\s+", "", match.group("clock"))
+            suffix = raw[-2:] if raw[-2:] in {"am", "pm"} else ""
+            clock_part = raw[:-2] if suffix else raw
+            hour, _, minute = clock_part.partition(":")
+            hour, minute = int(hour), int(minute or "0")
+            if suffix:
+                hour = hour % 12 + (12 if suffix == "pm" else 0)
+            if (hour, minute) != (local_start.hour, local_start.minute):
+                return True
+    return False
+
+
+def _workflow_case_is_unique(db: Session, *, conversation: SmsConversation,
+                             case_id: int, booking_id: int) -> bool:
+    filters = [AppointmentWorkflowCase.conversation_id == conversation.id]
+    filters.append((AppointmentWorkflowCase.client_id == conversation.client_id)
+                   & (AppointmentWorkflowCase.provider_id == conversation.provider_id))
+    rows = (db.query(AppointmentWorkflowCase.id, AppointmentWorkflowCase.booking_id)
+        .filter(AppointmentWorkflowCase.tenant_id == conversation.tenant_id,
+                AppointmentWorkflowCase.state.notin_(TERMINAL_WORKFLOW_STATES), or_(*filters))
+        .limit(2).all())
+    return len(rows) == 1 and rows[0] == (case_id, booking_id)
+
+
+def _guarded_model_failure_case(db: Session, *, conversation: SmsConversation,
+                                case_id: int, booking_id: int, now_utc: datetime,
+                                expected_start: datetime, expected_end: datetime,
+                                expected_offers: list, expected_state: str) -> Optional[AppointmentWorkflowCase]:
+    """Avoid attributing a failed draft/classifier to stale or ambiguous state."""
+    case = _reply_case_after_model_failure(db, case_id=case_id,
+        conversation_id=conversation.id, booking_id=booking_id)
+    if case is None:
+        return None
+    booking = (db.query(Booking).populate_existing().filter(
+        Booking.id == booking_id, Booking.tenant_id == conversation.tenant_id)
+        .with_for_update(nowait=True).first())
+    if (booking is None or booking.status in TERMINAL_BOOKING_STATUSES
+            or booking.client_id != conversation.client_id or booking.provider_id != conversation.provider_id
+            or normalize_to_utc(booking.start_time) != normalize_to_utc(expected_start)
+            or normalize_to_utc(booking.end_time) != normalize_to_utc(expected_end)
+            or case.state != expected_state
+            or list(case.offered_slots_json or []) != expected_offers
+            or not _workflow_case_is_unique(db, conversation=conversation, case_id=case_id, booking_id=booking_id)
+            or not _workflow_booking_is_unique(db, conversation=conversation, booking=booking, now_utc=now_utc)):
+        raise WorkflowReplyGuardUnavailable("state changed during model request")
+    return case
+
+
+def _workflow_review_exists(db: Session, *, tenant_id: int, conversation_id: int, message_id: int) -> bool:
+    from ...models.sms_outbox import SmsConversationEvent
+    return db.query(SmsConversationEvent.id).filter(
+        SmsConversationEvent.tenant_id == tenant_id, SmsConversationEvent.conversation_id == conversation_id,
+        SmsConversationEvent.type == "workflow_reply_needs_review",
+        SmsConversationEvent.meta["message_id"].as_integer() == message_id).first() is not None
+
+
+def _queue_unbound_workflow_review(db: Session, *, tenant_id: int, conversation_id: int,
+                                   message_id: int, move_already_committed: bool = False,
+                                   provider_id: Optional[int] = None) -> None:
+    """A durable generic review alert; never attribute uncertain text to a booking."""
+    from ...models.sms_outbox import SmsConversationEvent
+    message = (db.query(SmsMessage).filter(SmsMessage.id == message_id, SmsMessage.tenant_id == tenant_id,
+        SmsMessage.conversation_id == conversation_id, SmsMessage.direction == "inbound")
+        .with_for_update(nowait=True).first())
+    conversation = db.query(SmsConversation).filter(
+        SmsConversation.id == conversation_id, SmsConversation.tenant_id == tenant_id).first()
+    if (message is None or conversation is None) and not move_already_committed:
+        return
+    existing = None
+    if conversation is not None:
+        existing = db.query(SmsConversationEvent).filter(
+            SmsConversationEvent.tenant_id == tenant_id, SmsConversationEvent.conversation_id == conversation_id,
+            SmsConversationEvent.type == "workflow_reply_needs_review",
+            SmsConversationEvent.meta["message_id"].as_integer() == message_id).first()
+    if existing is not None and (not move_already_committed or (existing.meta or {}).get("move_already_committed")):
+        return
+    if existing is not None:
+        existing.meta = {**(existing.meta or {}), "move_already_committed":True}
+    elif conversation is not None:
+        db.add(SmsConversationEvent(tenant_id=tenant_id, conversation_id=conversation_id,
+            type="workflow_reply_needs_review", meta={"message_id":message_id,"requires_review":True,
+                                                       "move_already_committed":move_already_committed}))
+    from ..sms.transactional_stream import transactional_stream_events
+    text = (f"A booking for conversation #{conversation_id} was rescheduled, but the reply could not be completed. Please review before contacting the client."
+            if move_already_committed else
+            f"Please review the SMS in conversation #{conversation_id} and select the appointment.")
+    def emit():
+        _post_assistant_message(db, tenant_id=tenant_id,
+            provider_id=conversation.provider_id if conversation is not None else provider_id,
+            sender="system", requires_alert=True, emit_sse=True,
+            text=text,
+            metadata={"conversation_id":conversation_id,"message_id":message_id})
+    if _workflow_guard_active(db):
+        emit()
+    else:
+        with transactional_stream_events(db, tenant_id):
+            emit()
+    db.flush()
+
 def _post_assistant_message(
     db: Session,
     *,
@@ -485,7 +666,7 @@ def _post_assistant_message(
         severity = "urgent" if alert_severity == "urgent" else "normal"
         behavior = "continuous_until_ack" if severity == "urgent" else "burst"
         target_alert_id = f"workflow:{case_id}" if case_id is not None else f"workflow:msg:{msg.id}"
-        arrival_event_broker.publish_tenant_event(
+        _publish_workflow_tenant_event(db,
             tenant_id,
             "appointment_workflow_alert",
             {
@@ -709,7 +890,10 @@ def _send_workflow_sms_fail_closed(
             author_id=actor_user_id,
             status="queued",
             client_request_id=client_request_id,
+            **({"commit_metering":False} if _workflow_guard_active(db) else {}),
         )
+        if msg is None or (msg.status or "").lower() not in {"queued", "sent", "delivered"}:
+            return None, "sms_delivery_unavailable"
         return msg, None
     except ValueError:
         return None, "sms_entitlement_or_delivery_blocked"
@@ -1053,10 +1237,8 @@ def _display_context(db: Session, booking: Booking) -> Tuple[str, str, Optional[
     tenant_row = db.query(Tenant.name).filter(Tenant.id == booking.tenant_id).first()
     business_name = tenant_row[0] if tenant_row and tenant_row[0] else "my studio"
     client_first_name: Optional[str] = None
-    if booking.client and booking.client.name:
-        parts = booking.client.name.strip().split()
-        if parts:
-            client_first_name = parts[0]
+    if booking.client_name and booking.client_name.strip():
+        client_first_name = booking.client_name.strip().split()[0]
     service_name = booking.service.name if booking.service else "your appointment"
     return provider_name, business_name, client_first_name, service_name
 
@@ -1116,7 +1298,7 @@ def resolve_case_on_arrival(
         requires_alert=False,
         emit_sse=False,
     )
-    arrival_event_broker.publish_tenant_event(
+    _publish_workflow_tenant_event(db,
         tenant_id,
         "appointment_workflow_alert_acked",
         {
@@ -1628,11 +1810,50 @@ async def process_appointment_workflow_tick(
     return summary
 
 
+def _reply_case_after_model_failure(db: Session, *, case_id: int, conversation_id: int, booking_id: int):
+    """Do not overwrite a staff takeover or a reassigned case after an AI failure."""
+    case = db.query(AppointmentWorkflowCase).populate_existing().filter(
+        AppointmentWorkflowCase.id == case_id
+    ).first()
+    conversation = db.query(SmsConversation).populate_existing().filter(
+        SmsConversation.id == conversation_id
+    ).first()
+    if (case is None or conversation is None or case.automation_paused
+            or case.state in TERMINAL_WORKFLOW_STATES or case.booking_id != booking_id
+            or (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES):
+        return None
+    return case
+
+
 # Backward-compatible async alias
 process_appointment_workflow_checks = process_appointment_workflow_tick
 
 
 async def handle_client_workflow_reply(
+    db: Session, conversation: SmsConversation, inbound_message: SmsMessage,
+    now: Optional[datetime] = None,
+) -> Optional[AppointmentWorkflowCase]:
+    """Retain unbound replies for review whenever a guarded decision cannot run."""
+    tenant_id, conversation_id, message_id = conversation.tenant_id, conversation.id, inbound_message.id
+    provider_id = conversation.provider_id
+    if (message_id is None or inbound_message.tenant_id != tenant_id
+            or inbound_message.conversation_id != conversation_id or inbound_message.direction != "inbound"):
+        return None
+    db.info.pop("workflow_reply_move_committed", None)
+    try:
+        return await _handle_guarded_client_workflow_reply(db, conversation, inbound_message, now=now)
+    except Exception:
+        move_already_committed = db.info.get("workflow_reply_move_committed") == message_id
+        db.rollback()
+        _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                                       message_id=message_id, move_already_committed=move_already_committed,
+                                       provider_id=provider_id)
+        return None
+    finally:
+        db.info.pop("workflow_reply_move_committed", None)
+
+
+async def _handle_guarded_client_workflow_reply(
     db: Session,
     conversation: SmsConversation,
     inbound_message: SmsMessage,
@@ -1643,10 +1864,22 @@ async def handle_client_workflow_reply(
     NOTE: Callers MUST commit inbound message persistence BEFORE awaiting this coroutine so
     zero PostgreSQL row locks are held while awaiting OpenAI HTTP responses.
     """
+    message_id = inbound_message.id
     raw_body = (getattr(inbound_message, "body", None) or "").strip()
     if not raw_body:
         return None
 
+    # Callers commit the inbound receipt first; this guard never spans a model call.
+    tenant_id, client_id, conversation_id = conversation.tenant_id, conversation.client_id, conversation.id
+    provider_id, sms_account_id = conversation.provider_id, conversation.sms_account_id
+    conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id,
+                                              conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+    guarded_message = (db.query(SmsMessage.id).filter(SmsMessage.id == message_id,
+        SmsMessage.tenant_id == tenant_id, SmsMessage.conversation_id == conversation_id,
+        SmsMessage.direction == "inbound").with_for_update(nowait=True).first())
+    if guarded_message is None or _workflow_review_exists(db, tenant_id=tenant_id,
+            conversation_id=conversation_id, message_id=message_id):
+        return None
     filters = [AppointmentWorkflowCase.conversation_id == conversation.id]
     if conversation.client_id is not None:
         filters.append(
@@ -1654,7 +1887,7 @@ async def handle_client_workflow_reply(
             & (AppointmentWorkflowCase.provider_id == conversation.provider_id)
         )
 
-    case = (
+    matching_cases = (
         db.query(AppointmentWorkflowCase)
         .filter(
             AppointmentWorkflowCase.tenant_id == conversation.tenant_id,
@@ -1662,12 +1895,24 @@ async def handle_client_workflow_reply(
             or_(*filters),
         )
         .order_by(AppointmentWorkflowCase.updated_at.desc(), AppointmentWorkflowCase.id.desc())
-        .first()
+        .with_for_update(nowait=True)
+        .all()
     )
-    if case is None:
+    if not matching_cases:
         return None
 
     now_utc = normalize_to_utc(now or _utcnow())
+    if len(matching_cases) > 1:
+        if (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES:
+            return None
+        conversation.state = "needs-review"
+        for ambiguous_case in matching_cases:
+            ambiguous_case.automation_paused = True
+        _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                                       message_id=message_id)
+        db.flush()
+        return None
+    case = matching_cases[0]
     if case.conversation_id is None:
         case.conversation_id = conversation.id
 
@@ -1683,7 +1928,14 @@ async def handle_client_workflow_reply(
     )
     if booking is None or booking.status in TERMINAL_BOOKING_STATUSES:
         return None
-
+    if not _workflow_booking_is_unique(db, conversation=conversation, booking=booking, now_utc=now_utc):
+        raise WorkflowReplyGuardUnavailable("multiple bookings")
+    if _mentions_other_appointment(db, body=raw_body, booking=booking):
+        raise WorkflowReplyGuardUnavailable("another appointment referenced")
+    if (case.context_json or {}).get("last_processed_inbound_msg_id") == message_id:
+        _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                                       message_id=message_id)
+        return case
     # 1. Arrival check first: if client already checked in via Arrival v2, auto-resolve
     arrival = _active_arrival_session(db, booking.id)
     if arrival is not None and arrival.arrived_at is not None:
@@ -1700,7 +1952,7 @@ async def handle_client_workflow_reply(
     scrubbed_reply = redact_phone_numbers(raw_body)
     ctx = dict(case.context_json or {})
     ctx["last_client_reply"] = scrubbed_reply
-    ctx["last_processed_inbound_msg_id"] = inbound_message.id
+    ctx["last_processed_inbound_msg_id"] = message_id
     case.context_json = sanitize_mobile_payload(ctx)
     case.updated_at = now_utc
 
@@ -1724,7 +1976,10 @@ async def handle_client_workflow_reply(
         db.flush()
         return case
 
+    case_id, booking_id, conversation_id = case.id, booking.id, conversation.id
     booking_start_iso = normalize_to_utc(booking.start_time).isoformat()
+    expected_start, expected_end = normalize_to_utc(booking.start_time), normalize_to_utc(booking.end_time)
+    expected_case_state = case.state
     offered_slots = list(case.offered_slots_json or [])
     db.commit()  # Ensure zero DB locks are held during OpenAI HTTP call
 
@@ -1737,36 +1992,95 @@ async def handle_client_workflow_reply(
             offered_slots=offered_slots,
         )
     except AppointmentWorkflowAIError:
-        case = db.query(AppointmentWorkflowCase).filter(AppointmentWorkflowCase.id == case.id).first()
+        conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id, conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+        case = _guarded_model_failure_case(db, conversation=conversation, case_id=case_id,
+            booking_id=booking_id, now_utc=now_utc, expected_start=expected_start,
+            expected_end=expected_end, expected_offers=offered_slots, expected_state=expected_case_state)
         if case is not None:
             _fail_case_closed(
                 db,
                 case=case,
                 reason_code="ai_classification_failed",
                 now_utc=now_utc,
-                idempotency_key=f"inbound:{inbound_message.id}:ai_classify_fail",
+                idempotency_key=f"inbound:{message_id}:ai_classify_fail",
                 alert_text=(
                     f"Received reply for booking #{booking.id} ('{scrubbed_reply}'), "
                     "but AI classification failed. Please review and respond manually."
                 ),
-                extra_meta={"sms_message_id": inbound_message.id},
+                extra_meta={"sms_message_id": message_id},
             )
             db.flush()
         return case
 
+    conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id,
+                                              conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+    if conversation is None:
+        return None
+    current_case = db.query(AppointmentWorkflowCase).populate_existing().filter(
+        AppointmentWorkflowCase.id == case_id
+    ).first()
+    if (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES:
+        return current_case
+    if current_case is None:
+        raise WorkflowReplyGuardUnavailable("workflow case removed")
+    if current_case.automation_paused or current_case.state in TERMINAL_WORKFLOW_STATES:
+        return current_case
+
+    # A second case may have appeared while the classifier was running. Never
+    # apply the classification to a guessed booking if the target is unclear.
+    matching_cases = (
+        db.query(AppointmentWorkflowCase)
+        .filter(
+            AppointmentWorkflowCase.tenant_id == conversation.tenant_id,
+            AppointmentWorkflowCase.state.notin_(TERMINAL_WORKFLOW_STATES),
+            or_(*filters),
+        )
+        .order_by(AppointmentWorkflowCase.updated_at.desc(), AppointmentWorkflowCase.id.desc())
+        .with_for_update(nowait=True)
+        .all()
+    )
+    if len(matching_cases) > 1:
+        conversation.state = "needs-review"
+        for ambiguous_case in matching_cases:
+            ambiguous_case.automation_paused = True
+        _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                                       message_id=message_id)
+        db.flush()
+        return None
+    if not matching_cases or matching_cases[0].id != case_id:
+        raise WorkflowReplyGuardUnavailable("workflow association changed")
+
     # Re-fetch ORM objects cleanly after async HTTP call
-    case = db.query(AppointmentWorkflowCase).filter(AppointmentWorkflowCase.id == case.id).first()
+    case = db.query(AppointmentWorkflowCase).populate_existing().filter(AppointmentWorkflowCase.id == case_id).first()
     booking = (
-        db.query(Booking)
+        db.query(Booking).populate_existing()
         .options(
             selectinload(Booking.client),
             selectinload(Booking.provider),
             selectinload(Booking.service),
         )
-        .filter(Booking.id == booking.id)
+        .filter(Booking.id == booking_id)
         .first()
     )
-    if case is None or booking is None or case.state in TERMINAL_WORKFLOW_STATES:
+    if case is None or booking is None:
+        raise WorkflowReplyGuardUnavailable("booking or workflow removed")
+    if case.state in TERMINAL_WORKFLOW_STATES:
+        return case
+    if not _workflow_booking_is_unique(db, conversation=conversation, booking=booking, now_utc=now_utc):
+        raise WorkflowReplyGuardUnavailable("multiple bookings")
+    # The model call can take long enough for staff to take over, pause the
+    # case or change the booking and offers. Never apply stale classification.
+    if case.automation_paused or (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES:
+        return case
+    if (case.state in TERMINAL_WORKFLOW_STATES or booking.status in TERMINAL_BOOKING_STATUSES
+            or normalize_to_utc(booking.start_time).isoformat() != booking_start_iso
+            or normalize_to_utc(booking.end_time) != expected_end or case.state != expected_case_state
+            or list(case.offered_slots_json or []) != offered_slots
+            or case.booking_id != booking.id or booking.client_id != conversation.client_id
+            or booking.provider_id != conversation.provider_id):
+        conversation.state = "needs-review"
+        _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                                       message_id=message_id)
         return case
 
     cfg = get_or_create_operational_settings(db, case.tenant_id)
@@ -1777,13 +2091,20 @@ async def handle_client_workflow_reply(
 
     # 5. Handle classified intent
     if intent == "arrived":
-        return resolve_case_on_arrival(
-            db,
-            tenant_id=case.tenant_id,
-            booking_id=booking.id,
-            now=now_utc,
-            reason="client_replied_arrived",
-        )
+        # Only the guarded SMS intake path may associate arrival text with a
+        # booking. A model inference cannot supply that binding.
+        case.automation_paused = True
+        case.requires_user_attention = True
+        case.user_alert_acked_at = None
+        _record_event_idempotent(db, case=case, event_type="arrival_review_required",
+            actor_type="system", idempotency_key=f"inbound:{message_id}:arrival_review",
+            meta={"sms_message_id": message_id})
+        _post_assistant_message(db, tenant_id=case.tenant_id, provider_id=case.provider_id,
+            sender="system", requires_alert=True, emit_sse=True,
+            text="Please review the arrival SMS and select the appointment manually.",
+            metadata={"conversation_id":conversation.id,"message_id":message_id})
+        db.flush()
+        return case
 
     if intent == "cancel":
         # NEVER auto-cancel — escalate with 1-tap [Cancel Booking, Keep Slot]
@@ -1798,8 +2119,8 @@ async def handle_client_workflow_reply(
             case=case,
             event_type="cancel_requested",
             actor_type="customer",
-            idempotency_key=f"inbound:{inbound_message.id}:cancel",
-            meta={"sms_message_id": inbound_message.id},
+            idempotency_key=f"inbound:{message_id}:cancel",
+            meta={"sms_message_id": message_id},
         )
         _post_assistant_message(
             db,
@@ -1835,6 +2156,10 @@ async def handle_client_workflow_reply(
         proposed_end: Optional[datetime] = None
 
         if intent == "accept_alternative" and offered_slots:
+            if chosen_slot_index is None and len(offered_slots) > 1:
+                _queue_unbound_workflow_review(db, tenant_id=tenant_id,
+                    conversation_id=conversation_id, message_id=message_id)
+                return None
             idx = chosen_slot_index if chosen_slot_index is not None else 0
             if 0 <= idx < len(offered_slots):
                 slot_choice = offered_slots[idx]
@@ -1889,6 +2214,7 @@ async def handle_client_workflow_reply(
                 case.offered_slots_json = alt_slots
                 case.updated_at = now_utc
                 if alt_slots:
+                    alt_case_state = case.state
                     provider_name, business_name, client_first, service_name = _display_context(
                         db, booking
                     )
@@ -1904,14 +2230,17 @@ async def handle_client_workflow_reply(
                             alternative_slots=alt_slots,
                         )
                     except AppointmentWorkflowAIError:
-                        case = db.query(AppointmentWorkflowCase).filter(AppointmentWorkflowCase.id == case.id).first()
+                        conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id, conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+                        case = _guarded_model_failure_case(db, conversation=conversation, case_id=case_id,
+                            booking_id=booking_id, now_utc=now_utc, expected_start=orig_start,
+                            expected_end=orig_end, expected_offers=alt_slots, expected_state=alt_case_state)
                         if case is not None:
                             _fail_case_closed(
                                 db,
                                 case=case,
                                 reason_code="ai_draft_failed",
                                 now_utc=now_utc,
-                                idempotency_key=f"inbound:{inbound_message.id}:alt_draft_fail",
+                                idempotency_key=f"inbound:{message_id}:alt_draft_fail",
                                 alert_text=(
                                     f"Requested reschedule for booking #{booking.id} conflicted, "
                                     "and AI failed to draft alternative times SMS. Please handle manually."
@@ -1920,6 +2249,30 @@ async def handle_client_workflow_reply(
                             db.flush()
                         return case
 
+                    conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id, conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+                    case = db.query(AppointmentWorkflowCase).populate_existing().filter(AppointmentWorkflowCase.id == case_id).first()
+                    booking = db.query(Booking).populate_existing().filter(Booking.id == booking_id).first()
+                    if conversation is not None and case is not None and booking is not None:
+                        if (not _workflow_booking_is_unique(db, conversation=conversation, booking=booking, now_utc=now_utc)
+                                or not _workflow_case_is_unique(db, conversation=conversation, case_id=case_id, booking_id=booking_id)):
+                            raise WorkflowReplyGuardUnavailable("multiple bookings")
+                    if conversation is None or case is None or booking is None:
+                        raise WorkflowReplyGuardUnavailable("booking or workflow removed during draft")
+                    if case.automation_paused or (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES:
+                        return None
+                    if (case.state in TERMINAL_WORKFLOW_STATES
+                            or booking.status in TERMINAL_BOOKING_STATUSES
+                            or normalize_to_utc(booking.start_time) != orig_start
+                            or normalize_to_utc(booking.end_time) != orig_end
+                            or case.state != alt_case_state
+                            or case.booking_id != booking.id
+                            or booking.client_id != conversation.client_id
+                            or booking.provider_id != conversation.provider_id
+                            or list(case.offered_slots_json or []) != alt_slots):
+                        conversation.state = "needs-review"
+                        _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                                                       message_id=message_id)
+                        return None
                     case = db.query(AppointmentWorkflowCase).filter(AppointmentWorkflowCase.id == case.id).first()
                     booking = db.query(Booking).filter(Booking.id == booking.id).first()
                     if case is None or booking is None:
@@ -1930,7 +2283,7 @@ async def handle_client_workflow_reply(
                         case=case,
                         booking=booking,
                         body=alt_sms,
-                        stage_key=f"offer_alternatives:{inbound_message.id}",
+                        stage_key=f"offer_alternatives:{message_id}",
                         author_type="system",
                     )
                     if fail_code is not None or msg is None:
@@ -1939,7 +2292,7 @@ async def handle_client_workflow_reply(
                             case=case,
                             reason_code=fail_code or "sms_delivery_unavailable",
                             now_utc=now_utc,
-                            idempotency_key=f"inbound:{inbound_message.id}:alt_sms_fail",
+                            idempotency_key=f"inbound:{message_id}:alt_sms_fail",
                             alert_text=(
                                 f"Conflict for booking #{booking.id}: failed to send alternative slots SMS "
                                 f"({fail_code or 'sms_delivery_unavailable'})."
@@ -1975,7 +2328,7 @@ async def handle_client_workflow_reply(
                         case=case,
                         event_type="alternatives_offered",
                         actor_type="system",
-                        idempotency_key=f"inbound:{inbound_message.id}:alternatives",
+                        idempotency_key=f"inbound:{message_id}:alternatives",
                         meta={
                             "sms_message_id": msg.id,
                             "slot_count": len(alt_slots),
@@ -2010,7 +2363,7 @@ async def handle_client_workflow_reply(
                         case=case,
                         event_type="reschedule_conflict_no_slots",
                         actor_type="system",
-                        idempotency_key=f"inbound:{inbound_message.id}:no_slots",
+                        idempotency_key=f"inbound:{message_id}:no_slots",
                         meta={"booking_id": booking.id},
                     )
                     _post_assistant_message(
@@ -2046,7 +2399,18 @@ async def handle_client_workflow_reply(
                 db, booking
             )
             new_time_label = proposed_start.strftime("%H:%M UTC")
-            db.commit()  # Commit reschedule BEFORE awaiting OpenAI
+            confirm_case_state = case.state
+            confirm_offered_slots = list(case.offered_slots_json or [])
+            pending_notice = _post_assistant_message(
+                db, tenant_id=tenant_id, provider_id=provider_id, booking_id=booking_id,
+                text=(f"Booking #{booking_id} was rescheduled to {new_time_label}. "
+                      "Customer confirmation is pending; please check if it is not sent."),
+                metadata={"kind": "reschedule_confirmation_pending"},
+                requires_alert=True, alert_title="Appointment Assistant Needs Attention",
+            )
+            pending_notice_id = pending_notice.id
+            db.commit()  # Move and durable follow-up commit together before awaiting OpenAI
+            db.info["workflow_reply_move_committed"] = message_id
 
             try:
                 confirm_sms = await _draft_first_person_sms(
@@ -2060,22 +2424,56 @@ async def handle_client_workflow_reply(
                     arrival_link=arrival_link,
                 )
             except AppointmentWorkflowAIError:
-                case = db.query(AppointmentWorkflowCase).filter(AppointmentWorkflowCase.id == case.id).first()
+                conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id, conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+                case = _guarded_model_failure_case(db, conversation=conversation, case_id=case_id,
+                    booking_id=booking_id, now_utc=now_utc, expected_start=proposed_start,
+                    expected_end=proposed_end, expected_offers=confirm_offered_slots,
+                    expected_state=confirm_case_state)
                 if case is not None:
                     _fail_case_closed(
                         db,
                         case=case,
                         reason_code="ai_draft_failed",
                         now_utc=now_utc,
-                        idempotency_key=f"inbound:{inbound_message.id}:confirm_draft_fail",
+                        idempotency_key=f"inbound:{message_id}:confirm_draft_fail",
                         alert_text=(
                             f"Booking #{booking.id} was rescheduled to {new_time_label}, "
                             "but AI failed to draft the confirmation SMS. Please text the client manually."
                         ),
                     )
                     db.flush()
+                else:
+                    _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                        message_id=message_id, move_already_committed=True, provider_id=provider_id)
                 return case
 
+            conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id, conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
+            case = db.query(AppointmentWorkflowCase).populate_existing().filter(AppointmentWorkflowCase.id == case_id).first()
+            booking = db.query(Booking).populate_existing().filter(Booking.id == booking_id).first()
+            if conversation is not None and case is not None and booking is not None:
+                if (not _workflow_booking_is_unique(db, conversation=conversation, booking=booking, now_utc=now_utc)
+                        or not _workflow_case_is_unique(db, conversation=conversation, case_id=case_id, booking_id=booking_id)):
+                    raise WorkflowReplyGuardUnavailable("multiple bookings")
+            if conversation is None or case is None or booking is None:
+                _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                    message_id=message_id, move_already_committed=True, provider_id=provider_id)
+                return case
+            if case.automation_paused or (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES:
+                _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                    message_id=message_id, move_already_committed=True, provider_id=provider_id)
+                return None
+            if (case.state in TERMINAL_WORKFLOW_STATES
+                    or booking.status in TERMINAL_BOOKING_STATUSES
+                    or normalize_to_utc(booking.start_time) != proposed_start
+                    or normalize_to_utc(booking.end_time) != proposed_end
+                    or case.state != confirm_case_state
+                    or list(case.offered_slots_json or []) != confirm_offered_slots
+                    or case.booking_id != booking.id
+                    or booking.client_id != conversation.client_id
+                    or booking.provider_id != conversation.provider_id):
+                _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
+                    message_id=message_id, move_already_committed=True, provider_id=provider_id)
+                return None
             case = db.query(AppointmentWorkflowCase).filter(AppointmentWorkflowCase.id == case.id).first()
             booking = db.query(Booking).filter(Booking.id == booking.id).first()
             if case is None or booking is None:
@@ -2086,7 +2484,7 @@ async def handle_client_workflow_reply(
                 case=case,
                 booking=booking,
                 body=confirm_sms,
-                stage_key=f"reschedule_confirm:{inbound_message.id}",
+                stage_key=f"reschedule_confirm:{message_id}",
                 author_type="system",
             )
             if fail_code is not None or msg is None:
@@ -2095,7 +2493,7 @@ async def handle_client_workflow_reply(
                     case=case,
                     reason_code=fail_code or "sms_delivery_unavailable",
                     now_utc=now_utc,
-                    idempotency_key=f"inbound:{inbound_message.id}:confirm_sms_fail",
+                    idempotency_key=f"inbound:{message_id}:confirm_sms_fail",
                     alert_text=(
                         f"Booking #{booking.id} was rescheduled to {new_time_label}, "
                         f"but confirmation SMS failed ({fail_code or 'sms_delivery_unavailable'})."
@@ -2104,12 +2502,25 @@ async def handle_client_workflow_reply(
                 db.flush()
                 return case
 
+            pending_notice = db.query(AppointmentAssistantMessage).filter(
+                AppointmentAssistantMessage.id == pending_notice_id,
+                AppointmentAssistantMessage.tenant_id == tenant_id,
+            ).first()
+            if pending_notice is not None:
+                pending_notice.text = (
+                    f"Booking #{booking_id} was rescheduled to {new_time_label}. "
+                    "Confirmation SMS is queued; check its delivery status and follow up if needed."
+                )
+                pending_notice.metadata_json = {"kind": "reschedule_confirmation_pending", "sms_message_id": msg.id}
+                sms_meta = dict(msg.ai_metadata or {})
+                sms_meta["workflow_confirmation_notice_id"] = pending_notice_id
+                msg.ai_metadata = sms_meta
             _record_event_idempotent(
                 db,
                 case=case,
-                event_type="auto_rescheduled_and_confirmed",
+                event_type="auto_rescheduled_confirmation_queued",
                 actor_type="system",
-                idempotency_key=f"inbound:{inbound_message.id}:auto_rescheduled",
+                idempotency_key=f"inbound:{message_id}:auto_rescheduled",
                 meta={
                     "booking_id": booking.id,
                     "sms_message_id": msg.id,
@@ -2125,10 +2536,10 @@ async def handle_client_workflow_reply(
                 sender="assistant",
                 text=(
                     f"Autonomously rescheduled booking #{booking.id} to {new_time_label} "
-                    "and sent confirmation SMS to the client."
+                    "and queued a confirmation SMS to the client; delivery is not yet confirmed."
                 ),
                 metadata={"intent": intent, "new_start": proposed_start.isoformat()},
-                requires_alert=True,
+                requires_alert=False,
                 alert_title="Booking Rescheduled for Late Client",
                 alert_severity="normal",
             )
@@ -2188,8 +2599,8 @@ async def handle_client_workflow_reply(
         case=case,
         event_type="client_reply_unclear",
         actor_type="customer",
-        idempotency_key=f"inbound:{inbound_message.id}:unclear",
-        meta={"sms_message_id": inbound_message.id},
+        idempotency_key=f"inbound:{message_id}:unclear",
+        meta={"sms_message_id": message_id},
     )
     _post_assistant_message(
         db,
@@ -2461,7 +2872,7 @@ def reschedule_booking_atomically(
                     meta={"sms_message_id": msg.id},
                 )
 
-    arrival_event_broker.publish_tenant_event(
+    _publish_workflow_tenant_event(db,
         tenant_id,
         "calendar_refresh",
         {"booking_id": booking.id},
@@ -3218,7 +3629,7 @@ def serialize_case_summary(
             booking.service.name if booking and booking.service else None
         ),
         "provider_name": case.provider.name if case.provider else None,
-        "client_name": case.client.name if case.client else None,
+        "client_name": redact_phone_numbers((booking.client_name or "").strip() or "name not recorded") if booking else "name not recorded",
         "arrived_at": arrival.arrived_at if arrival else None,
     }
 

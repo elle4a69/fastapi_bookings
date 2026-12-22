@@ -17,7 +17,6 @@ from sqlalchemy.orm import Session
 from ...core.config import settings
 from ...models.booking import Booking
 from ...models.bulk_sms import SmsOptOut
-from ...models.client import Client
 from ...models.operational_settings import AiPhotoAsset, TenantOperationalSettings
 from ...models.schedule import ProviderSpecialDay, ProviderWorkDay
 from ...models.sms_conversation import SmsConversation
@@ -923,8 +922,7 @@ def list_blocked_contacts(db: Session, tenant_id: int) -> list[dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
 
     blocked_convs = (
-        db.query(SmsConversation, Client.name)
-        .outerjoin(Client, Client.id == SmsConversation.client_id)
+        db.query(SmsConversation)
         .filter(
             SmsConversation.tenant_id == tenant_id,
             SmsConversation.is_blocked.is_(True),
@@ -933,7 +931,7 @@ def list_blocked_contacts(db: Session, tenant_id: int) -> list[dict[str, Any]]:
         .order_by(SmsConversation.updated_at.desc(), SmsConversation.id.desc())
         .all()
     )
-    for conv, client_name in blocked_convs:
+    for conv in blocked_convs:
         phone = (conv.customer_address or "").strip()
         if not phone:
             continue
@@ -941,7 +939,7 @@ def list_blocked_contacts(db: Session, tenant_id: int) -> list[dict[str, Any]]:
             phone,
             {
                 "phone_e164": phone,
-                "client_name": client_name,
+                "client_name": None,
                 "sources": [],
                 "conversation_ids": [],
                 "opt_out_ids": [],
@@ -950,8 +948,6 @@ def list_blocked_contacts(db: Session, tenant_id: int) -> list[dict[str, Any]]:
                 "blocked_at": None,
             },
         )
-        if not entry["client_name"] and client_name:
-            entry["client_name"] = client_name
         if "conversation_block" not in entry["sources"]:
             entry["sources"].append("conversation_block")
         entry["conversation_ids"].append(conv.id)

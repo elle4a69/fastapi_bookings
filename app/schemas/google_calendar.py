@@ -27,6 +27,11 @@ class GoogleCalendarStatusData(BaseModel):
     connected: bool
     connection: Optional[GoogleCalendarConnectionMeta] = None
     busy_block_count: int = 0
+    outbound_state: str = "paused"
+    outbound_pending_count: int = 0
+    outbound_error_count: int = 0
+    outbound_oldest_pending_at: Optional[datetime] = None
+    outbound_unresolved_count: int = 0
 
 
 class GoogleCalendarStatusResponse(BaseModel):

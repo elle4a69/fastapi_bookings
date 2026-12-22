@@ -7,18 +7,22 @@ and tenant legal terms fail closed with HTTP 501 until implemented.
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Header, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..deps import get_db, get_current_tenant
+from ..deps import get_db, get_current_staff, get_current_tenant, get_current_client
 from ...models.tenant import Tenant
 from ...core.security import create_access_token, decode_access_token, get_password_hash, verify_password
 from ...models.client import Client as ClientModel
+from ...services.sms.transports.base import normalize_sms_destination
 from ...schemas.client import (
     ClientAuthResponse,
     ClientCreate,
     ClientResponse,
+    PublicSelfProfileResponse,
     ClientIdentifyResponse,
     ClientIdentifyData,
+    ClientIdentifyInput,
     PublicClientLogin,
     PublicClientProfileUpdate,
     PublicClientRegister,
@@ -28,42 +32,28 @@ from ...schemas.client import (
 router = APIRouter(prefix="/api/public/clients", tags=["public-clients"])
 
 
-def get_public_client_from_token(
+async def get_public_client_from_token(
     x_client_token: str | None = Header(default=None, alias="X-Client-Token"),
     tenant: Tenant = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ) -> ClientModel:
-    """Resolve a public client from an X-Client-Token header."""
-    if not x_client_token:
-        raise HTTPException(status_code=401, detail="Missing X-Client-Token")
-    payload = decode_access_token(x_client_token)
-    if not payload or not str(payload.get("sub", "")).startswith("client:"):
-        raise HTTPException(status_code=401, detail="Invalid client token")
-    try:
-        client_id = int(str(payload["sub"]).split(":", 1)[1])
-    except (ValueError, KeyError, IndexError):
-        raise HTTPException(status_code=401, detail="Invalid client token")
-    client = db.query(ClientModel).filter(
-        ClientModel.id == client_id,
-        ClientModel.tenant_id == tenant.id,
-        ClientModel.active.is_(True),
-        ClientModel.deleted_at.is_(None)
-    ).first()
-    if not client:
-        raise HTTPException(status_code=404, detail="Client not found")
-    return client
+    """Use the same phone-bound portal session for public profile access."""
+    return await get_current_client(x_token=x_client_token, db=db, tenant=tenant)
 
 
 @router.post("", response_model=ClientResponse)
 def create_public_client_contact(
     client_in: ClientCreate,
     tenant: Tenant = Depends(get_current_tenant),
+    staff = Depends(get_current_staff),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Backward-compatible public contact creation endpoint."""
+    """Create a contact only for authenticated staff of this tenant."""
+    if staff.tenant_id != tenant.id:
+        raise HTTPException(status_code=403, detail="Staff member does not belong to this tenant")
     client = ClientModel(
         tenant_id=tenant.id,
-        **client_in.model_dump()
+        **client_in.model_dump(exclude={"name"})
     )
     db.add(client)
     db.commit()
@@ -73,42 +63,47 @@ def create_public_client_contact(
 
 @router.post("/identify", response_model=ClientIdentifyResponse)
 def identify_or_create_client(
-    phone: str | None = None,
-    email: str | None = None,
+    payload: ClientIdentifyInput,
     tenant: Tenant = Depends(get_current_tenant),
+    staff = Depends(get_current_staff),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Find an existing client by phone or email, or create a minimal record.
-
-    Used by the AI agent to resolve client identity from a messaging channel.
-    Returns the client plus a `created` flag indicating whether a new record
-    was created.
-    """
+    """Resolve a tenant client for authenticated staff without exposing contact details."""
+    if staff.tenant_id != tenant.id:
+        raise HTTPException(status_code=403, detail="Staff member does not belong to this tenant")
+    phone = (payload.phone or "").strip()
+    email = (payload.email or "").strip().lower()
     if not phone and not email:
         raise HTTPException(status_code=400, detail="Supply phone or email")
-    client = None
+    matched = {}
     if phone:
-        client = db.query(ClientModel).filter(
-            ClientModel.phone == phone,
-            ClientModel.tenant_id == tenant.id,
-            ClientModel.deleted_at.is_(None)
-        ).first()
-    if not client and email:
-        client = db.query(ClientModel).filter(
-            ClientModel.email == email,
-            ClientModel.tenant_id == tenant.id,
-            ClientModel.deleted_at.is_(None)
-        ).first()
-    created = False
-    if not client:
-        client = ClientModel(tenant_id=tenant.id, phone=phone, email=email, active=True)
+        phone = normalize_sms_destination(phone)
+        if not phone:
+            raise HTTPException(status_code=400, detail="Invalid phone number")
+        for row in db.query(ClientModel).filter(
+            ClientModel.tenant_id == tenant.id, ClientModel.phone.is_not(None),
+            ClientModel.deleted_at.is_(None),
+        ).yield_per(500):
+            if normalize_sms_destination(row.phone) == phone:
+                matched[row.id] = row
+                if len(matched) > 1:
+                    break
+    if email:
+        for row in db.query(ClientModel).filter(
+            func.lower(ClientModel.email) == email, ClientModel.tenant_id == tenant.id,
+            ClientModel.deleted_at.is_(None),
+        ).limit(2).all():
+            matched[row.id] = row
+    if len(matched) > 1:
+        raise HTTPException(status_code=409, detail="Client identity is ambiguous; staff review is required")
+    client = next(iter(matched.values()), None)
+    created = client is None
+    if created:
+        client = ClientModel(tenant_id=tenant.id, phone=phone or None, email=email or None, active=True)
         db.add(client)
         db.commit()
         db.refresh(client)
-        created = True
-    client.created = created
-    client_data = ClientIdentifyData.model_validate(client)
-    return {"ok": True, "data": client_data}
+    return {"ok": True, "data": ClientIdentifyData(id=client.id, created=created)}
 
 
 @router.post("/register", response_model=ClientAuthResponse)
@@ -117,39 +112,8 @@ def register_client(
     tenant: Tenant = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Register a new client account."""
-    existing = db.query(ClientModel).filter(
-        ClientModel.email == client_in.email,
-        ClientModel.tenant_id == tenant.id,
-        ClientModel.deleted_at.is_(None)
-    ).first()
-    if existing:
-        raise HTTPException(status_code=409, detail="Client email already exists")
-    client = ClientModel(
-        tenant_id=tenant.id,
-        name=client_in.name,
-        email=client_in.email,
-        phone=client_in.phone,
-        password_hash=get_password_hash(client_in.password) if client_in.password else None,
-        address_line1=client_in.address_line1,
-        address_line2=client_in.address_line2,
-        city=client_in.city,
-        state=client_in.state,
-        postcode=client_in.postcode,
-        country=client_in.country,
-        timezone=client_in.timezone,
-        accepts_marketing=client_in.accepts_marketing,
-        terms_accepted_at=datetime.utcnow() if client_in.accept_terms else None,
-        privacy_accepted_at=datetime.utcnow() if client_in.accept_privacy else None,
-        active=True,
-    )
-    db.add(client)
-    db.commit()
-    db.refresh(client)
-    token = create_access_token({"sub": f"client:{client.id}", "scope": "client"})
-    client_pydantic = ClientResponse.model_validate({"ok": True, "data": client}).data
-    return {"ok": True, "data": {"client": client_pydantic, "client_id": client.id, "access_token": token, "token_type": "bearer"}}
-
+    """Retired because a password did not prove ownership of a phone."""
+    raise HTTPException(status_code=410, detail="Use verified mobile sign-in")
 
 @router.post("/login", response_model=ClientAuthResponse)
 def login_client(
@@ -157,36 +121,25 @@ def login_client(
     tenant: Tenant = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Login a client using email and password."""
-    client = db.query(ClientModel).filter(
-        ClientModel.email == login.email,
-        ClientModel.tenant_id == tenant.id,
-        ClientModel.active.is_(True),
-        ClientModel.deleted_at.is_(None)
-    ).first()
-    if not client or not client.password_hash:
-        raise HTTPException(status_code=401, detail="Invalid client login")
-    if not login.password or not verify_password(login.password, client.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid client login")
-    token = create_access_token({"sub": f"client:{client.id}", "scope": "client"})
-    client_pydantic = ClientResponse.model_validate({"ok": True, "data": client}).data
-    return {"ok": True, "data": {"client": client_pydantic, "client_id": client.id, "access_token": token, "token_type": "bearer"}}
+    """Retired because legacy passwords may have been set without phone proof."""
+    raise HTTPException(status_code=410, detail="Use verified mobile sign-in")
 
-
-@router.get("/me", response_model=ClientResponse)
+@router.get("/me", response_model=PublicSelfProfileResponse)
 def get_my_profile(client: ClientModel = Depends(get_public_client_from_token)) -> dict:
     """Return the current public client profile."""
     return {"ok": True, "data": client}
 
 
-@router.put("/me", response_model=ClientResponse)
+@router.put("/me", response_model=PublicSelfProfileResponse)
 def update_my_profile(
     profile_in: PublicClientProfileUpdate,
     db: Session = Depends(get_db),
     client: ClientModel = Depends(get_public_client_from_token),
 ) -> dict:
-    """Update the current public client profile."""
-    for field, value in profile_in.model_dump(exclude_unset=True).items():
+    """Update non-identity details; phone changes require a future verified flow."""
+    if "phone" in profile_in.model_fields_set:
+        raise HTTPException(status_code=403, detail="Phone changes require verification")
+    for field, value in profile_in.model_dump(exclude_unset=True, exclude={"name", "phone"}).items():
         setattr(client, field, value)
     db.commit()
     db.refresh(client)

@@ -1,5 +1,7 @@
 # Scheduling Engine & Cal.com Adapter (`app/services/scheduling`)
 
+> **Google Calendar is outbound-only.** The application calendar, native working hours and manual blocks determine availability. Historical Google busy rows remain stored but are ignored; explicit user-initiated disconnect retains its existing cleanup behavior. New consent requests use the CalendarList read-only and events scopes; prior grants are not automatically revoked. Older inbound-import descriptions below are historical and do not describe current behavior.
+
 This module defines the calendar calculation engine, provider availability matrix, discrete 15-minute slot allocation mechanism, double-booking collision prevention, and the headless Cal.com integration adapter for **FastAPI Bookings**.
 
 ---
@@ -174,3 +176,8 @@ pytest tests/test_calcom_adapter.py tests/test_calcom_router.py -v
 # 6. Test slot allocation repair and backfill audit
 pytest tests/test_slot_allocation_repair.py -v
 ```
+
+
+## Google outbound-only behavior
+
+The app never pulls Google events for availability. Google may mirror app booking create, update and cancellation when the staged outbound worker is enabled. The existing inbound worker flag is ignored. Legacy busy-block reads return an empty list; the former import action returns HTTP 410. No existing rows are deleted by this change.
