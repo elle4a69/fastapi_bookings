@@ -121,6 +121,7 @@ async def clear_pending_drafts(
     for cid in touched_conv_ids:
         record_event(
             db,
+            tenant_id=tenant.id,
             conversation_id=cid,
             event_type="bulk_pending_drafts_cleared",
             actor_id=admin.id,
@@ -159,6 +160,7 @@ async def clear_review_tags(
         conv.updated_at = now
         record_event(
             db,
+            tenant_id=tenant.id,
             conversation_id=conv.id,
             event_type="bulk_review_tag_cleared",
             actor_id=admin.id,
@@ -284,6 +286,7 @@ HANDOFF_REASON_EVENT_TYPES = (
     "ai_reply_blocked_unsafe",
     "ai_orchestration_failed",
     "arrival_sms_needs_review",
+    "ai_reply_generated",
 )
 
 
@@ -294,40 +297,32 @@ def _load_conversation_handoff_reasons(
 ) -> Dict[int, Optional[str]]:
     if not conversation_ids:
         return {}
-    ranked = (
+    rows = (
         db.query(
-            SmsConversationEvent.conversation_id.label("conversation_id"),
-            SmsConversationEvent.meta.label("meta"),
-            func.row_number()
-            .over(
-                partition_by=SmsConversationEvent.conversation_id,
-                order_by=(
-                    SmsConversationEvent.created_at.desc().nullslast(),
-                    SmsConversationEvent.id.desc(),
-                ),
-            )
-            .label("rn"),
+            SmsConversationEvent.conversation_id,
+            SmsConversationEvent.meta,
         )
         .filter(
             SmsConversationEvent.tenant_id == tenant_id,
             SmsConversationEvent.conversation_id.in_(conversation_ids),
             SmsConversationEvent.type.in_(HANDOFF_REASON_EVENT_TYPES),
         )
-        .subquery()
-    )
-    rows = (
-        db.query(ranked.c.conversation_id, ranked.c.meta)
-        .filter(ranked.c.rn == 1)
+        .order_by(
+            SmsConversationEvent.created_at.desc().nullslast(),
+            SmsConversationEvent.id.desc(),
+        )
         .all()
     )
     reasons: Dict[int, Optional[str]] = {}
     for conv_id, meta in rows:
+        cid = int(conv_id)
+        if cid in reasons:
+            continue
         raw = (meta or {}).get("reason") if isinstance(meta, dict) else None
         if isinstance(raw, str):
             cleaned = raw.strip()
-            reasons[int(conv_id)] = cleaned or None
-        else:
-            reasons[int(conv_id)] = None
+            if cleaned:
+                reasons[cid] = cleaned
     return reasons
 
 
@@ -520,6 +515,7 @@ async def catch_up_missed_messages(
             conv_ref.state = "needs-review"
             record_event(
                 db,
+                tenant_id=tenant.id,
                 conversation_id=conv_ref.id,
                 event_type="catch_up_failed",
                 actor_id=admin_user.id,
@@ -860,6 +856,7 @@ async def review_draft_message(
         message.normalized_body = message.body.lower()
         record_event(
             db,
+            tenant_id=tenant.id,
             conversation_id=message.conversation_id,
             event_type="draft_edited",
             actor_id=admin_user.id,
@@ -875,6 +872,7 @@ async def review_draft_message(
         message.status = "discarded"
         record_event(
             db,
+            tenant_id=tenant.id,
             conversation_id=message.conversation_id,
             event_type="draft_discarded",
             actor_id=admin_user.id,
@@ -938,6 +936,7 @@ async def review_draft_message(
         if existing_job is None:
             db.add(
                 SmsOutboundJob(
+                    tenant_id=tenant.id,
                     message_id=message.id,
                     sms_account_id=message.sms_account_id,
                     status="PENDING",
@@ -946,8 +945,23 @@ async def review_draft_message(
                 )
             )
 
+        if conversation.state == "needs-review":
+            other_pending_draft = (
+                db.query(SmsMessage.id)
+                .filter(
+                    SmsMessage.tenant_id == tenant.id,
+                    SmsMessage.conversation_id == conversation.id,
+                    SmsMessage.id != message.id,
+                    SmsMessage.status == "draft",
+                )
+                .first()
+            )
+            if other_pending_draft is None:
+                conversation.state = "active"
+
         record_event(
             db,
+            tenant_id=tenant.id,
             conversation_id=message.conversation_id,
             event_type="draft_approved",
             actor_id=admin_user.id,
@@ -982,6 +996,7 @@ async def bulk_discard_drafts(
     for conversation_id, discarded_count in by_conversation.items():
         record_event(
             db,
+            tenant_id=tenant.id,
             conversation_id=conversation_id,
             event_type="drafts_bulk_discarded",
             actor_id=admin_user.id,
@@ -1038,6 +1053,7 @@ async def approve_draft_message(
     if existing_job is None:
         db.add(
             SmsOutboundJob(
+                tenant_id=tenant.id,
                 message_id=message.id,
                 sms_account_id=message.sms_account_id,
                 status="PENDING",
@@ -1045,6 +1061,21 @@ async def approve_draft_message(
                 created_at=datetime.now(timezone.utc),
             )
         )
+
+    conversation = message.conversation
+    if conversation is not None and conversation.state == "needs-review":
+        other_pending_draft = (
+            db.query(SmsMessage.id)
+            .filter(
+                SmsMessage.tenant_id == tenant.id,
+                SmsMessage.conversation_id == conversation.id,
+                SmsMessage.id != message.id,
+                SmsMessage.status == "draft",
+            )
+            .first()
+        )
+        if other_pending_draft is None:
+            conversation.state = "active"
 
     # Ingest learning event for unchanged draft approval
     now = datetime.now(timezone.utc)
@@ -1067,6 +1098,7 @@ async def approve_draft_message(
     # Log approval event
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=message.conversation_id,
         event_type="draft_approved",
         actor_id=admin_user.id,
@@ -1110,6 +1142,7 @@ async def discard_draft_message(
 
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=message.conversation_id,
         event_type="draft_discarded",
         actor_id=admin_user.id,
@@ -1541,6 +1574,7 @@ async def add_internal_note(
     db.flush()
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conversation.id,
         event_type="internal_note_added",
         actor_id=admin_user.id,
@@ -1646,6 +1680,7 @@ async def record_ai_correction(
 
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conversation.id,
         event_type="ai_correction_recorded",
         actor_id=admin_user.id,
@@ -1816,6 +1851,7 @@ async def update_conversation_controls(
 
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conv.id,
         event_type="controls_updated",
         actor_id=admin_user.id,
@@ -1958,6 +1994,7 @@ async def answer_info_request(
 
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conv.id,
         event_type="info_request_proposal_created",
         actor_id=admin_user.id,
@@ -2122,6 +2159,7 @@ async def send_manual_reply(
     # 3. Log event (preserve conv.ai_enabled and conv.state; no forced auto-takeover)
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conv.id,
         event_type="staff_replied",
         actor_id=admin_user.id,
@@ -2205,6 +2243,7 @@ async def send_manual_mms_reply(
     cancel_pending_ai_jobs(db, conv.id)
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conv.id,
         event_type="staff_replied",
         actor_id=admin_user.id,
@@ -2327,6 +2366,7 @@ async def delete_conversation_message(
     db.delete(msg)
     record_event(
         db,
+        tenant_id=tenant.id,
         conversation_id=conv.id,
         event_type="message_deleted",
         actor_id=admin_user.id,

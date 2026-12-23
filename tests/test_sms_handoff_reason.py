@@ -13,7 +13,7 @@ from app.models.provider import Provider
 from app.models.sms_account import SmsAccount
 from app.models.sms_conversation import SmsConversation
 from app.models.sms_message import SmsMessage
-from app.models.sms_outbox import SmsConversationEvent
+from app.models.sms_outbox import SmsConversationEvent, SmsOutboundJob
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.assistant.prompt_policy import IMMUTABLE_SAFETY_POLICY
@@ -400,3 +400,317 @@ def test_prompt_builders_instruct_specific_missing_facts_only():
         assert "never repeat the customer's full message" in lower, (
             f"{name} must forbid repeating the customer's full message"
         )
+
+
+def test_autopilot_pricing_and_booking_link_auto_sends_without_needs_review(
+    db_session, monkeypatch
+):
+    bundle = _seed_tenant(db_session)
+    tenant = bundle["tenant"]
+    provider = bundle["provider"]
+    account = bundle["account"]
+
+    now = datetime.now(timezone.utc)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61412000511",
+        state="active",
+        ai_enabled=True,
+        last_activity_at=now,
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    turn_ref = f"turn-{uuid.uuid4().hex[:8]}"
+    inbound = SmsMessage(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        conversation_id=conv.id,
+        body="What are your prices and booking link?",
+        direction="inbound",
+        author_type="customer",
+        status="received",
+        customer_turn_ref=turn_ref,
+        occurred_at=now,
+        received_at=now,
+    )
+    db_session.add(inbound)
+    db_session.commit()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-synthetic-autopilot")
+    monkeypatch.setattr(
+        ai_orchestrator,
+        "run_assistant_runtime_sms_turn",
+        lambda **kwargs: SimpleNamespace(
+            reply_text="Our 60-minute session is $150 and you can book anytime on our website.",
+            runtime_context=None,
+            executed_tools=[],
+        ),
+    )
+
+    ok = asyncio.run(
+        run_ai_orchestration(
+            db=db_session,
+            account=account,
+            conversation=conv,
+            turn_ref=turn_ref,
+            ai_mode="autopilot",
+            use_tool_runtime=True,
+            source_message_id=inbound.id,
+        )
+    )
+    assert ok is True
+    db_session.refresh(conv)
+    assert conv.state == "active"
+
+    ai_msg = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == conv.id,
+            SmsMessage.author_type == "ai",
+        )
+        .order_by(SmsMessage.id.desc())
+        .first()
+    )
+    assert ai_msg is not None
+    assert ai_msg.status == "queued"
+
+    ev = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == conv.id,
+            SmsConversationEvent.type == "ai_reply_generated",
+        )
+        .order_by(SmsConversationEvent.id.desc())
+        .first()
+    )
+    assert ev is not None
+    assert ev.tenant_id == tenant.id
+    assert (ev.meta or {}).get("requires_review") is False
+    assert "reason" not in (ev.meta or {})
+
+
+def test_unverified_dynamic_availability_holds_draft_with_reason_and_exposes_handoff_reason(
+    client, db_session, monkeypatch
+):
+    bundle = _seed_tenant(db_session)
+    tenant = bundle["tenant"]
+    admin = bundle["admin"]
+    provider = bundle["provider"]
+    account = bundle["account"]
+
+    now = datetime.now(timezone.utc)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61412000522",
+        state="active",
+        ai_enabled=True,
+        last_activity_at=now,
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    turn_ref = f"turn-{uuid.uuid4().hex[:8]}"
+    inbound = SmsMessage(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        conversation_id=conv.id,
+        body="What slots are available at 3pm?",
+        direction="inbound",
+        author_type="customer",
+        status="received",
+        customer_turn_ref=turn_ref,
+        occurred_at=now,
+        received_at=now,
+    )
+    db_session.add(inbound)
+    db_session.commit()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-synthetic-dynamic")
+    monkeypatch.setattr(
+        ai_orchestrator,
+        "run_assistant_runtime_sms_turn",
+        lambda **kwargs: SimpleNamespace(
+            reply_text="Let me double-check 3pm availability for you.",
+            runtime_context=None,
+            executed_tools=[],
+        ),
+    )
+
+    ok = asyncio.run(
+        run_ai_orchestration(
+            db=db_session,
+            account=account,
+            conversation=conv,
+            turn_ref=turn_ref,
+            ai_mode="autopilot",
+            use_tool_runtime=True,
+            source_message_id=inbound.id,
+        )
+    )
+    assert ok is True
+    db_session.refresh(conv)
+    assert conv.state == "needs-review"
+
+    ai_msg = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == conv.id,
+            SmsMessage.author_type == "ai",
+        )
+        .order_by(SmsMessage.id.desc())
+        .first()
+    )
+    assert ai_msg is not None
+    assert ai_msg.status == "draft"
+
+    expected_reason = (
+        "Dynamic availability or booking-change question answered without "
+        "tool verification — please review the pending draft."
+    )
+    ev = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == conv.id,
+            SmsConversationEvent.type == "ai_reply_generated",
+        )
+        .order_by(SmsConversationEvent.id.desc())
+        .first()
+    )
+    assert ev is not None
+    assert ev.tenant_id == tenant.id
+    assert (ev.meta or {}).get("reason") == expected_reason
+
+    # A newer auto-sent ai_reply_generated without a reason must not clobber the held reason
+    db_session.add(
+        SmsConversationEvent(
+            tenant_id=tenant.id,
+            conversation_id=conv.id,
+            type="ai_reply_generated",
+            meta={"message_id": ai_msg.id, "ai_mode": "autopilot", "requires_review": False},
+            created_at=now + timedelta(seconds=5),
+        )
+    )
+    db_session.commit()
+
+    headers = _auth_headers(tenant, admin)
+    list_resp = client.get("/api/admin/sms/conversations", headers=headers)
+    assert list_resp.status_code == 200, list_resp.text
+    by_id = {row["id"]: row for row in list_resp.json()}
+    assert by_id[conv.id]["handoff_reason"] == expected_reason
+
+
+def test_approve_draft_sets_outbound_job_tenant_id_clears_needs_review_and_sets_event_tenant_id(
+    client, db_session
+):
+    bundle = _seed_tenant(db_session)
+    tenant = bundle["tenant"]
+    admin = bundle["admin"]
+    provider = bundle["provider"]
+    account = bundle["account"]
+
+    now = datetime.now(timezone.utc)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61412000533",
+        state="needs-review",
+        ai_enabled=True,
+        last_activity_at=now,
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    draft_one = SmsMessage(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        conversation_id=conv.id,
+        body="Draft reply one for approval.",
+        direction="outbound",
+        author_type="ai",
+        status="draft",
+        occurred_at=now,
+    )
+    draft_two = SmsMessage(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        conversation_id=conv.id,
+        body="Draft reply two for approval.",
+        direction="outbound",
+        author_type="ai",
+        status="draft",
+        occurred_at=now + timedelta(seconds=1),
+    )
+    db_session.add_all([draft_one, draft_two])
+    db_session.commit()
+
+    headers = _auth_headers(tenant, admin)
+
+    # Approve first draft via POST /messages/{id}/approve -> second draft still pending, so stays needs-review
+    resp_one = client.post(
+        f"/api/admin/sms/conversations/messages/{draft_one.id}/approve",
+        headers=headers,
+    )
+    assert resp_one.status_code == 200, resp_one.text
+    db_session.refresh(conv)
+    assert conv.state == "needs-review"
+
+    job_one = (
+        db_session.query(SmsOutboundJob)
+        .filter(SmsOutboundJob.message_id == draft_one.id)
+        .first()
+    )
+    assert job_one is not None
+    assert job_one.tenant_id == tenant.id
+    assert job_one.status == "PENDING"
+
+    ev_one = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == conv.id,
+            SmsConversationEvent.type == "draft_approved",
+        )
+        .order_by(SmsConversationEvent.id.desc())
+        .first()
+    )
+    assert ev_one is not None
+    assert ev_one.tenant_id == tenant.id
+
+    # Approve remaining draft via POST /drafts/{id}/review -> no more pending drafts, transitions needs-review -> active
+    resp_two = client.post(
+        f"/api/admin/sms/conversations/drafts/{draft_two.id}/review",
+        json={"action": "approve"},
+        headers=headers,
+    )
+    assert resp_two.status_code == 200, resp_two.text
+    db_session.refresh(conv)
+    assert conv.state == "active"
+
+    job_two = (
+        db_session.query(SmsOutboundJob)
+        .filter(SmsOutboundJob.message_id == draft_two.id)
+        .first()
+    )
+    assert job_two is not None
+    assert job_two.tenant_id == tenant.id
+    assert job_two.status == "PENDING"
+
+    events = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == conv.id,
+            SmsConversationEvent.type == "draft_approved",
+        )
+        .all()
+    )
+    assert len(events) == 2
+    assert all(ev.tenant_id == tenant.id for ev in events)

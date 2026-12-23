@@ -102,11 +102,22 @@ def record_event(
     event_type: str,
     actor_id: int | None,
     metadata: dict[str, Any] | None = None,
+    tenant_id: int | None = None,
 ) -> SmsConversationEvent:
     structural_meta: dict[str, Any] = {"actor_id": actor_id}
     if metadata:
         structural_meta.update(metadata)
+    resolved_tenant_id = tenant_id
+    if resolved_tenant_id is None:
+        row = (
+            db.query(SmsConversation.tenant_id)
+            .filter(SmsConversation.id == conversation_id)
+            .first()
+        )
+        if row is not None:
+            resolved_tenant_id = row[0]
     event = SmsConversationEvent(
+        tenant_id=resolved_tenant_id,
         conversation_id=conversation_id,
         type=event_type,
         meta=structural_meta,
@@ -167,6 +178,7 @@ def transition_conversation(
     metadata["to_state"] = conversation.state
     record_event(
         db,
+        tenant_id=conversation.tenant_id,
         conversation_id=conversation.id,
         event_type=f"conversation_{action}",
         actor_id=actor_id,
@@ -331,6 +343,7 @@ def soft_delete_conversation(
     cancel_pending_ai_jobs(db, conversation.id)
     record_event(
         db,
+        tenant_id=conversation.tenant_id,
         conversation_id=conversation.id,
         event_type="conversation_soft_deleted",
         actor_id=actor_id,

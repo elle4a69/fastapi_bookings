@@ -785,6 +785,7 @@ async def run_ai_orchestration(
     def _fail_closed(reason: str) -> bool:
         conversation.state = "needs-review"
         event = SmsConversationEvent(
+            tenant_id=conversation.tenant_id,
             conversation_id=conversation.id,
             type="ai_orchestration_failed",
             meta={
@@ -987,10 +988,18 @@ async def run_ai_orchestration(
 
     # 3. Determine status: draft mode or autopilot
     status = "draft"
+    hold_reason: Optional[str] = None
     if effective_ai_mode == "autopilot" and (not dynamic_request or verified_via_tools):
         status = "queued"
     else:
         conversation.state = "needs-review"
+        if effective_ai_mode == "autopilot" and dynamic_request and not verified_via_tools:
+            hold_reason = (
+                "Dynamic availability or booking-change question answered without "
+                "tool verification — please review the pending draft."
+            )
+        elif effective_ai_mode == "draft":
+            hold_reason = "Draft mode is enabled — please review and approve the pending reply."
         
     # Enqueue AI response
     ai_message = enqueue_outbound_message_transactional(
@@ -1011,10 +1020,13 @@ async def run_ai_orchestration(
         "ai_mode": effective_ai_mode,
         "requires_review": status == "draft",
     }
+    if hold_reason:
+        event_meta["reason"] = hold_reason
     if shadow_meta:
         event_meta["shadow_metrics"] = shadow_meta
 
     event = SmsConversationEvent(
+        tenant_id=conversation.tenant_id,
         conversation_id=conversation.id,
         type="ai_reply_generated",
         meta=event_meta,
@@ -1243,6 +1255,7 @@ async def call_openai_chat_completions(
         try:
             from ...models.sms_outbox import SmsConversationEvent
             event = SmsConversationEvent(
+                tenant_id=conversation.tenant_id,
                 conversation_id=conversation.id,
                 type="knowledge_retrieved",
                 meta=retrieval_result.metadata if retrieval_result else {},
@@ -1321,18 +1334,14 @@ def _requires_verified_dynamic_data(message_body: str) -> bool:
     dynamic_terms = (
         "available",
         "availability",
-        "appointment",
-        "book",
-        "cancel",
-        "cost",
-        "date",
-        "link",
-        "pay",
-        "price",
-        "reschedule",
         "slot",
-        "time",
-        "today",
-        "tomorrow",
+        "free at",
+        "any openings",
+        "what times",
+        "book an appointment",
+        "cancel",
+        "reschedule",
+        "move my booking",
+        "change my booking",
     )
     return any(term in normalized for term in dynamic_terms)
