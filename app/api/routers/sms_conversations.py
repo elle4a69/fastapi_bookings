@@ -278,12 +278,66 @@ def _load_conversation_client_names(
     }
 
 
+HANDOFF_REASON_EVENT_TYPES = (
+    "ai_handoff_required",
+    "booking_escalation_required",
+    "ai_reply_blocked_unsafe",
+    "ai_orchestration_failed",
+    "arrival_sms_needs_review",
+)
+
+
+def _load_conversation_handoff_reasons(
+    db: Session,
+    tenant_id: int,
+    conversation_ids: List[int],
+) -> Dict[int, Optional[str]]:
+    if not conversation_ids:
+        return {}
+    ranked = (
+        db.query(
+            SmsConversationEvent.conversation_id.label("conversation_id"),
+            SmsConversationEvent.meta.label("meta"),
+            func.row_number()
+            .over(
+                partition_by=SmsConversationEvent.conversation_id,
+                order_by=(
+                    SmsConversationEvent.created_at.desc().nullslast(),
+                    SmsConversationEvent.id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .filter(
+            SmsConversationEvent.tenant_id == tenant_id,
+            SmsConversationEvent.conversation_id.in_(conversation_ids),
+            SmsConversationEvent.type.in_(HANDOFF_REASON_EVENT_TYPES),
+        )
+        .subquery()
+    )
+    rows = (
+        db.query(ranked.c.conversation_id, ranked.c.meta)
+        .filter(ranked.c.rn == 1)
+        .all()
+    )
+    reasons: Dict[int, Optional[str]] = {}
+    for conv_id, meta in rows:
+        raw = (meta or {}).get("reason") if isinstance(meta, dict) else None
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            reasons[int(conv_id)] = cleaned or None
+        else:
+            reasons[int(conv_id)] = None
+    return reasons
+
+
 def _serialize_conversation(
     conv: SmsConversation,
     *,
     is_opted_out: bool = False,
     client_name: Optional[str] = None,
     last_message_preview: Optional[str] = None,
+    handoff_reason: Optional[str] = None,
 ) -> SmsConversationResponse:
     return SmsConversationResponse(
         id=conv.id,
@@ -294,6 +348,7 @@ def _serialize_conversation(
         client_id=conv.client_id,
         client_name=client_name,
         last_message_preview=last_message_preview,
+        handoff_reason=handoff_reason,
         state=conv.state,
         unread_count=conv.unread_count,
         is_pinned=bool(conv.is_pinned),
@@ -314,16 +369,19 @@ def _serialize_conversations(
     if not conversations:
         return []
     conv_ids = [int(conv.id) for conv in conversations]
+    review_conv_ids = [int(conv.id) for conv in conversations if conv.state == "needs-review"]
     client_ids = list({int(conv.client_id) for conv in conversations if conv.client_id is not None})
     opted_out_set = _get_opted_out_set(db, tenant_id)
     previews = _load_conversation_previews(db, tenant_id, conv_ids)
     client_names = _load_conversation_client_names(db, tenant_id, client_ids)
+    handoff_reasons = _load_conversation_handoff_reasons(db, tenant_id, review_conv_ids)
     return [
         _serialize_conversation(
             conv,
             is_opted_out=_is_conversation_opted_out(conv, opted_out_set),
             client_name=client_names.get(int(conv.client_id)) if conv.client_id is not None else None,
             last_message_preview=previews.get(int(conv.id)),
+            handoff_reason=handoff_reasons.get(int(conv.id)) if conv.state == "needs-review" else None,
         )
         for conv in conversations
     ]

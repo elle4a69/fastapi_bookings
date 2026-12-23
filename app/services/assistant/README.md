@@ -38,7 +38,7 @@ Prompts are assembled in strict descending order of authority:
 
 | Tier | Layer Name | Description & Invariant |
 |---|---|---|
-| **Tier 1** | **Immutable Platform Safety & Privacy** | Highest authority. Non-negotiable rules against prompt leakage, jailbreaking, PII disclosure, hallucinating prices/slots, or pretending to be human. Cannot be overridden by tenant or provider. |
+| **Tier 1** | **Immutable Platform Safety & Privacy** | Highest authority. Non-negotiable rules against prompt leakage, jailbreaking, PII disclosure, hallucinating prices/slots, or pretending to be human. Enforces specific `[[HANDOFF: <specific missing information>]]` escalation naming only the exact missing fact(s) without repeating the customer's full message. Cannot be overridden by tenant or provider. |
 | **Tier 2** | **Authoritative Live Tool Truth** | Real-time tool outputs (`check_availability`, `quote_travel`, etc.) supersede memory, conversation history, and customer claims. |
 | **Tier 3** | **Tenant / Business Policy** | Business-specific cancellation windows, deposit policies, and operating hours. |
 | **Tier 4** | **Shared Base Assistant Policy** | Default Agent Policy v1: guided booking protocol and clarification workflows. |

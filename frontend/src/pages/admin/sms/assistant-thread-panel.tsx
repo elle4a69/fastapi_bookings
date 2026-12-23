@@ -651,7 +651,7 @@ export function AssistantThreadPanel({
               <div className="mt-2 rounded-lg border border-red-500/30 bg-card p-3 space-y-2.5 shadow-sm text-xs">
                 <div>
                   <span className="text-[10px] font-bold uppercase tracking-wider text-red-600 dark:text-red-400 block mb-1">
-                    Customer Prompt / Knowledge Gap:
+                    Missing Information Needed:
                   </span>
                   <div className="rounded-md bg-red-500/10 p-2 text-foreground border border-red-500/20 font-medium">
                     {infoRequest?.prompt}

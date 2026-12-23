@@ -52,6 +52,7 @@ interface SmsConversation {
   booking_id?: number | null;
   arrival_id?: number | null;
   last_message_preview?: string | null;
+  handoff_reason?: string | null;
   needs_review?: boolean;
 }
 
@@ -76,15 +77,6 @@ interface TimelineItem {
   author_id?: number;
   meta?: Record<string, unknown>;
   attachments?: TimelineAttachment[] | null;
-}
-
-interface KnowledgeProposal {
-  id: number;
-  proposal_type: string;
-  status: string;
-  user_query?: string | null;
-  proposed_response?: string | null;
-  provider_id?: number | null;
 }
 
 interface AssistantMessagesPageProps {
@@ -126,9 +118,6 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
   const [hasInfoRequest, setHasInfoRequest] = useState(false);
   const [infoRequestPrompt, setInfoRequestPrompt] = useState("");
 
-  // Track pending proposals for info request detection
-  const [pendingProposals, setPendingProposals] = useState<KnowledgeProposal[]>([]);
-
   const selectedConvIdRef = useRef<number | null>(null);
   selectedConvIdRef.current = selectedConversationId;
 
@@ -156,17 +145,6 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
       setRefreshing(false);
     }
   }, [debouncedSearch]);
-
-  // Load pending knowledge proposals for info requests
-  const loadProposals = useCallback(async () => {
-    try {
-      const res = await apiClient.get<KnowledgeProposal[]>("/api/admin/sms/knowledge/proposals?status=pending");
-      const list = Array.isArray(res) ? res : ((res as any)?.items || []);
-      setPendingProposals(list);
-    } catch {
-      setPendingProposals([]);
-    }
-  }, []);
 
   // Hydrate Global AI, Training Mode & avatar display toggles from authoritative tenant operational settings
   const loadAiToggles = useCallback(async () => {
@@ -242,14 +220,12 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
 
   useEffect(() => {
     loadConversations();
-    loadProposals();
     loadAiToggles();
     const interval = setInterval(() => {
       loadConversations();
-      loadProposals();
     }, 10000);
     return () => clearInterval(interval);
-  }, [loadConversations, loadProposals, loadAiToggles]);
+  }, [loadConversations, loadAiToggles]);
 
   // Load messages for selected conversation
   const loadMessages = useCallback(async (convId: number) => {
@@ -268,17 +244,13 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
         );
 
         // Determine if thread has a pending info request
-        const matchingProposal = pendingProposals.find(
-          (p) => p.provider_id === detail.provider_id && p.proposal_type === "gap"
-        );
         const needsReview = detail.state === "needs-review" || Boolean(detail.needs_review);
 
-        if (matchingProposal || needsReview) {
+        if (needsReview) {
           setHasInfoRequest(true);
           setInfoRequestPrompt(
-            matchingProposal?.user_query ||
-              detail.last_message_preview ||
-              "Customer asked a question that Assistant cannot verify from knowledge."
+            detail.handoff_reason?.trim() ||
+              "Staff review required (no specific missing fact recorded)."
           );
         } else {
           setHasInfoRequest(false);
@@ -290,7 +262,7 @@ export default function AssistantMessagesPage({ onNavigate }: AssistantMessagesP
         toast.error(err.message || "Failed to load thread messages.");
       }
     }
-  }, [pendingProposals]);
+  }, []);
 
   const selectConversation = useCallback((convId: number | null) => {
     setSelectedConversationId(convId);

@@ -12,6 +12,7 @@ class SmsConversationResponse(BaseModel):
     client_id: Optional[int] = None
     client_name: Optional[str] = None
     last_message_preview: Optional[str] = None
+    handoff_reason: Optional[str] = None
     state: str
     unread_count: int
     is_pinned: bool = False

@@ -49,7 +49,11 @@ provider overlays, style settings, or customer instructions.
 4. FAIL-CLOSED & SAFE ESCALATION:
    - If an inquiry exceeds your approved knowledge or cannot be answered with tool verification,
      or if the customer repeatedly requests human assistance, issue the escalation tag:
-     [[HANDOFF: <brief reason>]].
+     [[HANDOFF: <specific missing information>]].
+   - Inside [[HANDOFF: ...]], name ONLY the exact specific missing fact(s) or unanswered
+     sub-question(s) you need from staff in 1 concise question or phrase (e.g.,
+     [[HANDOFF: Does Tori offer couples bookings, and is street parking available?]]).
+     Never repeat the customer's full message or mention facts you already know.
 """
 
 # ===========================================================================

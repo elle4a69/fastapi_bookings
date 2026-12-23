@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import logging
 from datetime import datetime, timezone, timedelta
@@ -33,6 +34,9 @@ from .operational_settings_service import (
     get_active_daily_agent_note,
     normalize_custom_qa_rules,
 )
+
+
+HANDOFF_RE = re.compile(r"\[\[HANDOFF(?::\s*(.*?))?\s*\]\]", re.IGNORECASE | re.DOTALL)
 
 
 def match_custom_qa_rule(
@@ -922,13 +926,23 @@ async def run_ai_orchestration(
         return True
 
     dynamic_request = _requires_verified_dynamic_data(combined_body)
-    if ai_reply.startswith("[[HANDOFF"):
+    handoff_match = HANDOFF_RE.search(ai_reply)
+    if handoff_match:
+        handoff_reason = (handoff_match.group(1) or "").strip()
+        if not handoff_reason:
+            handoff_reason = "Staff review required (assistant did not specify missing information)"
         conversation.state = "needs-review"
         event = SmsConversationEvent(
             tenant_id=conversation.tenant_id,
             conversation_id=conversation.id,
             type="ai_handoff_required",
-            meta={"requires_review": True, "ai_mode": effective_ai_mode},
+            meta={
+                "reason": handoff_reason,
+                "requires_review": True,
+                "ai_mode": effective_ai_mode,
+                "source_message_id": source_message_id,
+                "turn_ref": turn_ref,
+            },
         )
         db.add(event)
         db.commit()

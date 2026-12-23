@@ -126,7 +126,11 @@ def build_bootcamp_instructions(
         "or supplied ordinary booking details. Only when the customer has supplied enough "
         "detail and the answer still requires Tori's unrecorded personal preference, "
         "boundary, interpretation, or business decision, output exactly "
-        "[[HANDOFF: concise reason]]. Do not guess, judge, deny, or close the conversation. "
+        "[[HANDOFF: <specific missing information>]], naming ONLY the exact specific "
+        "missing fact(s) or unanswered sub-question(s) needed from staff in 1 concise "
+        "question or phrase (e.g., [[HANDOFF: Does Tori offer couples bookings, and is "
+        "street parking available?]]). Never repeat the customer's full message or "
+        "mention facts you already know. Do not guess, judge, deny, or close the conversation. "
         "Never claim a booking is confirmed."
     )
 
@@ -186,7 +190,11 @@ def _assemble_bootcamp_unified_prompt(
         "or supplied ordinary booking details. Only when the customer has supplied enough "
         "detail and the answer still requires Tori's unrecorded personal preference, "
         "boundary, interpretation, or business decision, output exactly "
-        "[[HANDOFF: concise reason]]. Do not guess, judge, deny, or close the conversation. "
+        "[[HANDOFF: <specific missing information>]], naming ONLY the exact specific "
+        "missing fact(s) or unanswered sub-question(s) needed from staff in 1 concise "
+        "question or phrase (e.g., [[HANDOFF: Does Tori offer couples bookings, and is "
+        "street parking available?]]). Never repeat the customer's full message or "
+        "mention facts you already know. Do not guess, judge, deny, or close the conversation. "
         "Never claim a booking is confirmed."
     )
 
