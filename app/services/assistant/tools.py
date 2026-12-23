@@ -574,11 +574,13 @@ def get_current_time_tool(
     db: Optional[Session] = None,
 ) -> Dict[str, Any]:
     """Return current local business date, time, weekday, and timezone for the tenant."""
+    from ...core.clock import tenant_now
+
     if db is None:
         tz, tz_name = ZoneInfo("Australia/Sydney"), "Australia/Sydney"
     else:
         tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
-    now_local = datetime.now(timezone.utc).astimezone(tz)
+    now_local = tenant_now(context.tenant_id, db).astimezone(tz)
     return {
         "success": True,
         "status": "ok",
@@ -655,8 +657,10 @@ def get_times_today_tool(
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
         return {"error": err or "Service or provider unavailable.", "success": False}
+    from ...core.clock import tenant_now
+
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
-    now_local = datetime.now(timezone.utc).astimezone(tz)
+    now_local = tenant_now(context.tenant_id, db).astimezone(tz)
     slots = _slots_for_local_date(db, service, prov, now_local.date(), tz, service_mode=service_mode)
     future_slots = [
         s for s in slots
@@ -686,8 +690,10 @@ def get_times_tomorrow_tool(
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
         return {"error": err or "Service or provider unavailable.", "success": False}
+    from ...core.clock import tenant_now
+
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
-    tomorrow = (datetime.now(timezone.utc).astimezone(tz) + timedelta(days=1)).date()
+    tomorrow = (tenant_now(context.tenant_id, db).astimezone(tz) + timedelta(days=1)).date()
     slots = _slots_for_local_date(db, service, prov, tomorrow, tz, service_mode=service_mode)[
         : max(1, min(int(limit or 8), 24))
     ]
@@ -716,8 +722,10 @@ def get_next_available_tool(
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
         return {"error": err or "Service or provider unavailable.", "success": False}
+    from ...core.clock import tenant_now
+
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
-    now_local = datetime.now(timezone.utc).astimezone(tz)
+    now_local = tenant_now(context.tenant_id, db).astimezone(tz)
 
     search_after = now_local
     if after:

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from ...core.clock import tenant_now
 from ...models.sms_account import SmsAccount
 from ...models.sms_arrival import SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
@@ -229,7 +230,7 @@ async def _process_first_contact_autoresponder_job(
     ref_time = (
         source_msg.occurred_at
         if source_msg and source_msg.occurred_at
-        else (job.created_at or datetime.now(timezone.utc))
+        else (job.created_at or tenant_now(conversation.tenant_id, db))
     )
     if human_replied_after(db, conversation.id, ref_time):
         db.add(
@@ -269,16 +270,32 @@ async def _process_first_contact_autoresponder_job(
     return True
 
 
-async def process_pending_sms_ai_jobs(db: Session) -> None:
+async def process_pending_sms_ai_jobs(
+    db: Session,
+    *,
+    tenant_id: Optional[int] = None,
+    exclude_sandbox: bool = False,
+    now: Optional[datetime] = None,
+) -> None:
     """Fetch, claim/reclaim to PROCESSING with a 90s lease, and process AI & delayed autoresponder jobs."""
-    now = datetime.now(timezone.utc)
+    from ...core.clock import tenant_now
+    from ...models.tenant import Tenant
+
+    now = now or tenant_now(tenant_id, db)
     eligible_filter = or_(
         (SmsAiJob.status == "PENDING")
         & ((SmsAiJob.run_at.is_(None)) | (SmsAiJob.run_at <= now)),
         (SmsAiJob.status == "PROCESSING")
         & ((SmsAiJob.lease_expires_at.is_(None)) | (SmsAiJob.lease_expires_at <= now)),
     )
-    query = db.query(SmsAiJob).filter(eligible_filter).order_by(SmsAiJob.id.asc()).limit(50)
+    query = db.query(SmsAiJob).filter(eligible_filter)
+    if tenant_id is not None:
+        query = query.filter(SmsAiJob.tenant_id == tenant_id)
+    elif exclude_sandbox:
+        query = query.join(Tenant, Tenant.id == SmsAiJob.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
+    query = query.order_by(SmsAiJob.id.asc()).limit(50)
 
     is_pg = (db.get_bind().dialect.name == "postgresql") if db.get_bind() else False
     if is_pg:
@@ -318,14 +335,14 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 or getattr(conversation, "is_blocked", False)
             ):
                 job.status = "PROCESSED"
-                job.run_at = datetime.now(timezone.utc)
+                job.run_at = tenant_now(job.tenant_id, db)
                 job.lease_expires_at = None
                 db.commit()
                 continue
 
             if conversation.sms_account_id is None:
                 job.status = "PROCESSED"
-                job.run_at = datetime.now(timezone.utc)
+                job.run_at = tenant_now(job.tenant_id, db)
                 job.lease_expires_at = None
                 db.commit()
                 continue
@@ -338,7 +355,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
             ).first()
             if not account:
                 job.status = "PROCESSED"
-                job.run_at = datetime.now(timezone.utc)
+                job.run_at = tenant_now(job.tenant_id, db)
                 job.lease_expires_at = None
                 db.commit()
                 continue
@@ -347,7 +364,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
             if job_type == "first_contact_autoresponder":
                 succeeded = await _process_first_contact_autoresponder_job(db, account, conversation, job)
                 job.status = "PROCESSED" if succeeded else "FAILED"
-                job.run_at = datetime.now(timezone.utc)
+                job.run_at = tenant_now(job.tenant_id, db)
                 job.lease_expires_at = None
                 db.commit()
                 continue
@@ -369,14 +386,14 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                     )
                 )
                 job.status = "PROCESSED"
-                job.run_at = datetime.now(timezone.utc)
+                job.run_at = tenant_now(job.tenant_id, db)
                 job.lease_expires_at = None
                 db.commit()
                 continue
 
             if not account.ai_enabled or account.ai_mode not in {"draft", "autopilot"}:
                 job.status = "PROCESSED"
-                job.run_at = datetime.now(timezone.utc)
+                job.run_at = tenant_now(job.tenant_id, db)
                 job.lease_expires_at = None
                 db.commit()
                 continue
@@ -392,7 +409,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 source_message_id=getattr(job, "source_message_id", None),
             )
             job.status = "PROCESSED" if succeeded else "FAILED"
-            job.run_at = datetime.now(timezone.utc)
+            job.run_at = tenant_now(job.tenant_id, db)
             job.lease_expires_at = None
             db.commit()
 
@@ -403,7 +420,7 @@ async def process_pending_sms_ai_jobs(db: Session) -> None:
                 failed_job = db.query(SmsAiJob).filter(SmsAiJob.id == job_id).first()
                 if failed_job is not None:
                     failed_job.status = "FAILED"
-                    failed_job.run_at = datetime.now(timezone.utc)
+                    failed_job.run_at = tenant_now(failed_job.tenant_id, db)
                     failed_job.lease_expires_at = None
                     db.commit()
             except Exception:
@@ -453,7 +470,7 @@ async def run_ai_orchestration(
     latest_inbound = burst_msgs[-1]
     parent_id = latest_inbound.id
     burst_received_at = _ensure_utc(
-        burst_msgs[0].occurred_at or burst_msgs[0].received_at or datetime.now(timezone.utc)
+        burst_msgs[0].occurred_at or burst_msgs[0].received_at or tenant_now(conversation.tenant_id, db)
     )
     global_ai_enabled, training_mode_enabled = _get_tenant_ai_toggles(
         db, conversation.tenant_id
@@ -538,7 +555,7 @@ async def run_ai_orchestration(
         for_update=True,
     )
     if active_proposal is not None and active_proposal.created_turn_ref != turn_ref:
-        now_utc = datetime.now(timezone.utc)
+        now_utc = tenant_now(conversation.tenant_id, db)
         if _ensure_utc(active_proposal.expires_at) <= now_utc:
             active_proposal.status = "expired"
             active_proposal.updated_at = now_utc
@@ -1008,7 +1025,7 @@ def run_assistant_runtime_sms_turn(
 
     mode = effective_ai_mode or (account.ai_mode if account else "autopilot")
     tenant_tz, _ = _tenant_timezone(db, conversation.tenant_id)
-    now_local = datetime.now(timezone.utc).astimezone(tenant_tz)
+    now_local = tenant_now(conversation.tenant_id, db).astimezone(tenant_tz)
 
     context = RuntimeContext(
         tenant_id=conversation.tenant_id,

@@ -90,6 +90,9 @@ def compute_availability(
         end_time = end_time.astimezone(timezone.utc)
 
     # Enforce booking horizon limit (max_advance_days) and resolve tenant timezone
+    from ..core.clock import tenant_now
+
+    now_utc_for_horizon = tenant_now(service.tenant_id, db)
     tenant = db.query(Tenant).filter(Tenant.id == service.tenant_id).first()
     tenant_tz = resolve_tenant_timezone(tenant)
     earliest_allowed: Optional[datetime] = None
@@ -98,10 +101,10 @@ def compute_availability(
 
         min_notice = get_min_booking_notice_minutes(db, service.tenant_id)
         if min_notice > 0:
-            earliest_allowed = datetime.now(timezone.utc) + timedelta(minutes=min_notice)
+            earliest_allowed = now_utc_for_horizon + timedelta(minutes=min_notice)
             start_time = max(start_time, earliest_allowed)
     max_days = service.max_advance_days if service.max_advance_days is not None else (tenant.max_advance_days if tenant else 60)
-    horizon_limit = datetime.now(timezone.utc) + timedelta(days=max_days)
+    horizon_limit = now_utc_for_horizon + timedelta(days=max_days)
     end_time = min(end_time, horizon_limit)
     if start_time >= end_time:
         return []
@@ -318,7 +321,7 @@ def compute_availability(
             duration = timedelta(minutes=duration_minutes)
 
             # Query overlapping constraints once per day/provider for peak high-performance
-            now_utc = datetime.now(timezone.utc)
+            now_utc = tenant_now(service.tenant_id, db)
             margin_start = working_start - timedelta(hours=4)
             margin_end = working_end + timedelta(hours=4)
 

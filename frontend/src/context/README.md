@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Scope
 
-The `frontend/src/context/` directory holds the 4 application-wide React Context providers and custom hooks that manage admin authentication state, client-portal OTP sessions, tenant module entitlements, and localized industry terminology across the Vite/React frontend.
+The `frontend/src/context/` directory holds the 5 application-wide React Context providers and custom hooks that manage admin authentication state, client-portal OTP sessions, tenant module entitlements, sandbox lifecycle simulation state, and localized industry terminology across the Vite/React frontend.
 
 These providers wrap page trees, coordinate initial hydration against backend `/api/admin/*`, `/api/portal/*`, and `/api/public/*` endpoints, and expose memoized helper methods to components. Low-level HTTP transport and token storage helpers live in `@/lib/api`.
 
@@ -12,6 +12,7 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 | :--- | :---: | :--- | :--- |
 | `auth-context.tsx` | 106 | `AuthContext`, `AuthProvider`, `useAuth` (types `UserRole`, `AuthUser`) | Hydrates `/api/admin/auth/me` fail-closed (`user: null`, `role: null` when unauthenticated or on error) and exposes `user`, `role` (`UserRole | null`), `provider_id`, role flags (`isOwner`, `isManager`, `isProvider`, `isPlatformOwner`), and `refreshUser()`. |
 | `client-portal-context.tsx` | 222 | `ClientPortalProvider`, `useClientPortal` (type `ClientProfile`) | Manages passwordless OTP authentication (`/api/portal/auth/send-otp`, `/api/portal/auth/verify-otp`), hydrates `/api/portal/me`, resolves `tenantSlug` via `getActiveTenantFromHost()`, and exposes a scoped `clientApi()` fetch wrapper sending `X-Token` and `X-Tenant` headers. |
+| `simulation-context.tsx` | 290 | `SimulationProvider`, `useSimulation` (type `SimulationContextValue`) | Probes `GET /api/admin/simulation/state` once on authenticated admin mount; stops polling immediately when `is_sandbox === false`; polls every 2.5s (`running`) or 10s (`paused`/`stopped`) on sandbox tenants and exposes `start`, `pause`, `stop`, `step`, `updateConfig`, `reset`, and `refresh` with `sonner` error toasts (including `409 Conflict` handling). |
 | `tenant-modules-context.tsx` | 254 | `TenantModulesProvider`, `useTenantModules` (types `TenantModuleInfo`, `EntitlementSnapshotInfo`, `TenantModulesData`, `TenantModulesContextType`) | Fetches `/api/admin/tenant/modules`, evaluates boolean/numeric/expiring entitlements (`checkEntitlement`), resolves module aliases (`multiple_providers`/`providers`, `addons`/`packages`, `relationship_matrix`/`relationships_matrix`), and exposes `toggleModule()` and `updateTier()`. |
 | `TranslationContext.tsx` | 154 | `TranslationProvider`, `useTranslation`, `useTerminology`, `DEFAULT_TERMINOLOGY` | Fetches `/api/public/translations`, exposes `t(key, fallback?)` for tenant-customized domain nouns (e.g., `client`, `provider`, `booking`, `service`, `location`), and updates settings via `PUT /api/admin/translations`. |
 
@@ -19,13 +20,15 @@ These providers wrap page trees, coordinate initial hydration against backend `/
 
 - **Frontend Stack**: React 19 (`createContext`, `useContext`, `useEffect`, `useState`, `useCallback`, `useMemo`), TypeScript (`~6.0.2`), Vite 8 (`npm run dev` on port `7070`).
 - **Internal Dependencies**:
-  - `@/lib/api`: `apiClient`, `getAdminAccessToken`, `getClientAccessToken`, `setClientAccessToken`, `clearClientAccessToken`, `getActiveTenantFromHost`.
+  - `@/lib/api`: `apiClient`, `ApiError`, `getAdminAccessToken`, `getClientAccessToken`, `setClientAccessToken`, `clearClientAccessToken`, `getActiveTenantFromHost`.
+  - `@/lib/simulation-api`: typed simulation harness client functions and payload interfaces consumed by `simulation-context.tsx`.
 - **Browser Storage Keys Accessed**:
   - `localStorage.getItem/setItem('client_portal_client')` in `client-portal-context.tsx` (in addition to token keys managed by `@/lib/api`).
 - **Backend Endpoints Consumed**:
   - `GET /api/admin/auth/me`
   - `GET /api/portal/me`, `POST /api/portal/auth/send-otp`, `POST /api/portal/auth/verify-otp`
   - `GET /api/admin/tenant/modules`, `POST /api/admin/tenant/modules/toggle`, `PUT /api/admin/tenant/modules/tier`
+  - `GET /api/admin/simulation/state`, `POST /api/admin/simulation/{start,pause,stop,step,reset}`, `PATCH /api/admin/simulation/config`
   - `GET /api/public/translations`, `PUT /api/admin/translations`
 
 ## 4. Core Workflows & Contracts
@@ -42,6 +45,10 @@ These providers wrap page trees, coordinate initial hydration against backend `/
    - `toggleModule()` and `updateTier()` mutate server state and immediately call `refreshModules()` to synchronize quotas and flags.
 4. **Terminology Lookup (`TranslationProvider`)**:
    - `t(key, fallback)` resolves normalized lowercase `terminology[key]`, then exact `terminology[key]`, then `fallback`, then `DEFAULT_TERMINOLOGY[normalizedKey]`, then `key`.
+5. **Sandbox Simulation State & Polling (`SimulationProvider`)**:
+   - Mounted inside `AdminLayout` so `AppSidebar`, `SimulationControlBar`, and `/admin/simulation-harness` share a single state source with zero duplicate requests.
+   - Issues one `GET /api/admin/simulation/state` probe after admin auth resolves. When `is_sandbox === false`, sets `isSandbox = false` and schedules no timers.
+   - When `is_sandbox === true`, polls every `2500ms` while `session.status === "running"` and `10000ms` otherwise (pausing when the tab is hidden and guarding against overlapping in-flight requests), and surfaces API errors (including `409 Conflict` when a tick is mid-flight) via `sonner` error toasts.
 
 ## 5. Data Safety & Isolation
 

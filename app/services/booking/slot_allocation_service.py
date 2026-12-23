@@ -433,7 +433,9 @@ def audit_and_repair_slot_allocations(
                 del_stmt = text("DELETE FROM booking_slot_allocations WHERE booking_id = :booking_id")
                 db.execute(del_stmt, {"booking_id": b_id})
 
-                now_utc = datetime.now(timezone.utc)
+                from ...core.clock import tenant_now
+
+                now_utc = tenant_now(t_id, db)
                 ins_stmt = text(
                     """
                     INSERT INTO booking_slot_allocations (tenant_id, booking_id, provider_id, slot_start, created_at)

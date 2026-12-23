@@ -460,9 +460,13 @@ def enqueue_outbound_message_transactional(
         from .quota_reservations import require_sms_capacity
         require_sms_capacity(db, conversation.tenant_id)
 
+    from ...core.clock import tenant_now
+
+    effective_tid = account.tenant_id if account else conversation.tenant_id
+    now_utc = tenant_now(effective_tid, db)
     # 4. Create SmsMessage record
     message = SmsMessage(
-        tenant_id=account.tenant_id if account else conversation.tenant_id,
+        tenant_id=effective_tid,
         provider_id=account.provider_id if account else conversation.provider_id,
         sms_account_id=account.id if account else None,
         conversation_id=conversation.id,
@@ -476,8 +480,8 @@ def enqueue_outbound_message_transactional(
         client_request_id=client_request_id,
         customer_turn_ref=customer_turn_ref,
         ai_metadata=merged_metadata if merged_metadata else None,
-        occurred_at=datetime.now(timezone.utc),
-        received_at=datetime.now(timezone.utc)
+        occurred_at=now_utc,
+        received_at=now_utc,
     )
     db.add(message)
     db.flush()  # populate message.id
@@ -485,11 +489,12 @@ def enqueue_outbound_message_transactional(
     # 4. If queued, create SmsOutboundJob record and record metered usage
     if status == "queued":
         job = SmsOutboundJob(
+            tenant_id=effective_tid,
             message_id=message.id,
             sms_account_id=account.id if account else None,
             status="PENDING",
             retry_count=0,
-            created_at=datetime.now(timezone.utc)
+            created_at=now_utc,
         )
         db.add(job)
 
@@ -500,9 +505,9 @@ def enqueue_outbound_message_transactional(
             db, message.tenant_id, queued_key(message.tenant_id, message.id), "queued",
             occurred_at=message.occurred_at,
         )
-        
+
     # Update conversation's last activity
-    conversation.last_activity_at = datetime.now(timezone.utc)
+    conversation.last_activity_at = now_utc
     db.flush()
     if status == "queued" and commit_metering:
         db.commit()

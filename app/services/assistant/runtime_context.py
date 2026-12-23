@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    from ...core.clock import tenant_now
+
+    return tenant_now()
 
 
 class ClientInfo(BaseModel):

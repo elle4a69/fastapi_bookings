@@ -20,7 +20,8 @@ The `app/core/` package encapsulates cross-cutting concerns for the application:
 ```
 app/core/
 ├── capability_validator.py   # Tenant → Provider → Service hierarchy & booking service-mode validators
-├── config.py                 # Global Settings & fail-closed production secret validators (SECRET_KEY, FLEXPRICE_*, CODEX_CONTROL_CENTRE_TOKEN, …)
+├── clock.py                  # Tenant-scoped virtual clock (`tenant_now`, `virtual_clock_context`, `bind_request_sandbox_clock`, `reset_request_sandbox_clock`) with zero DB overhead for non-sandbox tenants
+├── config.py                 # Global Settings & fail-closed production secret validators (SECRET_KEY, FLEXPRICE_*, CODEX_CONTROL_CENTRE_TOKEN, SIMULATION_RUNNER_*, …)
 ├── operator_controls.py      # Voice assistant operator controls, settings schemas, and session concurrency limits
 ├── pagination.py             # Shared pagination helpers and response envelope utilities
 ├── rate_limiter.py           # Shared SlowAPI Limiter instance (default 10/minute; per-route overrides via @limiter.limit)
@@ -48,6 +49,7 @@ Key environment variables in `.env`:
 - `APPOINTMENT_WORKFLOW_WORKER_ENABLED`, `APPOINTMENT_WORKFLOW_INTERVAL_SECONDS`: Opt-in (`false` default) background worker toggle and polling interval (default `60.0`s) for autonomous appointment monitoring workflows.
 - `ANDROID_APP_VERSION_CODE`, `ANDROID_APP_VERSION_NAME`, `ANDROID_APP_DOWNLOAD_URL`, `ANDROID_APP_RELEASE_NOTES`, `ANDROID_APP_SHA256`: Configurable Android companion APK OTA update metadata served by `GET /api/user/app-config` and `GET /api/mobile/app-config` (defaults: `1`, `"1.0.0"`, `""`, `""`, `""`).
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALENDAR_REDIRECT_URI`, `GOOGLE_CALENDAR_SYNC_WORKER_ENABLED`: Per-tenant Google Calendar OAuth 2.0 2-way sync credentials, optional explicit callback URI (connect/calendars/sync-now routes fail closed with HTTP `503` when client credentials are unset), and background 5-minute inbound sync worker loop toggle (`true` default in `app/main.py` lifespan).
+- `SIMULATION_RUNNER_ENABLED`, `SIMULATION_RUNNER_POLL_SECONDS`, `SIMULATION_MAX_STEP_SIM_SECONDS`: Lifecycle Simulation Harness background runner toggle (default `true`, skipped under `PYTEST_CURRENT_TEST`), wall-clock poll cadence (default `2.0`s), and max simulated seconds per tick (default `300`s).
 
 ---
 

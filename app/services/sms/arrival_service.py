@@ -406,7 +406,16 @@ def resolve_arrival_token(
     if row is None:
         raise ArrivalNotFoundError("arrival session is unavailable")
     scoped = _to_scoped(row)
-    current_time = _as_utc(now or datetime.now(timezone.utc))
+    from ...core.clock import bind_request_sandbox_clock, tenant_now
+
+    is_sandbox_row = (
+        db.query(Tenant.is_sandbox)
+        .filter(Tenant.id == scoped.booking.tenant_id)
+        .first()
+    )
+    if is_sandbox_row and bool(is_sandbox_row[0]):
+        bind_request_sandbox_clock(db, scoped.booking.tenant_id)
+    current_time = _as_utc(now or tenant_now(scoped.booking.tenant_id, db))
     if scoped.session.status == "closed" or scoped.session.closed_at is not None:
         raise ArrivalExpiredError("arrival session is unavailable")
     if arrival_expires_at(scoped.session, scoped.booking) <= current_time:
@@ -1083,25 +1092,31 @@ def process_repeated_arrival_alerts(
     db: Session,
     *,
     now: Optional[datetime] = None,
+    tenant_id: Optional[int] = None,
+    exclude_sandbox: bool = False,
 ) -> int:
     """Enqueue one durable structural alert per elapsed interval for non-deferred arrivals.
 
     The outbox unique idempotency key is the concurrency backstop. No bearer
     token, customer identity, phone number or message content enters the event.
     """
+    from ...core.clock import tenant_now
 
-    current_time = _as_utc(now or datetime.now(timezone.utc))
-    rows = (
-        _scoped_query(db)
-        .filter(
-            SmsArrivalSession.arrived_at.isnot(None),
-            SmsArrivalSession.acknowledged_at.is_(None),
-            SmsArrivalSession.status.notin_(["closed", "expired"]),
-            SmsArrivalSession.closed_at.is_(None),
-            SmsArrivalSession.deferred_loud_alert_at.is_(None),
-        )
-        .all()
+    current_time = _as_utc(now or tenant_now(tenant_id, db))
+    query = _scoped_query(db).filter(
+        SmsArrivalSession.arrived_at.isnot(None),
+        SmsArrivalSession.acknowledged_at.is_(None),
+        SmsArrivalSession.status.notin_(["closed", "expired"]),
+        SmsArrivalSession.closed_at.is_(None),
+        SmsArrivalSession.deferred_loud_alert_at.is_(None),
     )
+    if tenant_id is not None:
+        query = query.filter(Booking.tenant_id == tenant_id)
+    elif exclude_sandbox:
+        query = query.join(Tenant, Tenant.id == Booking.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
+    rows = query.all()
     created = 0
     for row in rows:
         try:
@@ -1189,6 +1204,8 @@ async def process_arrival_lifecycle_tick(
     db: Session,
     *,
     now: Optional[datetime] = None,
+    tenant_id: Optional[int] = None,
+    exclude_sandbox: bool = False,
 ) -> dict[str, int]:
     """Run one complete Arrivals v2 lifecycle tick (designed for exclusive execution in sms-worker).
 
@@ -1202,8 +1219,10 @@ async def process_arrival_lifecycle_tick(
     7. Expire stale ringing WebRTC calls (60s -> missed + silence SSE).
     8. Clear expired voice_guard_until windows (config_updated SSE).
     """
+    from ...core.clock import tenant_now
 
-    current_time = _as_utc(now or datetime.now(timezone.utc))
+    effective_exclude_sandbox = exclude_sandbox if tenant_id is None else False
+    current_time = _as_utc(now or tenant_now(tenant_id, db))
     stats = {
         "deferred_promoted": 0,
         "busy_wait_sent": 0,
@@ -1216,14 +1235,17 @@ async def process_arrival_lifecycle_tick(
         "voice_guards_cleared": 0,
     }
 
-    open_rows = (
-        _scoped_query(db)
-        .filter(
-            SmsArrivalSession.status.notin_(["closed", "expired"]),
-            SmsArrivalSession.closed_at.is_(None),
-        )
-        .all()
+    open_query = _scoped_query(db).filter(
+        SmsArrivalSession.status.notin_(["closed", "expired"]),
+        SmsArrivalSession.closed_at.is_(None),
     )
+    if tenant_id is not None:
+        open_query = open_query.filter(Booking.tenant_id == tenant_id)
+    elif effective_exclude_sandbox:
+        open_query = open_query.join(Tenant, Tenant.id == Booking.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
+    open_rows = open_query.all()
 
     for row in open_rows:
         try:
@@ -1467,15 +1489,25 @@ async def process_arrival_lifecycle_tick(
             stats["voice_guards_cleared"] += 1
 
     # 4. Run 60s repeated arrival alerts (Outbox + SSE)
-    stats["repeat_alerts"] = process_repeated_arrival_alerts(db, now=current_time)
+    stats["repeat_alerts"] = process_repeated_arrival_alerts(
+        db,
+        now=current_time,
+        tenant_id=tenant_id,
+        exclude_sandbox=effective_exclude_sandbox,
+    )
 
     # 7. Expire stale ringing WebRTC call sessions (60s -> missed + silence SSE)
     cutoff = current_time - timedelta(seconds=CALL_RINGING_TIMEOUT_SECONDS)
-    ringing_calls = (
-        db.query(SmsArrivalCallSession)
-        .filter(SmsArrivalCallSession.status == "ringing")
-        .all()
+    ringing_query = db.query(SmsArrivalCallSession).filter(
+        SmsArrivalCallSession.status == "ringing"
     )
+    if tenant_id is not None:
+        ringing_query = ringing_query.filter(SmsArrivalCallSession.tenant_id == tenant_id)
+    elif effective_exclude_sandbox:
+        ringing_query = ringing_query.join(
+            Tenant, Tenant.id == SmsArrivalCallSession.tenant_id
+        ).filter(Tenant.is_sandbox.is_(False))
+    ringing_calls = ringing_query.all()
     for call in ringing_calls:
         if _as_utc(call.created_at) <= cutoff:
             call.status = "missed"
@@ -1516,7 +1548,7 @@ async def start_arrival_alert_worker_loop(
             def _run_once() -> int:
                 db = SessionLocal()
                 try:
-                    return process_repeated_arrival_alerts(db)
+                    return process_repeated_arrival_alerts(db, exclude_sandbox=True)
                 finally:
                     db.close()
 

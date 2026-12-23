@@ -90,6 +90,7 @@ class UsageMeteringService:
         Other and historical usage stays available for reconciliation. The
         caller supplies a worker-owned session; never call inside business writes.
         """
+        from app.models.tenant import Tenant
         from app.services.sms.quota_reservations import SMS_METER, SMS_SOURCES
 
         api_client = client or flexprice_client
@@ -101,9 +102,14 @@ class UsageMeteringService:
         if db.get_bind().dialect.name != "postgresql":
             raise RuntimeError("SMS billing dispatch requires PostgreSQL")
 
-        eligible = db.query(UsageEventOutbox).filter(
-            UsageEventOutbox.meter_key == SMS_METER,
-            UsageEventOutbox.sms_source.in_(SMS_SOURCES),
+        eligible = (
+            db.query(UsageEventOutbox)
+            .join(Tenant, Tenant.id == UsageEventOutbox.tenant_id)
+            .filter(
+                Tenant.is_sandbox.is_(False),
+                UsageEventOutbox.meter_key == SMS_METER,
+                UsageEventOutbox.sms_source.in_(SMS_SOURCES),
+            )
         )
         exhausted = eligible.filter(
             or_(

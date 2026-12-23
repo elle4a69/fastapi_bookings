@@ -871,6 +871,7 @@ async def process_bulk_sms_campaigns(
     db: Session,
     now: Optional[datetime] = None,
     tenant_id: Optional[int] = None,
+    exclude_sandbox: bool = True,
 ) -> Dict[str, int]:
     """Worker tick for bulk SMS campaigns.
 
@@ -880,9 +881,12 @@ async def process_bulk_sms_campaigns(
        enforcing fail-closed IANA send windows, per-minute campaign rate caps,
        account throughput limits, dispatch-time opt-out checks, and quota pauses.
     """
+    from ...core.clock import tenant_now
+    from ...models.tenant import Tenant
     from .quota_reservations import UNCONFIRMED, bulk_key, reserve_sms_usage, settle_sms_usage
 
-    now_utc = _as_utc(now) or datetime.now(timezone.utc)
+    effective_exclude_sandbox = exclude_sandbox if tenant_id is None else False
+    now_utc = _as_utc(now) or tenant_now(tenant_id, db)
     is_pg = db.get_bind().dialect.name == "postgresql"
     summary = {
         "recovered_interrupted": 0,
@@ -902,6 +906,10 @@ async def process_bulk_sms_campaigns(
     )
     if tenant_id is not None:
         stale_query = stale_query.filter(BulkSmsRecipient.tenant_id == tenant_id)
+    elif effective_exclude_sandbox:
+        stale_query = stale_query.join(Tenant, Tenant.id == BulkSmsRecipient.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
     if is_pg:
         stale_query = stale_query.with_for_update(skip_locked=True)
     stale_recipients = stale_query.all()
@@ -929,6 +937,10 @@ async def process_bulk_sms_campaigns(
     )
     if tenant_id is not None:
         due_query = due_query.filter(BulkSmsCampaign.tenant_id == tenant_id)
+    elif effective_exclude_sandbox:
+        due_query = due_query.join(Tenant, Tenant.id == BulkSmsCampaign.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
     due_campaigns = due_query.all()
     if due_campaigns:
         for camp in due_campaigns:
@@ -945,6 +957,10 @@ async def process_bulk_sms_campaigns(
     )
     if tenant_id is not None:
         running_query = running_query.filter(BulkSmsCampaign.tenant_id == tenant_id)
+    elif effective_exclude_sandbox:
+        running_query = running_query.join(Tenant, Tenant.id == BulkSmsCampaign.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
     running_campaigns = running_query.order_by(BulkSmsCampaign.id.asc()).all()
 
     window_cutoff = now_utc - timedelta(seconds=60)

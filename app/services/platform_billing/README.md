@@ -61,7 +61,7 @@ frontend/src/pages/admin/
 - [`BillingAccount`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Links `tenants.id` to `flexprice_customer_id` and tracks account lifecycle state (`unconfigured`, `active`, `past_due`, `cancelled`).
 - [`SubscriptionProjection`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Authoritative local projection tracking `plan_id`, `plan_version`, `status`, `current_period_start/end`, and ordering metadata (`last_event_timestamp`, `last_event_sequence`).
 - [`EntitlementSnapshot`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Atomic snapshot of active features and quotas derived from current subscription.
-- [`PlatformEntitlementGrant`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Audited platform-authorized overrides with optional expiration (`expires_at`) and revocation (`is_revoked`).
+- [`PlatformEntitlementGrant`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Audited platform-authorized overrides with optional expiration (`expires_at`) and revocation (`is_revoked`). Sandbox tenants provisioned via `clone_tenant_to_sandbox` receive non-expiring `sms.enabled="true"` and `sms.monthly_outbound_messages="1000000"` grants, and `metering_service.py` uses `tenant_now()` for sandbox clock parity.
 - [`ProviderEventInbox`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Deduplication and audit log holding raw payload SHA-256 digests and processing status.
 - [`UsageEventOutbox`](file:///F:/Projects/fastapi_bookings/app/models/platform_billing.py): Reliable transactional outbox for metered consumption events with stable idempotency keys.
 

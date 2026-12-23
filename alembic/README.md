@@ -217,3 +217,7 @@ equivalent index, refuses an invalid/conflicting same-name object, and does not
 drop indexes on downgrade. The transactional index build uses a five-second
 lock-acquisition timeout but may block writes while building; assess table size,
 permissions and a suitable maintenance window before rollout. SQLite skips it.
+
+## Lifecycle Simulation Harness (`o0e1f2a3b420`)
+
+Revision `o0e1f2a3b420` (`o0e1f2a3b420_add_simulation_harness_tables.py`, current single `head`, chained off `n9d0e1f2a319`) adds `tenants.is_sandbox` (`ix_tenants_is_sandbox`) and creates `simulation_sessions` (including `tick_locked_until`, `tick_lease_token`, `run_epoch`, and `seed_value`), `simulation_actors`, and `simulation_events` with SQLite + PostgreSQL compatibility.

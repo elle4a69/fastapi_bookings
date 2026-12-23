@@ -338,6 +338,24 @@ class Settings(BaseSettings):
     CURATOR_WORKER_ENABLED: bool = Field(True, description="Enable background curator worker")
     CURATOR_WORKER_INTERVAL_SECONDS: float = Field(5.0, description="Curator worker polling interval in seconds")
 
+    # Sandbox Lifecycle Simulation Runner Settings
+    SIMULATION_RUNNER_ENABLED: bool = Field(
+        True,
+        description="Enable background sandbox lifecycle simulation runner",
+    )
+    SIMULATION_RUNNER_POLL_SECONDS: float = Field(
+        2.0,
+        ge=0.5,
+        le=30.0,
+        description="Polling interval in seconds for the sandbox simulation runner",
+    )
+    SIMULATION_MAX_STEP_SIM_SECONDS: int = Field(
+        300,
+        ge=30,
+        le=900,
+        description="Maximum simulated seconds advanced per runner tick (default 5 simulated minutes)",
+    )
+
     # Autonomous Appointment Monitoring Workflow Worker Settings
     APPOINTMENT_WORKFLOW_WORKER_ENABLED: bool = Field(
         False,

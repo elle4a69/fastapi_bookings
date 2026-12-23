@@ -9,6 +9,7 @@ import {
   ClipboardListIcon,
   FileInputIcon,
   FileTextIcon,
+  FlaskConical,
   GiftIcon,
   GitBranchIcon,
   GlobeIcon,
@@ -37,13 +38,15 @@ export type NavItem = {
   icon: LucideIcon
   moduleKey?: string
   platformOnly?: boolean
-  children?: Array<{ title: string; url: string; moduleKey?: string; platformOnly?: boolean }>
+  sandboxOnly?: boolean
+  children?: Array<{ title: string; url: string; moduleKey?: string; platformOnly?: boolean; sandboxOnly?: boolean }>
 }
 
 export type NavSection = {
   label: string
   moduleKey?: string
   platformOnly?: boolean
+  sandboxOnly?: boolean
   items: NavItem[]
 }
 
@@ -189,6 +192,7 @@ export const navigation: NavSection[] = [
   {
     label: "Compliance & System",
     items: [
+      { title: "Simulation Harness", url: "/admin/simulation-harness", icon: FlaskConical, sandboxOnly: true },
       { title: "Engineering Cockpit", url: "/admin/coding-cockpit", icon: Code2 },
       { title: "Telemetry", url: "/admin/telemetry", icon: Activity },
       { title: "GDPR", url: "/admin/compliance/gdpr", icon: ShieldCheckIcon },

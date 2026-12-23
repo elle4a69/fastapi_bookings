@@ -14,6 +14,8 @@ from app.services.sms.transports.base import OutboundSmsCommand, normalize_sms_d
 
 def recover_stale_verification_reservations(db: Session, tenant_id: int | None = None) -> int:
     """Expose interrupted sends for review without turning uncertainty into a charge."""
+    from app.models.tenant import Tenant
+
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
     query = db.query(UsageEventOutbox).filter(
         UsageEventOutbox.delivery_state == "held",
@@ -22,6 +24,9 @@ def recover_stale_verification_reservations(db: Session, tenant_id: int | None =
     )
     if tenant_id is not None:
         query = query.filter(UsageEventOutbox.tenant_id == tenant_id)
+    else:
+        non_sandbox_ids = db.query(Tenant.id).filter(Tenant.is_sandbox.is_(False))
+        query = query.filter(UsageEventOutbox.tenant_id.in_(non_sandbox_ids))
     count = query.update({UsageEventOutbox.delivery_state: "uncertain"}, synchronize_session=False)
     db.commit()
     return count

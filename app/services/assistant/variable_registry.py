@@ -237,7 +237,9 @@ def _get_context_datetime(context: RuntimeContext) -> datetime:
         tz = ZoneInfo(tz_str)
     except Exception:
         tz = timezone.utc
-    return datetime.now(tz)
+    from ...core.clock import tenant_now
+
+    return tenant_now(getattr(context, "tenant_id", None)).astimezone(tz)
 
 
 def _resolve_current_date(context: RuntimeContext, db: Optional[Session]) -> str:
@@ -338,10 +340,12 @@ def _get_tenant_datetime(context: RuntimeContext, db: Optional[Session]) -> date
     if db is not None and context.tenant_id:
         from ...models.tenant import Tenant
 
+        from ...core.clock import tenant_now
+
         tenant = db.query(Tenant).filter(Tenant.id == context.tenant_id).first()
         tz_str = (getattr(tenant, "timezone", None) or "UTC").strip() or "UTC"
         try:
-            return datetime.now(ZoneInfo(tz_str))
+            return tenant_now(context.tenant_id, db).astimezone(ZoneInfo(tz_str))
         except Exception:
             pass
     return _get_context_datetime(context)

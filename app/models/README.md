@@ -76,6 +76,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── service.py                # Service (treatments, durations, pricing, buffers, in-call/out-call flags)
 ├── service_provider.py       # ServiceProvider (service-to-provider assignments)
 ├── short_link.py             # ShortLink (native Postgres general & Fernet-encrypted arrival short URLs)
+├── simulation.py             # SimulationSession (virtual clock, atomic tick lease, run_epoch/seed_value), SimulationActor, SimulationEvent (Lifecycle Simulation Harness, migration `o0e1f2a3b420`)
 ├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode, debounce/cooldown/AU mobile controls)
 ├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal, SmsArrivalCallSession (Arrivals v2 lifecycle, timers, voice guard, live chat with media_rel_path, and stateful WebRTC calls)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings
@@ -86,7 +87,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── sms_quick_tool.py         # SmsQuickTool (5-slot tenant/user quick-response macro configurations)
 ├── sms_receipt.py            # SmsInboundReceipt, SmsDeliveryReceipt (idempotent carrier/webhook receipts)
 ├── support_ticket.py         # SupportTicket, SupportTicketMessage, SupportTicketAuditEvent (UUID PKs)
-├── tenant.py                 # Tenant, TravelChargeOrigin (multi-tenant account, tiers, suspension status)
+├── tenant.py                 # Tenant, TravelChargeOrigin (multi-tenant account, tiers, suspension status, `is_sandbox` flag)
 ├── tenant_translation.py     # TenantTranslation (per-tenant dynamic wording and industry preset overrides)
 ├── tenant_website.py         # TenantWebsite (single-page website builder config and template versions)
 ├── user.py                   # User (auth, hashed passwords, roles, is_platform_owner, is_superuser)

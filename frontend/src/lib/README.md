@@ -3,17 +3,21 @@
 ## Purpose & Scope
 
 This directory contains shared browser utilities: the authenticated API client
-and tenant-host resolver (`api.ts`), the privacy-safe frontend telemetry
-forwarder (`telemetry.ts`), the Tailwind class-name merge helper (`utils.ts`),
-arrival status badge derivation (`arrival-status-badges.ts`), and multi-tenant
-booking totals & admin-status helpers (`booking-totals.ts`). It does not own
-backend authentication, tenant membership, booking mutations, or Cloudflare
+and tenant-host resolver (`api.ts`), the typed Lifecycle Simulation Harness API
+client (`simulation-api.ts`), the privacy-safe frontend telemetry forwarder
+(`telemetry.ts`), the Tailwind class-name merge helper (`utils.ts`), arrival
+status badge derivation (`arrival-status-badges.ts`), and multi-tenant booking
+totals & admin-status helpers (`booking-totals.ts`). It does not own backend
+authentication, tenant membership, booking mutations, or Cloudflare
 configuration.
 
 ## Architecture & Key Files
 
 - `api.ts`: same-origin HTTP requests, tenant headers, token handling, and safe
   session/error navigation.
+- `simulation-api.ts`: strongly typed API client and virtual-clock timezone
+  formatters for `/api/admin/simulation/{state,start,pause,stop,step,config,reset}`
+  built on `apiClient`.
 - `api.test.ts`: regression tests for hostname classification, header selection,
   fail-closed local auth bypass, fail-closed quick-tunnel tenant handling,
   logout, and error handling.

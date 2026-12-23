@@ -173,6 +173,11 @@ from .google_calendar import (
     GoogleCalendarEventLink,
     GoogleCalendarBusyBlock,
 )
+from .simulation import (
+    SimulationSession,
+    SimulationActor,
+    SimulationEvent,
+)
 
 __all__ = [
     "User",
@@ -322,6 +327,9 @@ __all__ = [
     "GoogleCalendarConnection",
     "GoogleCalendarEventLink",
     "GoogleCalendarBusyBlock",
+    "SimulationSession",
+    "SimulationActor",
+    "SimulationEvent",
 ]
 
 

@@ -1,0 +1,913 @@
+import { useEffect, useMemo, useState } from "react"
+import {
+  Activity,
+  AlertTriangle,
+  CalendarCheck,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FastForward,
+  FlaskConical,
+  MessageSquareText,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Square,
+  UserCheck,
+  Users,
+} from "lucide-react"
+import { Link } from "react-router-dom"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { useSimulation } from "@/context/simulation-context"
+import {
+  DEFAULT_BEHAVIOR_WEIGHTS,
+  formatVirtualDateTime,
+  formatVirtualTime,
+  type BehaviorWeights,
+  type SimulationEvent,
+} from "@/lib/simulation-api"
+
+type EventFilterTab = "all" | "errors" | "bookings" | "arrivals" | "late_monitor" | "sms"
+
+const BEHAVIOR_FIELDS: Array<{
+  key: keyof BehaviorWeights
+  label: string
+  description: string
+}> = [
+  { key: "on_time", label: "On-Time", description: "Books and checks in right on time" },
+  { key: "late", label: "Late", description: "Triggers Late-Client Monitor then arrives +12m" },
+  { key: "very_late", label: "Very Late", description: "Arrives +30m or triggers no-show workflow" },
+  { key: "cancel", label: "Cancel", description: "Cancels booking 45m before start" },
+  { key: "reschedule", label: "Reschedule", description: "Requests reschedule via SMS 45m before start" },
+  { key: "inquiry_only", label: "Inquiry Only", description: "Chats without completing a booking" },
+]
+
+function profileBadgeClass(profile: string): string {
+  switch (profile) {
+    case "on_time":
+      return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+    case "late":
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+    case "very_late":
+      return "bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30"
+    case "cancel":
+      return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+    case "reschedule":
+      return "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+    default:
+      return "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30"
+  }
+}
+
+function stageBadgeClass(stage: string): string {
+  switch (stage) {
+    case "arrived":
+    case "completed":
+      return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+    case "booking_confirmed":
+    case "reminded":
+    case "en_route":
+      return "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
+    case "cancelled":
+    case "no_show":
+    case "abandoned":
+      return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+    default:
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+  }
+}
+
+function levelBadgeVariant(level: string): "default" | "secondary" | "destructive" | "outline" {
+  if (level === "error") return "destructive"
+  if (level === "warn") return "secondary"
+  return "outline"
+}
+
+function matchesEventFilter(event: SimulationEvent, tab: EventFilterTab): boolean {
+  switch (tab) {
+    case "errors":
+      return event.level === "error" || event.category === "error"
+    case "bookings":
+      return event.category === "booking" || event.category === "reminder"
+    case "arrivals":
+      return event.category === "arrival"
+    case "late_monitor":
+      return event.category === "late_monitor"
+    case "sms":
+      return event.category === "inbound_sms" || event.category === "ai_reply"
+    default:
+      return true
+  }
+}
+
+export default function SimulationHarnessPage() {
+  const {
+    isSandbox,
+    isLoaded,
+    isLoading,
+    isMutating,
+    error,
+    tenantTimezone,
+    session,
+    actors,
+    events,
+    activeActorCount,
+    refresh,
+    start,
+    pause,
+    stop,
+    step,
+    updateConfig,
+    reset,
+  } = useSimulation()
+
+  // Local editable configuration state synced from server session
+  const [speedMultiplier, setSpeedMultiplier] = useState<number>(15)
+  const [spawnInterval, setSpawnInterval] = useState<number>(45)
+  const [maxClients, setMaxClients] = useState<number>(8)
+  const [weights, setWeights] = useState<BehaviorWeights>(DEFAULT_BEHAVIOR_WEIGHTS)
+  const [configDirty, setConfigDirty] = useState<boolean>(false)
+  const [weightsDirty, setWeightsDirty] = useState<boolean>(false)
+
+  const [resetDialogOpen, setResetDialogOpen] = useState<boolean>(false)
+  const [eventTab, setEventTab] = useState<EventFilterTab>("all")
+  const [expandedEventIds, setExpandedEventIds] = useState<Set<number>>(new Set())
+
+  useEffect(() => {
+    if (!session) return
+    if (!configDirty) {
+      setSpeedMultiplier(Math.round(session.speed_multiplier))
+      setSpawnInterval(session.spawn_interval_sim_minutes)
+      setMaxClients(session.max_concurrent_clients)
+    }
+    if (!weightsDirty && session.behavior_weights) {
+      setWeights({
+        on_time: session.behavior_weights.on_time ?? DEFAULT_BEHAVIOR_WEIGHTS.on_time,
+        late: session.behavior_weights.late ?? DEFAULT_BEHAVIOR_WEIGHTS.late,
+        very_late: session.behavior_weights.very_late ?? DEFAULT_BEHAVIOR_WEIGHTS.very_late,
+        cancel: session.behavior_weights.cancel ?? DEFAULT_BEHAVIOR_WEIGHTS.cancel,
+        reschedule: session.behavior_weights.reschedule ?? DEFAULT_BEHAVIOR_WEIGHTS.reschedule,
+        inquiry_only:
+          session.behavior_weights.inquiry_only ?? DEFAULT_BEHAVIOR_WEIGHTS.inquiry_only,
+      })
+    }
+  }, [session, configDirty, weightsDirty])
+
+  const totalWeight = useMemo(
+    () =>
+      weights.on_time +
+      weights.late +
+      weights.very_late +
+      weights.cancel +
+      weights.reschedule +
+      weights.inquiry_only,
+    [weights],
+  )
+
+  const filteredEvents = useMemo(
+    () => events.filter((ev) => matchesEventFilter(ev, eventTab)),
+    [events, eventTab],
+  )
+
+  const toggleEventDetails = (eventId: number) => {
+    setExpandedEventIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(eventId)) {
+        next.delete(eventId)
+      } else {
+        next.add(eventId)
+      }
+      return next
+    })
+  }
+
+  const handleSavePlaybackConfig = async () => {
+    const ok = await updateConfig({
+      speed_multiplier: Math.min(240, Math.max(1, speedMultiplier)),
+      spawn_interval_sim_minutes: Math.min(240, Math.max(5, spawnInterval)),
+      max_concurrent_clients: Math.min(25, Math.max(1, maxClients)),
+    })
+    if (ok) {
+      setConfigDirty(false)
+    }
+  }
+
+  const handleSaveWeights = async () => {
+    const ok = await updateConfig({
+      behavior_weights: weights,
+    })
+    if (ok) {
+      setWeightsDirty(false)
+    }
+  }
+
+  const handleConfirmReset = async () => {
+    const ok = await reset()
+    if (ok) {
+      setResetDialogOpen(false)
+      setConfigDirty(false)
+      setWeightsDirty(false)
+      setExpandedEventIds(new Set())
+    }
+  }
+
+  if (!isLoaded) {
+    return (
+      <div className="mx-auto flex max-w-6xl items-center justify-center py-16 text-sm text-muted-foreground">
+        <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+        Loading simulation harness state...
+      </div>
+    )
+  }
+
+  if (!isSandbox) {
+    return (
+      <div className="mx-auto max-w-2xl py-10">
+        <Card className="border-amber-500/40">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-lg">
+              <ShieldAlert className="h-5 w-5 text-amber-500" />
+              Sandbox Tenant Required
+            </CardTitle>
+            <CardDescription>
+              The Lifecycle Simulation Harness is strictly isolated to sandbox tenants
+              (<code className="rounded bg-muted px-1 py-0.5">is_sandbox = true</code>).
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3 text-sm text-muted-foreground">
+            <p>
+              This workspace is a live production tenant. Simulation controls, synthetic
+              client actors, and virtual clock overrides are disabled here to protect real
+              bookings, SMS threads, and customer records.
+            </p>
+            <p>
+              Sign into your cloned simulation tenant (for example,{" "}
+              <code className="rounded bg-muted px-1 py-0.5">tori-sim.localhost</code>) to
+              run end-to-end lifecycle simulations.
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
+  if (!session) {
+    return (
+      <div className="mx-auto max-w-2xl py-10">
+        <Card>
+          <CardHeader>
+            <CardTitle>Simulation Session Not Initialized</CardTitle>
+            <CardDescription>
+              This sandbox tenant does not have an active simulation session record yet.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex items-center gap-3">
+            <Button disabled={isMutating} onClick={() => void reset()}>
+              <RotateCcw className="mr-2 h-4 w-4" />
+              Initialize Clean Day
+            </Button>
+            <Button variant="outline" disabled={isLoading} onClick={() => void refresh()}>
+              <RefreshCw className="mr-2 h-4 w-4" />
+              Refresh
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
+  const isRunning = session.status === "running"
+  const isPaused = session.status === "paused"
+  const canStep = !isRunning && !isMutating
+
+  return (
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 pb-8">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <Badge
+              variant="outline"
+              className="border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300 gap-1"
+            >
+              <FlaskConical className="h-3.5 w-3.5" />
+              SANDBOX
+            </Badge>
+            <span className="text-xs text-muted-foreground">
+              Timezone: {tenantTimezone} · Run Epoch #{session.run_epoch}
+            </span>
+          </div>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight">
+            Lifecycle Simulation Harness
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Drive accelerated end-to-end synthetic client SMS conversations, bookings,
+            reminders, arrivals, and late-client workflows against real backend services.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isLoading}
+            onClick={() => void refresh()}
+          >
+            <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`} />
+            Refresh
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            disabled={isMutating}
+            onClick={() => setResetDialogOpen(true)}
+          >
+            <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+            Reset Sandbox
+          </Button>
+        </div>
+      </div>
+
+      {/* Error Alert Banner */}
+      {(error || session.last_error) && (
+        <Card className="border-destructive/50 bg-destructive/5">
+          <CardContent className="flex items-start gap-2.5 py-3 text-sm text-destructive">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">Simulation Error Detected</p>
+              <p className="break-words text-xs opacity-90">
+                {error || session.last_error}
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <Card>
+          <CardContent className="p-3.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Virtual Clock</span>
+              <Clock className="h-3.5 w-3.5 text-indigo-500" />
+            </div>
+            <p className="mt-1.5 font-mono text-xs font-semibold leading-snug">
+              {formatVirtualDateTime(session.virtual_now, tenantTimezone)}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="p-3.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Active Clients</span>
+              <Users className="h-3.5 w-3.5 text-indigo-500" />
+            </div>
+            <p className="mt-1 text-xl font-bold">
+              {activeActorCount}{" "}
+              <span className="text-xs font-normal text-muted-foreground">
+                / {session.max_concurrent_clients}
+              </span>
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="p-3.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Spawned</span>
+              <Activity className="h-3.5 w-3.5 text-violet-500" />
+            </div>
+            <p className="mt-1 text-xl font-bold">{session.total_clients_spawned}</p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="p-3.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Bookings</span>
+              <CalendarCheck className="h-3.5 w-3.5 text-emerald-500" />
+            </div>
+            <p className="mt-1 text-xl font-bold">{session.total_bookings_created}</p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="p-3.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Arrivals</span>
+              <UserCheck className="h-3.5 w-3.5 text-sky-500" />
+            </div>
+            <p className="mt-1 text-xl font-bold">{session.total_arrivals_completed}</p>
+          </CardContent>
+        </Card>
+
+        <Card className={session.total_errors > 0 ? "border-destructive/40" : ""}>
+          <CardContent className="p-3.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Errors</span>
+              <AlertTriangle
+                className={`h-3.5 w-3.5 ${
+                  session.total_errors > 0 ? "text-destructive" : "text-muted-foreground"
+                }`}
+              />
+            </div>
+            <p
+              className={`mt-1 text-xl font-bold ${
+                session.total_errors > 0 ? "text-destructive" : ""
+              }`}
+            >
+              {session.total_errors}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Controls & Behavioral Mix Grid */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        {/* Playback & Speed Controls */}
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Clock &amp; Playback Controls</CardTitle>
+            <CardDescription>
+              Control continuous accelerated execution or step deterministically in 5-minute
+              sub-ticks.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {/* Playback Buttons */}
+            <div className="flex flex-wrap items-center gap-2">
+              {!isRunning ? (
+                <Button disabled={isMutating} onClick={() => void start()}>
+                  <Play className="mr-1.5 h-4 w-4" />
+                  {isPaused ? "Resume" : "Start"}
+                </Button>
+              ) : (
+                <Button variant="secondary" disabled={isMutating} onClick={() => void pause()}>
+                  <Pause className="mr-1.5 h-4 w-4" />
+                  Pause
+                </Button>
+              )}
+
+              <Button
+                variant="outline"
+                disabled={isMutating || session.status === "stopped"}
+                onClick={() => void stop()}
+              >
+                <Square className="mr-1.5 h-4 w-4" />
+                Stop
+              </Button>
+
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                {[5, 15, 60].map((mins) => (
+                  <Button
+                    key={mins}
+                    size="sm"
+                    variant="outline"
+                    disabled={!canStep}
+                    title={
+                      isRunning
+                        ? "Pause simulation before stepping"
+                        : `Advance virtual clock by +${mins} minutes`
+                    }
+                    onClick={() => void step(mins)}
+                  >
+                    <FastForward className="mr-1 h-3.5 w-3.5" />
+                    +{mins}m
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            {/* Speed Slider */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <Label htmlFor="sim-speed-slider">Speed Multiplier</Label>
+                <span className="font-mono font-semibold">{speedMultiplier}x</span>
+              </div>
+              <input
+                id="sim-speed-slider"
+                type="range"
+                min={1}
+                max={240}
+                step={1}
+                value={speedMultiplier}
+                onChange={(e) => {
+                  setSpeedMultiplier(Number(e.target.value))
+                  setConfigDirty(true)
+                }}
+                className="w-full accent-primary cursor-pointer"
+              />
+              <div className="flex justify-between text-[11px] text-muted-foreground">
+                <span>1x (real-time)</span>
+                <span>15x</span>
+                <span>60x</span>
+                <span>240x</span>
+              </div>
+            </div>
+
+            {/* Spawn Interval & Max Concurrent Clients */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="sim-spawn-interval" className="text-xs">
+                  Spawn Interval (sim mins)
+                </Label>
+                <Input
+                  id="sim-spawn-interval"
+                  type="number"
+                  min={5}
+                  max={240}
+                  value={spawnInterval}
+                  onChange={(e) => {
+                    setSpawnInterval(Math.max(5, Number(e.target.value) || 5))
+                    setConfigDirty(true)
+                  }}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="sim-max-clients" className="text-xs">
+                  Max Concurrent Clients
+                </Label>
+                <Input
+                  id="sim-max-clients"
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={maxClients}
+                  onChange={(e) => {
+                    setMaxClients(Math.max(1, Math.min(25, Number(e.target.value) || 1)))
+                    setConfigDirty(true)
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-xs text-muted-foreground">
+                Next spawn: {formatVirtualTime(session.next_spawn_at, tenantTimezone)}
+              </span>
+              <Button
+                size="sm"
+                disabled={isMutating || !configDirty}
+                onClick={() => void handleSavePlaybackConfig()}
+              >
+                <Save className="mr-1.5 h-3.5 w-3.5" />
+                Save Controls
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Behavior Weights Card */}
+        <Card>
+          <CardHeader className="pb-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <CardTitle className="text-base">Behavior Profile Weights</CardTitle>
+                <CardDescription>
+                  Weighted probability mix assigned to newly spawned synthetic clients.
+                </CardDescription>
+              </div>
+              <Badge variant={totalWeight > 0 ? "secondary" : "destructive"}>
+                Total: {totalWeight}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {BEHAVIOR_FIELDS.map((field) => {
+              const val = weights[field.key]
+              const pct = totalWeight > 0 ? Math.round((val / totalWeight) * 100) : 0
+              return (
+                <div key={field.key} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="font-medium">{field.label}</span>
+                      <span className="ml-1.5 text-[11px] text-muted-foreground hidden sm:inline">
+                        — {field.description}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-9 text-right font-mono text-[11px] text-muted-foreground">
+                        {pct}%
+                      </span>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={val}
+                        aria-label={`${field.label} weight`}
+                        onChange={(e) => {
+                          const nextVal = Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                          setWeights((prev) => ({ ...prev, [field.key]: nextVal }))
+                          setWeightsDirty(true)
+                        }}
+                        className="h-7 w-16 text-right font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={val}
+                    aria-label={`${field.label} weight slider`}
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value)
+                      setWeights((prev) => ({ ...prev, [field.key]: nextVal }))
+                      setWeightsDirty(true)
+                    }}
+                    className="h-1.5 w-full accent-primary cursor-pointer"
+                  />
+                </div>
+              )
+            })}
+
+            <div className="flex justify-end pt-1">
+              <Button
+                size="sm"
+                disabled={isMutating || !weightsDirty || totalWeight <= 0}
+                onClick={() => void handleSaveWeights()}
+              >
+                <Save className="mr-1.5 h-3.5 w-3.5" />
+                Save Behavior Mix
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Synthetic Client Roster Table */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <CardTitle className="text-base">Synthetic Client Roster</CardTitle>
+              <CardDescription>
+                Active and recent synthetic clients driven through real SMS, booking, and
+                arrival pipelines.
+              </CardDescription>
+            </div>
+            <Badge variant="outline">{actors.length} total</Badge>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {actors.length === 0 ? (
+            <div className="rounded-lg border border-dashed py-8 text-center text-sm text-muted-foreground">
+              No synthetic clients spawned yet. Start the simulation or step the virtual
+              clock to spawn the first client.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Client</TableHead>
+                    <TableHead>Persona</TableHead>
+                    <TableHead>Phone</TableHead>
+                    <TableHead>Profile</TableHead>
+                    <TableHead>Stage</TableHead>
+                    <TableHead>Turns</TableHead>
+                    <TableHead>Next Action</TableHead>
+                    <TableHead className="text-right">Inspect</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {actors.map((actor) => (
+                    <TableRow key={actor.id}>
+                      <TableCell className="font-medium">{actor.display_name}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">
+                        {actor.persona_key}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{actor.phone}</TableCell>
+                      <TableCell>
+                        <Badge
+                          variant="outline"
+                          className={`text-[11px] capitalize ${profileBadgeClass(actor.behavior_profile)}`}
+                        >
+                          {actor.behavior_profile.replace("_", " ")}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant="outline"
+                          className={`text-[11px] capitalize ${stageBadgeClass(actor.stage)}`}
+                        >
+                          {actor.stage.replace("_", " ")}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">
+                        {actor.turn_count}/{actor.max_turns}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">
+                        {formatVirtualTime(actor.next_action_at, tenantTimezone)}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-1.5">
+                          {actor.conversation_id && (
+                            <Button asChild size="sm" variant="outline" className="h-7 px-2 text-xs">
+                              <Link to={`/admin/sms-assistant?conversation=${actor.conversation_id}`}>
+                                <MessageSquareText className="mr-1 h-3 w-3" />
+                                SMS
+                              </Link>
+                            </Button>
+                          )}
+                          {actor.booking_id && (
+                            <Button asChild size="sm" variant="outline" className="h-7 px-2 text-xs">
+                              <Link to="/admin/calendar">
+                                <CalendarCheck className="mr-1 h-3 w-3" />
+                                Booking
+                              </Link>
+                            </Button>
+                          )}
+                          {actor.arrival_session_id && (
+                            <Button asChild size="sm" variant="outline" className="h-7 px-2 text-xs">
+                              <Link
+                                to={`/admin/sms-assistant?tab=arrivals&session=${actor.arrival_session_id}`}
+                              >
+                                <UserCheck className="mr-1 h-3 w-3" />
+                                Arrival
+                              </Link>
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Live Lifecycle Event & Error Feed */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-base">Lifecycle Event &amp; Error Feed</CardTitle>
+              <CardDescription>
+                Real-time audit stream of clock ticks, inbound SMS, AI replies, bookings,
+                arrivals, late-monitor alerts, and fail-closed errors.
+              </CardDescription>
+            </div>
+            <Tabs value={eventTab} onValueChange={(v) => setEventTab(v as EventFilterTab)}>
+              <TabsList className="h-8">
+                <TabsTrigger value="all" className="text-xs">
+                  All
+                </TabsTrigger>
+                <TabsTrigger value="errors" className="text-xs">
+                  Errors Only
+                </TabsTrigger>
+                <TabsTrigger value="bookings" className="text-xs">
+                  Bookings
+                </TabsTrigger>
+                <TabsTrigger value="arrivals" className="text-xs">
+                  Arrivals
+                </TabsTrigger>
+                <TabsTrigger value="late_monitor" className="text-xs">
+                  Late Monitor
+                </TabsTrigger>
+                <TabsTrigger value="sms" className="text-xs">
+                  SMS
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {filteredEvents.length === 0 ? (
+            <div className="rounded-lg border border-dashed py-8 text-center text-sm text-muted-foreground">
+              No events match this filter yet.
+            </div>
+          ) : (
+            <ScrollArea className="h-[360px] pr-3">
+              <div className="space-y-2">
+                {filteredEvents.map((ev) => {
+                  const hasDetails =
+                    ev.details_json && Object.keys(ev.details_json).length > 0
+                  const isExpanded = expandedEventIds.has(ev.id)
+                  return (
+                    <div
+                      key={ev.id}
+                      className={`rounded-lg border p-2.5 text-xs ${
+                        ev.level === "error"
+                          ? "border-destructive/40 bg-destructive/5"
+                          : "border-border bg-card"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {formatVirtualTime(ev.virtual_at, tenantTimezone)}
+                        </span>
+                        <Badge variant={levelBadgeVariant(ev.level)} className="text-[10px] uppercase">
+                          {ev.level}
+                        </Badge>
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          {ev.category}
+                        </Badge>
+                        <span className="min-w-0 flex-1 font-medium text-foreground">
+                          {ev.summary}
+                        </span>
+                        {hasDetails && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-1.5 text-[11px]"
+                            onClick={() => toggleEventDetails(ev.id)}
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            Details
+                          </Button>
+                        )}
+                      </div>
+                      {hasDetails && isExpanded && (
+                        <pre className="mt-2 overflow-x-auto rounded bg-muted/60 p-2 font-mono text-[11px] text-muted-foreground">
+                          {JSON.stringify(ev.details_json, null, 2)}
+                        </pre>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </ScrollArea>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Reset Sandbox Confirmation Dialog */}
+      <Dialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <RotateCcw className="h-4 w-4 text-destructive" />
+              Reset Simulation Sandbox?
+            </DialogTitle>
+            <DialogDescription>
+              This will stop the virtual clock, delete all synthetic clients, bookings,
+              SMS conversations, arrival sessions, and simulation events in this sandbox
+              tenant, and reset the virtual clock to a clean business morning.
+            </DialogDescription>
+          </DialogHeader>
+          <p className="text-xs text-muted-foreground">
+            Your cloned services, providers, workdays, SMS prompt profiles, curated
+            memories, and reminder rules will be preserved.
+          </p>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={isMutating}
+              onClick={() => setResetDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={isMutating}
+              onClick={() => void handleConfirmReset()}
+            >
+              Confirm Reset
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}

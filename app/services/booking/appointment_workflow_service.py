@@ -175,7 +175,9 @@ class WorkflowCheckSummary:
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    from ...core.clock import tenant_now
+
+    return tenant_now()
 
 
 def _ceil_15m(dt: datetime) -> datetime:
@@ -1317,6 +1319,7 @@ async def process_appointment_workflow_tick(
     tenant_id: Optional[int] = None,
     provider_id: Optional[int] = None,
     force: bool = False,
+    exclude_sandbox: bool = False,
 ) -> WorkflowCheckSummary:
     """Async 15s-throttled Late-Client Appointment Monitor tick.
 
@@ -1328,7 +1331,9 @@ async def process_appointment_workflow_tick(
     - Fails closed on any OpenAI or SMS delivery error (``state="failed"``, urgent alert, zero SMS).
     - NEVER auto-cancels a booking.
     """
-    now_utc = normalize_to_utc(now or _utcnow())
+    from ...core.clock import tenant_now
+
+    now_utc = normalize_to_utc(now or tenant_now(tenant_id, db))
     summary = WorkflowCheckSummary()
 
     # 1. Reconcile existing active cases against terminal booking status or Arrival v2 check-in
@@ -1339,6 +1344,10 @@ async def process_appointment_workflow_tick(
         active_cases_query = active_cases_query.filter(
             AppointmentWorkflowCase.tenant_id == tenant_id
         )
+    elif exclude_sandbox:
+        active_cases_query = active_cases_query.join(
+            Tenant, Tenant.id == AppointmentWorkflowCase.tenant_id
+        ).filter(Tenant.is_sandbox.is_(False))
     if provider_id is not None:
         active_cases_query = active_cases_query.filter(
             AppointmentWorkflowCase.provider_id == provider_id
@@ -1451,21 +1460,25 @@ async def process_appointment_workflow_tick(
             tenant_configs.append(cfg)
     else:
         if force:
-            tenant_ids = [
-                row[0]
-                for row in db.query(Booking.tenant_id)
-                .filter(Booking.status == BookingStatus.CONFIRMED)
-                .distinct()
-                .all()
-            ]
+            tid_query = db.query(Booking.tenant_id).filter(
+                Booking.status == BookingStatus.CONFIRMED
+            )
+            if exclude_sandbox:
+                tid_query = tid_query.join(Tenant, Tenant.id == Booking.tenant_id).filter(
+                    Tenant.is_sandbox.is_(False)
+                )
+            tenant_ids = [row[0] for row in tid_query.distinct().all()]
             for tid in tenant_ids:
                 tenant_configs.append(get_or_create_operational_settings(db, tid))
         else:
-            tenant_configs = (
-                db.query(TenantOperationalSettings)
-                .filter(TenantOperationalSettings.appointment_workflow_enabled.is_(True))
-                .all()
+            cfg_query = db.query(TenantOperationalSettings).filter(
+                TenantOperationalSettings.appointment_workflow_enabled.is_(True)
             )
+            if exclude_sandbox:
+                cfg_query = cfg_query.join(
+                    Tenant, Tenant.id == TenantOperationalSettings.tenant_id
+                ).filter(Tenant.is_sandbox.is_(False))
+            tenant_configs = cfg_query.all()
 
     for cfg in tenant_configs:
         t_id = cfg.tenant_id

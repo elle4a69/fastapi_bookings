@@ -521,7 +521,9 @@ async def post_public_arrival_reschedule(
             detail="Arrival is not available for this booking.",
         ) from None
 
-    now = datetime.now(timezone.utc)
+    from ...core.clock import tenant_now
+
+    now = tenant_now(scoped.booking.tenant_id, db)
     win = compute_arrival_window_info(db, scoped, now=now)
     if win["already_rescheduled"]:
         raise HTTPException(
@@ -676,7 +678,9 @@ async def post_public_arrival_cancel(
             detail="Arrival is not available for this booking.",
         ) from None
 
-    now = datetime.now(timezone.utc)
+    from ...core.clock import tenant_now
+
+    now = tenant_now(scoped.booking.tenant_id, db)
     win = compute_arrival_window_info(db, scoped, now=now)
     if not win["can_cancel"]:
         raise HTTPException(

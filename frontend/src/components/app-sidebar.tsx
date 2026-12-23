@@ -7,6 +7,7 @@ import { useMemo } from "react"
 import { NavLink, useLocation } from "react-router-dom"
 
 import { navigation, providerNavigation, filterNavigationByModules, type NavItem } from "@/components/navigation"
+import { useSimulation } from "@/context/simulation-context"
 import { useTenantModules } from "@/context/tenant-modules-context"
 import { useAuth } from "@/context/auth-context"
 import { useTranslation } from "@/context/TranslationContext"
@@ -121,6 +122,7 @@ function NavigationItem({ item, onNavigate }: { item: NavItem; onNavigate: () =>
 export function AppSidebar() {
   const { isMobile, setOpenMobile } = useSidebar()
   const { enabledModules } = useTenantModules()
+  const { isSandbox } = useSimulation()
   const { role, isProvider, isPlatformOwner } = useAuth()
 
   const filteredNavigation = useMemo(() => {
@@ -128,17 +130,26 @@ export function AppSidebar() {
       return providerNavigation
     }
     const moduleFiltered = filterNavigationByModules(navigation, enabledModules)
-    if (isPlatformOwner) {
-      return moduleFiltered
-    }
     return moduleFiltered
-      .filter((section) => !section.platformOnly)
+      .filter((section) => (isPlatformOwner || !section.platformOnly) && (isSandbox || !section.sandboxOnly))
       .map((section) => ({
         ...section,
-        items: section.items.filter((item) => !item.platformOnly),
+        items: section.items
+          .filter((item) => (isPlatformOwner || !item.platformOnly) && (isSandbox || !item.sandboxOnly))
+          .map((item) =>
+            item.children
+              ? {
+                  ...item,
+                  children: item.children.filter(
+                    (child) => (isPlatformOwner || !child.platformOnly) && (isSandbox || !child.sandboxOnly),
+                  ),
+                }
+              : item,
+          )
+          .filter((item) => !item.children || item.children.length > 0),
       }))
       .filter((section) => section.items.length > 0)
-  }, [isProvider, role, enabledModules, isPlatformOwner])
+  }, [isProvider, role, enabledModules, isPlatformOwner, isSandbox])
 
   const closeMobileNavigation = () => {
     if (isMobile) setOpenMobile(false)

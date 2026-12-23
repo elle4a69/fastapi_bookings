@@ -161,6 +161,7 @@ from .api.routers import (
     mobile_app,
     operational_settings,
     google_calendar,
+    simulation,
 )
 from .services.business_assistant.gpt_live.router import router as gpt_live_router
 from .api.routers.voice import router as voice_router
@@ -208,6 +209,8 @@ async def app_lifespan(app: FastAPI):
     arrival_alert_worker_task = None
     gcal_outbound_stop_event = None
     gcal_outbound_worker_task = None
+    simulation_stop_event = None
+    simulation_worker_task = None
 
     if not os.getenv("PYTEST_CURRENT_TEST"):
         try:
@@ -257,6 +260,20 @@ async def app_lifespan(app: FastAPI):
                 gcal_outbound_worker_task = asyncio.create_task(start_google_outbound_worker(gcal_outbound_stop_event))
             except Exception:
                 logging.getLogger(__name__).error("Google outbound worker could not start")
+
+        if settings.SIMULATION_RUNNER_ENABLED:
+            try:
+                from .services.simulation.lifecycle_runner import start_simulation_runner_loop
+                simulation_stop_event = asyncio.Event()
+                simulation_worker_task = asyncio.create_task(
+                    start_simulation_runner_loop(
+                        poll_seconds=settings.SIMULATION_RUNNER_POLL_SECONDS,
+                        stop_event=simulation_stop_event,
+                    )
+                )
+                logging.getLogger(__name__).info("Lifecycle simulation runner task started")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Failed starting simulation runner: %s", exc)
 
     # Codex Control Centre initialization and startup sweep
     try:
@@ -320,6 +337,13 @@ async def app_lifespan(app: FastAPI):
             await asyncio.wait_for(gcal_outbound_worker_task, timeout=10.0)
         except Exception:
             logging.getLogger(__name__).warning("Google outbound worker shutdown did not complete")
+
+    if simulation_stop_event and simulation_worker_task:
+        try:
+            simulation_stop_event.set()
+            await asyncio.wait_for(simulation_worker_task, timeout=5.0)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Simulation runner shutdown error: %s", exc)
 
     try:
         from .services.resident_agent import sentinel_scheduler
@@ -407,7 +431,11 @@ async def add_correlation_id_header(request, call_next):
                     current_span.set_attribute("tenant_id", str(tenant_id_hdr))
             except Exception:
                 pass
-    response = await call_next(request)
+    from .core.clock import reset_request_sandbox_clock
+    try:
+        response = await call_next(request)
+    finally:
+        reset_request_sandbox_clock()
     if current_span and current_span.is_recording() and hasattr(request, "state"):
         t_id = getattr(request.state, "tenant_id", None)
         t_sub = getattr(request.state, "tenant_subdomain", None)
@@ -656,6 +684,7 @@ app.include_router(admin_support_tickets.router)
 app.include_router(short_links.router)
 app.include_router(mobile_app.router)
 app.include_router(operational_settings.router)
+app.include_router(simulation.router)
 
 # Codex Control Centre Admin Routers
 app.include_router(

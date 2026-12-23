@@ -106,6 +106,9 @@ async def get_current_tenant(
         span.set_attribute("tenant_id", str(tenant.id))
         if hasattr(tenant, "subdomain") and tenant.subdomain:
             span.set_attribute("tenant_subdomain", str(tenant.subdomain))
+    if getattr(tenant, "is_sandbox", False):
+        from ..core.clock import bind_request_sandbox_clock
+        bind_request_sandbox_clock(db, tenant.id)
     return tenant
 
 
@@ -450,6 +453,9 @@ async def get_current_tenant_user(
         span.set_attribute("tenant_id", str(tenant.id))
         if hasattr(tenant, "subdomain") and tenant.subdomain:
             span.set_attribute("tenant_subdomain", str(tenant.subdomain))
+    if getattr(tenant, "is_sandbox", False):
+        from ..core.clock import bind_request_sandbox_clock
+        bind_request_sandbox_clock(db, tenant.id)
     return tenant, current_user
 
 

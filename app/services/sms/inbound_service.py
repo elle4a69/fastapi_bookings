@@ -247,7 +247,9 @@ async def process_inbound_webhook(
     ).first()
 
     # 5a. 300-second outbound echo suppression (against SmsMessage + BulkSmsRecipient)
-    now_utc = datetime.now(timezone.utc)
+    from ...core.clock import tenant_now
+
+    now_utc = tenant_now(account.tenant_id, db)
     if _is_outbound_echo(
         db,
         account=account,
@@ -358,13 +360,13 @@ async def process_inbound_webhook(
         provider_message_id=norm_msg.event_key,
         customer_turn_ref=turn_ref,
         occurred_at=norm_msg.received_at,
-        received_at=datetime.now(timezone.utc)
+        received_at=tenant_now(account.tenant_id, db)
     )
     db.add(inbound_message)
 
     # Update conversation status
     conversation.unread_count += 1
-    conversation.last_activity_at = datetime.now(timezone.utc)
+    conversation.last_activity_at = tenant_now(account.tenant_id, db)
     db.flush()
 
     # 6a. Per-account STOP / UNSTOP keyword intercept (bulk SMS opt-out only; does not block 1:1)

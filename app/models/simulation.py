@@ -1,0 +1,206 @@
+"""ORM models for the Lifecycle Simulation Harness."""
+
+from datetime import datetime, timezone
+
+import sqlalchemy as sa
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+)
+from sqlalchemy.orm import relationship
+
+from ..db.database import Base
+
+
+DEFAULT_BEHAVIOR_WEIGHTS: dict[str, int] = {
+    "on_time": 45,
+    "late": 20,
+    "very_late": 10,
+    "cancel": 10,
+    "reschedule": 10,
+    "inquiry_only": 5,
+}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class SimulationSession(Base):
+    """Per-sandbox-tenant virtual clock, runner configuration, and atomic tick lease."""
+
+    __tablename__ = "simulation_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    status = Column(
+        String(20),
+        nullable=False,
+        default="stopped",
+        server_default="stopped",
+        index=True,
+    )
+    virtual_now = Column(DateTime(timezone=True), nullable=False)
+    speed_multiplier = Column(Float, nullable=False, default=15.0, server_default="15.0")
+    spawn_interval_sim_minutes = Column(Integer, nullable=False, default=45, server_default="45")
+    max_concurrent_clients = Column(Integer, nullable=False, default=8, server_default="8")
+    behavior_weights_json = Column(
+        JSON,
+        nullable=False,
+        default=lambda: dict(DEFAULT_BEHAVIOR_WEIGHTS),
+    )
+    next_spawn_at = Column(DateTime(timezone=True), nullable=True)
+    last_tick_at = Column(DateTime(timezone=True), nullable=True)
+    tick_locked_until = Column(DateTime(timezone=True), nullable=True)
+    tick_lease_token = Column(String(64), nullable=True)
+    last_error = Column(Text, nullable=True)
+
+    total_ticks = Column(Integer, nullable=False, default=0, server_default="0")
+    total_clients_spawned = Column(Integer, nullable=False, default=0, server_default="0")
+    total_bookings_created = Column(Integer, nullable=False, default=0, server_default="0")
+    total_arrivals_completed = Column(Integer, nullable=False, default=0, server_default="0")
+    total_errors = Column(Integer, nullable=False, default=0, server_default="0")
+
+    # Phase 2 continuity columns (checkpoint/replay epoch & deterministic seed)
+    run_epoch = Column(Integer, nullable=False, default=1, server_default="1")
+    seed_value = Column(Integer, nullable=True)
+
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    tenant = relationship("Tenant", backref="simulation_session")
+    actors = relationship(
+        "SimulationActor",
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+    events = relationship(
+        "SimulationEvent",
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<SimulationSession id={self.id} tenant_id={self.tenant_id} "
+            f"status={self.status} virtual_now={self.virtual_now}>"
+        )
+
+
+class SimulationActor(Base):
+    """Synthetic customer driving a live end-to-end SMS/booking/arrival lifecycle."""
+
+    __tablename__ = "simulation_actors"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("simulation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    persona_key = Column(String(64), nullable=False)
+    display_name = Column(String(120), nullable=False)
+    phone = Column(String(32), nullable=False, index=True)
+    behavior_profile = Column(String(32), nullable=False)
+    stage = Column(
+        String(32),
+        nullable=False,
+        default="inquiring",
+        server_default="inquiring",
+        index=True,
+    )
+    conversation_id = Column(
+        Integer,
+        ForeignKey("sms_conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    booking_id = Column(
+        Integer,
+        ForeignKey("bookings.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    arrival_session_id = Column(
+        Integer,
+        ForeignKey("sms_arrival_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    next_action_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    turn_count = Column(Integer, nullable=False, default=0, server_default="0")
+    max_turns = Column(Integer, nullable=False, default=10, server_default="10")
+    last_processed_outbound_msg_id = Column(Integer, nullable=True)
+    metadata_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    session = relationship("SimulationSession", back_populates="actors")
+
+    def __repr__(self) -> str:
+        return (
+            f"<SimulationActor id={self.id} tenant_id={self.tenant_id} "
+            f"persona={self.persona_key} stage={self.stage}>"
+        )
+
+
+class SimulationEvent(Base):
+    """Structured audit/telemetry event emitted during sandbox simulation ticks."""
+
+    __tablename__ = "simulation_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("simulation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    actor_id = Column(
+        Integer,
+        ForeignKey("simulation_actors.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    virtual_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    wall_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    level = Column(
+        String(16),
+        nullable=False,
+        default="info",
+        server_default="info",
+        index=True,
+    )
+    category = Column(String(32), nullable=False, index=True)
+    summary = Column(String(500), nullable=False)
+    details_json = Column(JSON, nullable=True)
+
+    session = relationship("SimulationSession", back_populates="events")
+
+    def __repr__(self) -> str:
+        return (
+            f"<SimulationEvent id={self.id} tenant_id={self.tenant_id} "
+            f"level={self.level} category={self.category}>"
+        )

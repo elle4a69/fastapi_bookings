@@ -58,6 +58,7 @@ const GDPRPage = lazy(() => import("@/pages/admin/compliance/gdpr"))
 const AuditLogsPage = lazy(() => import("@/pages/admin/audit"))
 const SystemPage = lazy(() => import("@/pages/admin/system"))
 const TelemetryPage = lazy(() => import("@/pages/admin/telemetry"))
+const SimulationHarnessPage = lazy(() => import("@/pages/admin/simulation-harness"))
 const CodingCockpitPage = lazy(() => import("@/pages/admin/coding-cockpit"))
 const CodexSupervisorPage = lazy(() => import("@/pages/admin/codex-supervisor"))
 const PublicBookingPage = lazy(() => import("@/pages/public/booking-page"))
@@ -227,6 +228,7 @@ function App() {
                       route.path === '/admin/audit' ? <AuditLogsPage /> :
                       route.path === '/admin/system' ? <SystemPage /> :
                       route.path === '/admin/telemetry' ? <TelemetryPage /> :
+                      route.path === '/admin/simulation-harness' ? <SimulationHarnessPage /> :
                       route.path === '/admin/coding-cockpit' ? <CodingCockpitPage /> :
                       route.path === '/admin/resident-agent' ? <Navigate to="/admin/coding-cockpit" replace /> :
                       route.path === '/admin/coding-studio' ? <Navigate to="/admin/coding-cockpit?tab=workbench" replace /> :
@@ -271,6 +273,7 @@ function App() {
                 <Route path="/admin/compliance" element={<Navigate to="/admin/compliance/gdpr" replace />} />
                 <Route path="/admin/configuration" element={<Navigate to="/admin/configuration/additional-fields" replace />} />
                 <Route path="/admin/telemetry" element={<TelemetryPage />} />
+                <Route path="/admin/simulation-harness" element={<SimulationHarnessPage />} />
               </Route>
             </Route>
             <Route

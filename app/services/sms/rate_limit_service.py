@@ -23,7 +23,9 @@ def check_rate_limit_and_quiet_hours(db: Session, account: SmsAccount) -> bool:
             except Exception:
                 tz = zoneinfo.ZoneInfo("UTC")
             
-            now_in_tz = datetime.now(timezone.utc).astimezone(tz)
+            from ...core.clock import tenant_now
+
+            now_in_tz = tenant_now(account.tenant_id, db).astimezone(tz)
             current_time = now_in_tz.time()
 
             sh, sm = map(int, account.quiet_hours_start.split(":"))
@@ -44,7 +46,9 @@ def check_rate_limit_and_quiet_hours(db: Session, account: SmsAccount) -> bool:
 
     # 2. Throughput limit check
     if account.throughput_limit is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
+        from ...core.clock import tenant_now
+
+        cutoff = tenant_now(account.tenant_id, db) - timedelta(seconds=60)
         try:
             sent_count = db.query(SmsMessage).filter(
                 SmsMessage.sms_account_id == account.id,

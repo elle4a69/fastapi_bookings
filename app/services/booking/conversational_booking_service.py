@@ -17,6 +17,8 @@ Implements strict server-gated two-stage conversational booking for live SMS:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+
+from ...core.clock import tenant_now
 import logging
 import re
 from typing import Any, Dict, Optional
@@ -191,7 +193,7 @@ def _check_slot_conflicts(
     service_mode: str = "in_call",
 ) -> Optional[str]:
     """Return a conflict reason string if the slot is unavailable, else None."""
-    now_utc = datetime.now(timezone.utc)
+    now_utc = tenant_now(tenant_id, db)
     buf_before, buf_after = resolve_effective_buffers(service_obj, service_mode)
     padded_start = start_time - timedelta(minutes=buf_before)
     padded_end = end_time + timedelta(minutes=buf_after)
@@ -417,7 +419,7 @@ def propose_sms_booking(
 
     from ..sms.operational_settings_service import get_min_booking_notice_minutes
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = tenant_now(tenant_id, db)
     min_notice = get_min_booking_notice_minutes(db, tenant_id)
     if min_notice > 0 and start_time_utc < now_utc + timedelta(minutes=min_notice):
         return {
@@ -614,7 +616,7 @@ def confirm_sms_booking_proposal(
             "error": "Booking proposal cannot be confirmed in the same customer turn it was created.",
         }
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = tenant_now(tenant_id, db)
     if _ensure_utc(proposal.expires_at) <= now_utc:
         proposal.status = "expired"
         proposal.updated_at = now_utc
@@ -904,7 +906,7 @@ def confirm_sms_booking_proposal(
             )
             if locked_prop:
                 locked_prop.status = "conflict"
-                locked_prop.updated_at = datetime.now(timezone.utc)
+                locked_prop.updated_at = tenant_now(tenant_id, db)
                 db.add(
                     SmsConversationEvent(
                         tenant_id=tenant_id,
@@ -986,7 +988,7 @@ def reject_sms_booking_proposal(
         return {"success": False, "status": "not_found", "error": "Booking proposal not found."}
 
     proposal.status = "rejected"
-    proposal.updated_at = datetime.now(timezone.utc)
+    proposal.updated_at = tenant_now(tenant_id, db)
     db.add(
         SmsConversationEvent(
             tenant_id=tenant_id,

@@ -4,9 +4,11 @@ import { Outlet, useLocation } from "react-router-dom"
 import { AppHeader } from "@/components/app-header"
 import { AppSidebar } from "@/components/app-sidebar"
 import { GlobalOperationalAlarm } from "@/components/global-operational-alarm"
+import { SimulationControlBar } from "@/components/simulation-control-bar"
 import { SupportButton } from "@/components/support-button"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { SimulationProvider } from "@/context/simulation-context"
 import { TenantModulesProvider } from "@/context/tenant-modules-context"
 import { BusinessAssistantProvider } from "@/pages/admin/business-assistant/business-assistant-context"
 import { FieldPointerOverlay } from "@/pages/admin/business-assistant/components"
@@ -21,43 +23,46 @@ export function AdminLayout() {
 
   return (
     <TenantModulesProvider>
-      <BusinessAssistantProvider>
-        <TooltipProvider>
-          <SidebarProvider
-            style={
-              {
-                "--sidebar-width": "13.75rem",
-                "--sidebar-width-icon": "3.75rem",
-              } as CSSProperties
-            }
-          >
-            <a
-              href="#main-content"
-              className="fixed top-2 left-2 -translate-y-16 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition-transform focus:translate-y-0"
+      <SimulationProvider>
+        <BusinessAssistantProvider>
+          <TooltipProvider>
+            <SidebarProvider
+              style={
+                {
+                  "--sidebar-width": "13.75rem",
+                  "--sidebar-width-icon": "3.75rem",
+                } as CSSProperties
+              }
             >
-              Skip to content
-            </a>
-            <AppSidebar />
-            <SidebarInset className="h-svh min-w-0 overflow-hidden pr-0 transition-[padding] duration-200">
-              <AppHeader />
-              <div
-                id="main-content"
-                className={
-                  isOperationalRoute
-                    ? "min-h-0 flex-1 flex flex-col p-0 overflow-hidden"
-                    : "min-h-0 flex-1 overflow-y-auto px-1.5 py-2 sm:p-4 md:p-5 min-w-0 overflow-x-hidden pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
-                }
-                tabIndex={-1}
+              <a
+                href="#main-content"
+                className="fixed top-2 left-2 -translate-y-16 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition-transform focus:translate-y-0"
               >
-                <Outlet />
-              </div>
-            </SidebarInset>
-            <SupportButton />
-            <GlobalOperationalAlarm />
-            <FieldPointerOverlay />
-          </SidebarProvider>
-        </TooltipProvider>
-      </BusinessAssistantProvider>
+                Skip to content
+              </a>
+              <AppSidebar />
+              <SidebarInset className="h-svh min-w-0 overflow-hidden pr-0 transition-[padding] duration-200">
+                <AppHeader />
+                <SimulationControlBar />
+                <div
+                  id="main-content"
+                  className={
+                    isOperationalRoute
+                      ? "min-h-0 flex-1 flex flex-col p-0 overflow-hidden"
+                      : "min-h-0 flex-1 overflow-y-auto px-1.5 py-2 sm:p-4 md:p-5 min-w-0 overflow-x-hidden pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
+                  }
+                  tabIndex={-1}
+                >
+                  <Outlet />
+                </div>
+              </SidebarInset>
+              <SupportButton />
+              <GlobalOperationalAlarm />
+              <FieldPointerOverlay />
+            </SidebarProvider>
+          </TooltipProvider>
+        </BusinessAssistantProvider>
+      </SimulationProvider>
     </TenantModulesProvider>
   )
 }

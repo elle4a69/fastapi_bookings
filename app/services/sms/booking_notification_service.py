@@ -442,7 +442,9 @@ def enqueue_booking_confirmation_sms(
     commit: bool = True,
 ) -> Dict[str, Any]:
     """Enqueue an opt-in confirmation SMS with an encrypted `/a/{code}` arrival short link."""
-    now_utc = _as_utc(now or datetime.now(timezone.utc))
+    from ...core.clock import tenant_now
+
+    now_utc = _as_utc(now or tenant_now(booking.tenant_id, db))
 
     if _booking_status_value(booking) != "confirmed":
         return {"enqueued": False, "reason": "booking_not_confirmed"}
@@ -588,22 +590,28 @@ def process_due_booking_reminders(
     *,
     now: Optional[datetime] = None,
     base_url: Optional[str] = None,
+    tenant_id: Optional[int] = None,
+    exclude_sandbox: bool = False,
 ) -> Dict[str, int]:
     """Scan active `booking.start` SMS reminder rules and enqueue due reminders."""
-    now_utc = _as_utc(now or datetime.now(timezone.utc))
+    from ...core.clock import tenant_now
+
+    now_utc = _as_utc(now or tenant_now(tenant_id, db))
     summary = {"enqueued": 0, "skipped": 0, "deferred_quiet_hours": 0}
 
-    rules = (
-        db.query(ReminderRule)
-        .filter(
-            ReminderRule.channel == "sms",
-            ReminderRule.event_type == "booking.start",
-            ReminderRule.timing == "before",
-            ReminderRule.active.is_(True),
-        )
-        .order_by(ReminderRule.id.asc())
-        .all()
+    rules_query = db.query(ReminderRule).filter(
+        ReminderRule.channel == "sms",
+        ReminderRule.event_type == "booking.start",
+        ReminderRule.timing == "before",
+        ReminderRule.active.is_(True),
     )
+    if tenant_id is not None:
+        rules_query = rules_query.filter(ReminderRule.tenant_id == tenant_id)
+    elif exclude_sandbox:
+        rules_query = rules_query.join(Tenant, Tenant.id == ReminderRule.tenant_id).filter(
+            Tenant.is_sandbox.is_(False)
+        )
+    rules = rules_query.order_by(ReminderRule.id.asc()).all()
     if not rules:
         return summary
 

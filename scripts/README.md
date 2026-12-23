@@ -17,6 +17,7 @@ The `scripts/` directory contains CLI automation tools, deterministic database s
 ## 1. Purpose & Scope
 
 The operational scripts suite owns:
+- **Lifecycle Simulation Sandbox Cloner** (`clone_sandbox_tenant.py`): CLI wrapper around `app.services.simulation.sandbox_cloner.clone_tenant_to_sandbox` that idempotently clones a live tenant's static operational configuration into an isolated `is_sandbox=True` tenant (`--source`, `--target`, `--name`, `--start-time`) backed by `FakeTransportAdapter`.
 - **Deterministic Test & Demo Seeding** (`seed_clean_numbered_data.py`, `seed_demo_structured_catalog.py`): Populates consistent numbered entities (Client 1..5, Provider 1..2, Service 1..5) and full structured demo catalogs/lifecycle bookings for the `simplydemo` tenant.
 - **Assistant UI Reference Data Import** (`import_assistant_ui_data.py`): Idempotent importer bringing knowledge, operational policies, prompts, catalog services, and working hours from the reference `assistant-ui` repository into tenant-scoped FastAPI Bookings tables.
 - **SaaS Control Plane Reconciliation** (`reconcile_saas_control_plane.py`): CLI utility for reconciling local `SubscriptionProjection` state against Flexprice, inspecting dead-letter webhook events, and replaying failed inbox events.
@@ -36,6 +37,7 @@ These scripts deliberately avoid mutating production databases without explicit 
 
 ```
 scripts/
+├── clone_sandbox_tenant.py             # CLI wrapper cloning a live tenant's static config into an isolated sandbox tenant
 ├── generate_pwa_icons.py             # Generates high-res PWA png icons and maskable graphics
 ├── import_assistant_ui_data.py       # Idempotent tenant-scoped importer from reference assistant-ui repo
 ├── index_living_docs.py              # Living Documentation Indexer & Agent Knowledge Manifest (Rule 10)

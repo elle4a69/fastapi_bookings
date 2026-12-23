@@ -86,6 +86,8 @@ def sanitize_tool_audit(
     persisted in Bootcamp message metadata.  Keep only low-cardinality
     structural facts that support operational auditing.
     """
+    from ...core.clock import tenant_now
+
     result_dict = result if isinstance(result, dict) else {}
     success = bool(result_dict.get("success", True))
     return {
@@ -93,7 +95,7 @@ def sanitize_tool_audit(
         "name": tool_name if tool_name in ALLOWED_TOOL_NAMES else "unknown",
         "status": "success" if success else "error",
         "success": success,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": tenant_now().isoformat(),
         "argument_keys": sorted(
             str(key) for key in (arguments or {}).keys()
             if str(key) not in _AUDIT_REDACTED_KEYS

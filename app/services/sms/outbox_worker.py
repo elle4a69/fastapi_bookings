@@ -3,6 +3,7 @@ import logging
 import traceback
 import uuid
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 from sqlalchemy.orm import Session
 from ...db.database import SessionLocal
 from ...models.sms_outbox import SmsConversationEvent, SmsOutboundJob
@@ -189,16 +190,27 @@ async def reconcile_pending_android_gateway_messages(
 
     return updated_count
 
-async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
+async def process_pending_sms_outbound_jobs(
+    db: Session = None,
+    *,
+    tenant_id: Optional[int] = None,
+    exclude_sandbox: bool = True,
+    run_subticks: bool = True,
+    now: Optional[datetime] = None,
+) -> None:
     """Fetch and process enqueued SMS outbound jobs with lease locking."""
+    from ...core.clock import tenant_now
+    from ...models.tenant import Tenant
+
     should_close = False
     if db is None:
         db = SessionLocal()
         should_close = True
 
     try:
-        now = datetime.now(timezone.utc)
-        
+        effective_exclude_sandbox = exclude_sandbox if tenant_id is None else False
+        now = now or tenant_now(tenant_id, db)
+
         # 1. Fetch eligible jobs: PENDING (with no lease or expired lease) or stale PROCESSING (expired lease)
         query = db.query(SmsOutboundJob).filter(
             SmsOutboundJob.status.in_(["PENDING", "PROCESSING"]),
@@ -207,7 +219,14 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 ((SmsOutboundJob.status == "PENDING") & ((SmsOutboundJob.lease_expires_at.is_(None)) | (SmsOutboundJob.lease_expires_at < now))) |
                 ((SmsOutboundJob.status == "PROCESSING") & (SmsOutboundJob.lease_expires_at < now))
             )
-        ).order_by(SmsOutboundJob.id.asc()).limit(10)
+        )
+        if tenant_id is not None:
+            query = query.filter(SmsOutboundJob.tenant_id == tenant_id)
+        elif effective_exclude_sandbox:
+            query = query.join(Tenant, Tenant.id == SmsOutboundJob.tenant_id).filter(
+                Tenant.is_sandbox.is_(False)
+            )
+        query = query.order_by(SmsOutboundJob.id.asc()).limit(10)
 
         is_pg = (db.get_bind().dialect.name == "postgresql") if db.get_bind() else False
         if is_pg:
@@ -516,10 +535,13 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
 
             db.commit()
 
+        if not run_subticks:
+            return
+
         # Reconcile pending android-sms-gateway outbound messages (throttled to ~30s)
         try:
             global _last_delivery_reconcile_check_at
-            rec_now = datetime.now(timezone.utc)
+            rec_now = tenant_now(tenant_id, db)
             if (
                 _last_delivery_reconcile_check_at is None
                 or (rec_now - _last_delivery_reconcile_check_at).total_seconds()
@@ -533,7 +555,11 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
         # Run AI jobs processing turn
         try:
             from .ai_orchestrator import process_pending_sms_ai_jobs
-            await process_pending_sms_ai_jobs(db)
+            await process_pending_sms_ai_jobs(
+                db,
+                tenant_id=tenant_id,
+                exclude_sandbox=effective_exclude_sandbox,
+            )
         except Exception as ai_ex:
             logger.error(f"Error in background AI job execution: {ai_ex}")
 
@@ -541,21 +567,29 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
         # debounced waiting concierge, call timeouts, and voice-guard expiry)
         try:
             from .arrival_service import process_arrival_lifecycle_tick
-            await process_arrival_lifecycle_tick(db)
+            await process_arrival_lifecycle_tick(
+                db,
+                tenant_id=tenant_id,
+                exclude_sandbox=effective_exclude_sandbox,
+            )
         except Exception as arrival_ex:
             logger.error(f"Error in arrival lifecycle tick execution: {arrival_ex}")
 
         # Run bulk SMS campaign dispatch tick
         try:
             from .bulk_campaign_service import process_bulk_sms_campaigns
-            await process_bulk_sms_campaigns(db)
+            await process_bulk_sms_campaigns(
+                db,
+                tenant_id=tenant_id,
+                exclude_sandbox=effective_exclude_sandbox,
+            )
         except Exception as bulk_ex:
             logger.error(f"Error in bulk SMS campaign processing: {bulk_ex}")
 
         # Run due booking reminder SMS scan (throttled to ~30s)
         try:
             global _last_booking_reminder_check_at
-            tick_now = datetime.now(timezone.utc)
+            tick_now = tenant_now(tenant_id, db)
             if (
                 _last_booking_reminder_check_at is None
                 or (tick_now - _last_booking_reminder_check_at).total_seconds()
@@ -563,14 +597,19 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
             ):
                 _last_booking_reminder_check_at = tick_now
                 from .booking_notification_service import process_due_booking_reminders
-                process_due_booking_reminders(db, now=tick_now)
+                process_due_booking_reminders(
+                    db,
+                    now=tick_now,
+                    tenant_id=tenant_id,
+                    exclude_sandbox=effective_exclude_sandbox,
+                )
         except Exception as reminder_ex:
             logger.error(f"Error in booking reminder SMS processing: {reminder_ex}")
 
         # Run Late-Client Appointment Monitor tick (throttled to ~15s)
         try:
             global _last_appointment_workflow_check_at
-            wf_now = datetime.now(timezone.utc)
+            wf_now = tenant_now(tenant_id, db)
             if (
                 _last_appointment_workflow_check_at is None
                 or (wf_now - _last_appointment_workflow_check_at).total_seconds()
@@ -580,7 +619,12 @@ async def process_pending_sms_outbound_jobs(db: Session = None) -> None:
                 from ..booking.appointment_workflow_service import (
                     process_appointment_workflow_tick,
                 )
-                await process_appointment_workflow_tick(db, now=wf_now)
+                await process_appointment_workflow_tick(
+                    db,
+                    now=wf_now,
+                    tenant_id=tenant_id,
+                    exclude_sandbox=effective_exclude_sandbox,
+                )
         except Exception as wf_ex:
             logger.error(f"Error in appointment workflow tick execution: {wf_ex}")
 

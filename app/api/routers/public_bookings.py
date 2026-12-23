@@ -82,9 +82,10 @@ def create_public_booking(
             detail="Booking start time must be before end time.",
         )
 
+    from ...core.clock import tenant_now
     from ...services.sms.operational_settings_service import get_min_booking_notice_minutes
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = tenant_now(tenant.id, db)
     min_notice = get_min_booking_notice_minutes(db, tenant.id)
     if min_notice > 0 and start_time < now_utc + timedelta(minutes=min_notice):
         raise HTTPException(
