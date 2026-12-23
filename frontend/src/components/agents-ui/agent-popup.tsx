@@ -8,6 +8,7 @@ import {
   type FormEvent,
 } from 'react'
 import {
+  AlertCircle,
   Bot,
   Camera,
   CameraOff,
@@ -176,11 +177,16 @@ export function AgentPopup({
     setDraft,
     sendTurn,
     sending,
+    error,
+    setError,
+    turnError,
+    setTurnError,
     pageContext,
   } = useBusinessAssistant()
 
   const agent = useAgent()
   const v = useVoice()
+  const activeErrorMessage = error || turnError?.message || v.error || null
 
   const [showTranscript, setShowTranscript] = useState(true)
   const [showSettings, setShowSettings] = useState(false)
@@ -450,6 +456,31 @@ export function AgentPopup({
               </Button>
             </div>
           </header>
+
+          {activeErrorMessage && (
+            <div
+              role="alert"
+              data-testid="agent-popup-error-banner"
+              className="flex items-start gap-2 border-b border-destructive/30 bg-destructive/10 px-3.5 py-2 text-[11px] text-destructive"
+            >
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <p className="flex-1 leading-snug break-words">{activeErrorMessage}</p>
+              {(error || turnError) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null)
+                    setTurnError(null)
+                  }}
+                  title="Dismiss error"
+                  aria-label="Dismiss error"
+                  className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/15 hover:text-destructive transition-colors"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
 
           {showSettings ? (
             <div

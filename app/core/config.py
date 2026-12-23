@@ -256,7 +256,7 @@ class Settings(BaseSettings):
         description="Maximum accepted SDP offer or answer size for the internal realtime voice session.",
     )
     UI_AGENT_LIVE_MODEL: str = Field(
-        "gpt-live-1",
+        "gpt-live-1.1",
         description="Configured model name for the UI Agent GPT-Live WebRTC voice session.",
     )
 

@@ -122,9 +122,9 @@ frontend/src/pages/admin/business-assistant/
 
 ### 4.4 Direct GPT-Live WebRTC Voice
 1. **Microphone Access**: Requests browser audio stream via `getUserMedia({ audio: true })`.
-2. **Session Negotiation**: Posts to `/api/admin/business-assistant/voice/conversations/{id}/session` to negotiate WebRTC session and establish direct SDP exchange.
-3. **Audio & Data Channel**: Establishes direct WebRTC connection with OpenAI Realtime API without intermediary servers, streaming user and assistant audio bids.
-4. **Captions**: Displays received transcript deltas on the WebRTC data channel grouped by session intervals.
+2. **Session Negotiation**: Resolves ICE gathering cleanly within 3s (`ICE_GATHERING_TIMEOUT_MS = 3_000`) and posts the gathered SDP offer to `/api/admin/gpt-live/conversations/{id}/sessions` (using `gpt-live-1.1` / `UI_AGENT_LIVE_MODEL`).
+3. **Audio & Data Channel**: Establishes direct WebRTC connection with OpenAI Live API without intermediary servers, streaming user and assistant audio bids.
+4. **Captions & Error Telemetry**: Displays received transcript deltas on the WebRTC data channel grouped by session intervals, tracks `activeConversationIdRef` so first-conversation voice errors post client snapshots reliably, and aligns diagnostic mode toggles with `{ is_enabled }` / `diagnostic_mode`.
 5. **Teardown**: Cleans up audio tracks and WebRTC peer connection upon call hangup or unmount.
 
 ### 4.5 xAI Grok Voice Transport & WebSocket Relay

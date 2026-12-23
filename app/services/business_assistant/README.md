@@ -149,7 +149,7 @@ All navigation actions dispatched via text or voice pass through `normalizeRoute
 
 ### 4.6 Stock-Standard GPT-Live WebRTC Architecture
 In `app/services/business_assistant/gpt_live/runtime.py` and `session_config.json`:
-- **Zero Root Tools**: The root voice model (`gpt-live-1`) acts strictly as a conversational voice interface; `config["tools"]` is strictly omitted.
+- **Zero Root Tools**: The root voice model (`gpt-live-1.1`, overridable via `UI_AGENT_LIVE_MODEL`) acts strictly as a conversational voice interface; `config["tools"]` is strictly omitted.
 - **Stock Delegation Hierarchy**: Operational function tools reside exclusively within `delegation.responses.tools` for the reasoning model (`gpt-5.6-terra`), populated directly from `VOICE_BUSINESS_ASSISTANT_TOOLS` with `tool_choice: "auto"`.
 - **Payload Sanitization**: `sanitize_gpt_live_session_payload` strips unauthorized top-level keys before sending session offers to OpenAI, preventing HTTP 400 `unknown_parameter` errors.
 

@@ -442,14 +442,14 @@ async def openai_live_session(
             detail="SDP offer does not contain an audio media section (m=audio)",
         )
 
-    # The OpenAI Live API (POST /v1/live/sessions) requires model "gpt-live-1".
+    # The OpenAI Live API (POST /v1/live/sessions) requires a GPT-Live model (e.g. "gpt-live-1.1").
     # We do not use BUSINESS_ASSISTANT_REALTIME_MODEL here, as that is configured for
     # the server-negotiated Realtime calls endpoint (/v1/realtime/calls, e.g. gpt-realtime-2.1)
     # which OpenAI rejects on /v1/live/sessions with HTTP 400 invalid_model.
     model = (
         payload.model.strip()
         if payload.model and payload.model.strip()
-        else getattr(settings, "UI_AGENT_LIVE_MODEL", "gpt-live-1") or "gpt-live-1"
+        else getattr(settings, "UI_AGENT_LIVE_MODEL", "gpt-live-1.1") or "gpt-live-1.1"
     )
     body: Dict[str, Any] = {
         "session": {

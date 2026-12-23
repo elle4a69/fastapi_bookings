@@ -4,7 +4,7 @@
 The **Unified Business Assistant & Voice Agent Popup (`agents-ui`)** delivers the authoritative floating assistant experience across the administrative workspace in FastAPI Bookings.
 - **What it owns**:
   - Floating circular trigger button (`AgentPopup_01` / `AgentPopup`) positioned at the bottom-right viewport anchor.
-  - Expandable assistant card with full conversation history, realtime streaming captions, and pre-connect prompt buffers.
+  - Expandable assistant card with full conversation history, realtime streaming captions, visible inline error alert banner (`role="alert"` surfacing `BusinessAssistantContext` and `VoiceProvider` errors), and pre-connect prompt buffers.
   - Consolidated assistant settings panel:
     - Realtime Voice Engine selection (OpenAI GPT-Live vs xAI Grok Voice).
     - Speaking voice timbre dropdown (`marin`, `cedar`, `quartz`, `eve`, `ara`, etc.).

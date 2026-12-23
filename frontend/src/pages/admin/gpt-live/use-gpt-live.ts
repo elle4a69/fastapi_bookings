@@ -31,7 +31,7 @@ export type GPTLiveOptions = {
   onActivityLog?: (log: AgentActivityLog) => void
 }
 
-const ICE_GATHERING_TIMEOUT_MS = 10_000
+const ICE_GATHERING_TIMEOUT_MS = 3_000
 
 function waitForIceGatheringComplete(peerConnection: RTCPeerConnection): Promise<void> {
   if (peerConnection.iceGatheringState === 'complete') return Promise.resolve()
@@ -54,7 +54,7 @@ function waitForIceGatheringComplete(peerConnection: RTCPeerConnection): Promise
     }
     const timeout = window.setTimeout(() => {
       cleanup()
-      reject(new Error('The browser timed out while preparing the WebRTC voice connection.'))
+      resolve()
     }, ICE_GATHERING_TIMEOUT_MS)
 
     peerConnection.addEventListener('icegatheringstatechange', onGatheringStateChange)

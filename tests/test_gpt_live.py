@@ -80,13 +80,26 @@ def test_runtime_posts_exact_config_in_a_json_webrtc_session_request():
 
 def test_session_config_preserves_the_approved_gpt_live_models_and_delegation():
     config = load_session_config()
-    assert config["model"] == "gpt-live-1"
+    assert config["model"] == "gpt-live-1.1"
     assert config["audio"] == {"output": {"voice": "gleam"}}
     assert "tools" not in config
     assert config["delegation"]["type"] == "responses"
     assert config["delegation"]["responses"]["model"] == "gpt-5.6-terra"
     assert config["delegation"]["responses"]["tools"] == [{"type": "web_search"}]
     assert config["delegation"]["responses"]["parallel_tool_calls"] is False
+
+
+def test_build_gpt_live_session_config_applies_ui_agent_live_model_override(monkeypatch):
+    from app.core.config import settings
+    from app.services.business_assistant.gpt_live.runtime import build_gpt_live_session_config
+
+    monkeypatch.setattr(settings, "UI_AGENT_LIVE_MODEL", "  gpt-live-1.1-custom  ")
+    config = build_gpt_live_session_config()
+    assert config["model"] == "gpt-live-1.1-custom"
+
+    monkeypatch.setattr(settings, "UI_AGENT_LIVE_MODEL", "   ")
+    default_config = build_gpt_live_session_config()
+    assert default_config["model"] == "gpt-live-1.1"
 
 
 def test_runtime_preserves_safe_provider_diagnostics_without_exposing_provider_body():

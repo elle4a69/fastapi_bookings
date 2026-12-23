@@ -14,7 +14,7 @@ const contextSource = readFileSync(
 
 test('business assistant context refreshes messages on tool completions, rpc receipts, and client snapshots', () => {
   // 1. postClientSnapshot refreshes messages
-  assert.match(contextSource, /postClientSnapshot[\s\S]*?finally\s*\{[\s\S]*?loadMessages\(activeConversationId\)/)
+  assert.match(contextSource, /postClientSnapshot[\s\S]*?finally\s*\{[\s\S]*?loadMessages\(targetConversationId\)/)
 
   // 2. onRpcReceipt refreshes messages
   assert.match(contextSource, /onRpcReceipt:\s*\(receipt\)\s*=>\s*\{[\s\S]*?loadMessages\(activeConversationId\)/)
@@ -52,5 +52,12 @@ test('business assistant context auto-creates conversation for startVoice and re
 
   // tenant/user change triggers refreshConversations if truthy
   assert.match(contextSource, /if\s*\(currentTenantUserKey\)\s*\{\s*void\s+refreshConversations\(\)\s*\}/)
+})
+
+test('business assistant context uses is_enabled for diagnostic-mode PATCH and activeConversationIdRef for onError', () => {
+  assert.match(contextSource, /apiClient\.patch<\{ diagnostic_mode\?: boolean; enabled\?: boolean \}>\(\s*'\/api\/admin\/business-assistant\/diagnostic-mode',\s*\{ is_enabled: enabled \}/)
+  assert.match(contextSource, /Boolean\(res\.diagnostic_mode \?\? res\.enabled\)/)
+  assert.match(contextSource, /const activeConversationIdRef = useRef<number \| null>\(activeConversationId\)/)
+  assert.match(contextSource, /if \(activeConversationIdRef\.current\)/)
 })
 

@@ -80,6 +80,12 @@ TERRA_DIAGNOSTIC_INSTRUCTIONS = (
 )
 
 
+def _configured_live_model() -> str:
+    """Resolve the configured GPT-Live model from settings, defaulting to gpt-live-1.1."""
+    configured = (getattr(settings, "UI_AGENT_LIVE_MODEL", "") or "").strip()
+    return configured or "gpt-live-1.1"
+
+
 def build_gpt_live_session_config(
     *,
     diagnostic_mode: bool = False,
@@ -87,6 +93,8 @@ def build_gpt_live_session_config(
 ) -> dict[str, Any]:
     """Build the production or diagnostic GPT-Live session configuration with live UI and onboarding tools."""
     config = copy.deepcopy(base_config if base_config is not None else load_session_config())
+    if base_config is None:
+        config["model"] = _configured_live_model()
 
     from ..tool_registry import VOICE_BUSINESS_ASSISTANT_TOOLS
 
@@ -341,7 +349,11 @@ class GPTLiveRuntime:
         session_config: dict[str, Any] | None = None,
     ) -> httpx.Request:
         """Build the provider request without performing I/O or exposing credentials."""
-        raw_config = session_config if session_config is not None else load_session_config()
+        if session_config is not None:
+            raw_config = session_config
+        else:
+            raw_config = load_session_config()
+            raw_config["model"] = _configured_live_model()
         config = sanitize_gpt_live_session_payload(raw_config)
         return httpx.Request(
             "POST",

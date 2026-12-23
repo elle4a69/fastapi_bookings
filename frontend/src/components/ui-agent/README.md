@@ -74,7 +74,7 @@ The **UI Agent DOM Automation, Ghost Cursor & Voice Delegation Suite** provides 
 2. **Client Delegation (No WebRTC Lockups)**:
    - When using GPT-Live, requests emit `session.delegation.created`. The client `onDelegate` handler receives the intent and invokes `send(request)` on `AgentProvider`.
    - The voice agent acknowledges the user while the UI Agent executes the required DOM actions.
-   - `openaiLive.ts` negotiates `POST /api/admin/ui-agent/voice/openai/session` configured specifically with `gpt-live-1`, verifying that local microphone tracks are attached to the peer connection and that the SDP offer contains a valid audio media section (`m=audio`) prior to dispatch.
+   - `openaiLive.ts` negotiates `POST /api/admin/ui-agent/voice/openai/session` configured specifically with `gpt-live-1.1`, verifying that local microphone tracks are attached to the peer connection and that the SDP offer contains a valid audio media section (`m=audio`) prior to dispatch.
    - Web Audio API instances (`AudioContext`) are lazy-initialized strictly on explicit user gesture / connection initiation via `createSafeAudioContext`, wrapping initialization in sample rate fallback logic (24000 Hz falling back to system default) and attaching state change listeners to prevent device renderer errors.
 3. **DOM Snapshotting & SSE Step Generation**:
    - `AgentProvider` captures `scanPage()` containing the current route, page text, alerts, and visible interactable elements.

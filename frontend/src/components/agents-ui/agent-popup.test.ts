@@ -90,3 +90,10 @@ test('AgentPopup consolidates UI Agent DOM automation and Voice controls seamles
   assert.match(popupSource, /data-testid="settings-new-session"/)
 })
 
+test('AgentPopup surfaces business assistant and voice errors visibly in an alert banner', () => {
+  assert.match(popupSource, /\berror,\s*\n\s*setError,\s*\n\s*turnError,\s*\n\s*setTurnError,/)
+  assert.match(popupSource, /v\.error/)
+  assert.match(popupSource, /role="alert"/)
+  assert.match(popupSource, /data-testid="agent-popup-error-banner"/)
+})
+

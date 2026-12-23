@@ -40,6 +40,7 @@ Key environment variables in `.env`:
 - `REDIS_URL`: Redis connection URL (default: `redis://127.0.0.1:6380/0`).
 - `SECRET_KEY`: High-entropy key for JWT signature validation.
 - `OPENAI_API_KEY`: API key for GPT-4o autonomous dialogue agent.
+- `UI_AGENT_LIVE_MODEL`: Configured OpenAI Live voice model for GPT-Live WebRTC sessions (default: `gpt-live-1.1`).
 - `CALCOM_API_KEY`: Optional Cal.com API key for headless scheduling federation.
 - `LOCAL_AUTH_BYPASS`: Boolean flag strictly for local development on localhost/127.0.0.1 (forbidden in production).
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: SigNoz or OpenTelemetry collector endpoint (e.g. `http://localhost:4318`).

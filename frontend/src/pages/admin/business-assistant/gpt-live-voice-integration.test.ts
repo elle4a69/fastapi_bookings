@@ -79,6 +79,11 @@ test('GPT-Live does not pass session.modalities in session.update', () => {
   assert.match(gptLiveHookSource, /input_audio_transcription:\s*\{/)
 })
 
+test('GPT-Live ICE gathering resolves after 3s timeout instead of rejecting after 10s', () => {
+  assert.match(gptLiveHookSource, /const ICE_GATHERING_TIMEOUT_MS = 3_000/)
+  assert.match(gptLiveHookSource, /const timeout = window\.setTimeout\(\(\) => \{\s*cleanup\(\)\s*resolve\(\)\s*\}, ICE_GATHERING_TIMEOUT_MS\)/)
+})
+
 const xaiVoiceHookSource = readFileSync(
   fileURLToPath(new URL('./use-xai-grok-voice.ts', import.meta.url)),
   'utf8',

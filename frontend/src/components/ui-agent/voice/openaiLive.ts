@@ -39,7 +39,7 @@ export const startOpenAILive = async ({
   api,
   greet = false,
   voice = "marin",
-  model = "gpt-live-1",
+  model = "gpt-live-1.1",
   onStatus,
   onCaption,
   onDelegate,

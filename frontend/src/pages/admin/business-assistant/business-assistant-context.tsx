@@ -162,6 +162,8 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [activeConversationId, setActiveConversationId] = useState<number | null>(null)
+  const activeConversationIdRef = useRef<number | null>(activeConversationId)
+  activeConversationIdRef.current = activeConversationId
   const [messages, setMessages] = useState<ConversationMessage[]>([])
   const [draft, setDraft] = useState('')
   const [pendingRequestKey, setPendingRequestKey] = useState<string | null>(null)
@@ -232,11 +234,11 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
 
   const setDiagnosticMode = useCallback(async (enabled: boolean) => {
     try {
-      const res = await apiClient.patch<{ enabled: boolean }>(
+      const res = await apiClient.patch<{ diagnostic_mode?: boolean; enabled?: boolean }>(
         '/api/admin/business-assistant/diagnostic-mode',
-        { enabled },
+        { is_enabled: enabled },
       )
-      setDiagnosticModeState(Boolean(res.enabled))
+      setDiagnosticModeState(Boolean(res.diagnostic_mode ?? res.enabled))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update diagnostic mode')
     }
@@ -254,7 +256,8 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
       manual_takeover?: boolean
       staged_fields?: Record<string, unknown> | null
     }) => {
-      if (!activeConversationId) return
+      const targetConversationId = activeConversationIdRef.current ?? activeConversationId
+      if (!targetConversationId) return
       const err = snapshotPayload.last_error
       if (err) {
         const lower = err.toLowerCase()
@@ -275,13 +278,13 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
       }
       try {
         await apiClient.post(
-          `/api/admin/business-assistant/conversations/${activeConversationId}/client-state`,
+          `/api/admin/business-assistant/conversations/${targetConversationId}/client-state`,
           snapshotPayload,
         )
       } catch {
         // Non-blocking best-effort snapshot
       } finally {
-        void loadMessages(activeConversationId)
+        void loadMessages(targetConversationId)
       }
     },
     [activeConversationId, loadMessages],
@@ -305,10 +308,10 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
   useEffect(() => {
     let active = true
     apiClient
-      .get<{ enabled: boolean }>('/api/admin/business-assistant/diagnostic-mode')
+      .get<{ diagnostic_mode?: boolean; enabled?: boolean }>('/api/admin/business-assistant/diagnostic-mode')
       .then((res) => {
         if (active && res) {
-          setDiagnosticModeState(Boolean(res.enabled))
+          setDiagnosticModeState(Boolean(res.diagnostic_mode ?? res.enabled))
         }
       })
       .catch(() => {
@@ -355,7 +358,7 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
     onCaptionsChange: handleVoiceCaptionsChange,
     onError: (msg) => {
       setError(msg)
-      if (activeConversationId) {
+      if (activeConversationIdRef.current) {
         void postClientSnapshot({
           client_status: 'error',
           webrtc_state: 'direct_gpt_live',
@@ -383,7 +386,7 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
     onCaptionsChange: handleVoiceCaptionsChange,
     onError: (msg) => {
       setError(msg)
-      if (activeConversationId) {
+      if (activeConversationIdRef.current) {
         void postClientSnapshot({
           client_status: 'error',
           webrtc_state: 'xai_grok_voice',
@@ -583,6 +586,7 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
         },
       )
       setConversations((current) => [conversation, ...current])
+      activeConversationIdRef.current = conversation.id
       setActiveConversationId(conversation.id)
       setMessages([])
       return conversation.id
@@ -603,6 +607,7 @@ export function BusinessAssistantProvider({ children }: { children: ReactNode })
           return
         }
       }
+      activeConversationIdRef.current = targetConversationId
       if (targetConversationId !== activeConversationId) {
         setActiveConversationId(targetConversationId)
         void loadMessages(targetConversationId)
