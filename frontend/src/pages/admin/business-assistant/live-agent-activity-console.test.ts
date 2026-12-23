@@ -133,8 +133,12 @@ test('TelemetryPage embeds LiveAgentActivityConsole for live real-time observati
   assert.match(telemetrySource, /Live Agent Activity & WebRTC Console/)
 })
 
-test('AdminLayout mounts single BusinessAssistantProvider globally without duplicate ui-agent sidebar', () => {
+test('AdminLayout mounts AgentPopup inside BusinessAssistantProvider, AgentProvider, and VoiceProvider without duplicate ui-agent sidebar', () => {
   assert.match(layoutSource, /<BusinessAssistantProvider>/)
+  assert.match(layoutSource, /<AgentProvider>/)
+  assert.match(layoutSource, /<VoiceProvider>/)
+  assert.match(layoutSource, /<AgentPopup\b/)
+  assert.doesNotMatch(layoutSource, /<SupportButton/)
   assert.doesNotMatch(layoutSource, /<AgentSidebar/)
   assert.doesNotMatch(layoutSource, /<GhostCursor/)
 })

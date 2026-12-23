@@ -9,7 +9,7 @@ The Business Assistant frontend module provides the administrative conversationa
 This module delivers both a full-page Business Assistant management view, a persistent application-wide floating drawer accessible across all authenticated admin routes, and the client-side execution framework for voice-first onboarding assistance.
 
 Key capabilities owned by this module:
-- **Application-Wide Presence**: Responsive slide-out drawer accessible throughout the authenticated admin shell via floating action button (`SupportButton`) or persistent header trigger (`AppHeader`).
+- **Application-Wide Presence**: Persistent floating `<AgentPopup />` mounted in `AdminLayout` (inside `BusinessAssistantProvider`, `AgentProvider`, and `VoiceProvider`, without duplicate `<SupportButton />`, `<AgentSidebar />`, or `<GhostCursor />`), accessible across all authenticated admin routes via its bottom-right floating trigger button or the persistent header trigger (`AppHeader`).
 - **Context Awareness Boundary**: Safely captures the active page context containing route and module identifiers only (`current_path`, `module_name`), strictly forbidding any DOM scraping, input inspection, or credential capture.
 - **Navigation Persistence**: Conversation state and active sessions survive route transitions between admin modules without resetting or losing drafts.
 - **Accessibility & Focus Discipline**: Standard ARIA landmarks (`role="dialog"`, `aria-label="Business Assistant"`, `aria-modal="true"`), keyboard dismissal via `Escape`, and automated focus save and restoration.
@@ -105,10 +105,10 @@ frontend/src/pages/admin/business-assistant/
 ## 4. Core Workflows & Contracts
 
 ### 4.1 Application-Wide Drawer & Popup Lifecycle
-1. **Triggering**: Click either the floating support action button or the persistent header Assistant button.
-2. **Focus Management**: On opening, focus moves into the drawer's primary interactive control; closing restores focus to the invoking button.
+1. **Triggering**: Click either `<AgentPopup />`'s bottom-right floating trigger button (`livekit-agent-popup-trigger`) or the persistent header Assistant button (`AppHeader` `toggleDrawer`), both bound to `drawerOpen` in `BusinessAssistantContext`.
+2. **Focus Management**: On opening, focus moves into the assistant's interactive controls; closing restores focus cleanly.
 3. **Keyboard Dismissal**: Pressing `Escape` closes the drawer immediately.
-4. **Navigation Persistence**: Navigating between admin pages maintains active conversation ID, draft, and message stream in `BusinessAssistantContext`.
+4. **Navigation Persistence**: Navigating between admin pages maintains active conversation ID, draft, and message stream in `BusinessAssistantContext` inside `AdminLayout`.
 
 ### 4.2 Context Awareness Boundary
 1. When attaching page context, `resolvePageContext(location.pathname)` extracts only `current_path` and `module_name`.

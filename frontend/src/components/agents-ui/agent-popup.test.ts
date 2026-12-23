@@ -52,13 +52,23 @@ test('AgentPopup connects to BusinessAssistantContext lifecycle and supports typ
   assert.match(popupSource, /placeholder="Type something\.\.\."/)
 })
 
-test('AdminLayout mounts BusinessAssistantProvider cleanly without duplicate ui-agent sidebar or legacy drawer', () => {
+test('AdminLayout mounts AgentPopup inside BusinessAssistantProvider, AgentProvider, and VoiceProvider without duplicate ui-agent sidebar or SupportButton', () => {
   assert.match(adminLayoutSource, /<BusinessAssistantProvider>/)
+  assert.match(adminLayoutSource, /<AgentProvider>/)
+  assert.match(adminLayoutSource, /<VoiceProvider>/)
+  assert.match(adminLayoutSource, /<AgentPopup\b/)
   assert.match(adminLayoutSource, /<FieldPointerOverlay \/>/)
+
+  // Verify provider nesting order wraps AgentPopup
+  const baIdx = adminLayoutSource.indexOf('<BusinessAssistantProvider>')
+  const agentIdx = adminLayoutSource.indexOf('<AgentProvider>')
+  const voiceIdx = adminLayoutSource.indexOf('<VoiceProvider>')
+  const popupIdx = adminLayoutSource.indexOf('<AgentPopup')
+  assert.ok(baIdx >= 0 && agentIdx > baIdx && voiceIdx > agentIdx && popupIdx > voiceIdx)
+
+  assert.doesNotMatch(adminLayoutSource, /<SupportButton/)
   assert.doesNotMatch(adminLayoutSource, /<AgentSidebar/)
   assert.doesNotMatch(adminLayoutSource, /<GhostCursor/)
-  assert.doesNotMatch(adminLayoutSource, /<AgentProvider/)
-  assert.doesNotMatch(adminLayoutSource, /<VoiceProvider/)
   assert.doesNotMatch(adminLayoutSource, /BusinessAssistantDrawer/)
   assert.doesNotMatch(adminLayoutSource, /MinimizedVoiceController/)
   assert.doesNotMatch(adminLayoutSource, /<OnboardingStatusDock/)

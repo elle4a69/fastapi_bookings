@@ -27,9 +27,10 @@ The **Unified Business Assistant & Voice Agent Popup (`agents-ui`)** delivers th
 - `agent-popup.test.ts`: Node-based regression test suite verifying component spec, audio visualizer, media track cleanup, context lifecycle hooks, and consolidated settings controls.
 
 ## 3. Setup, Configuration & Dependencies
-- **Context Providers Required in Layout (`admin-layout.tsx`)**:
+- **Context Providers & Shell Mounting (`admin-layout.tsx`)**:
+  - `AdminLayout` wraps its shell in `BusinessAssistantProvider` -> `AgentProvider` -> `VoiceProvider` and mounts `<AgentPopup />` directly (omitting `<SupportButton />`, `<AgentSidebar />`, and `<GhostCursor />` so there are no overlapping triggers or duplicate sidebars).
   - `BusinessAssistantProvider`: Manages conversation history, message turns, LiveKit/GPT-Live/Grok voice transports, and device lists.
-  - `AgentProvider`: Manages UI element scanning, synthetic DOM actions, step counters, Ghost Cursor, and speed settings.
+  - `AgentProvider`: Manages UI element scanning, synthetic DOM actions, step counters, and speed settings.
   - `VoiceProvider`: Manages speech-to-speech WebRTC/WebSocket connections, wake-word detection, and auto-sleep timers.
 - **UI Dependencies**:
   - `@/components/ui/button`, `@/components/ui/dropdown-menu`, `@/lib/utils`
