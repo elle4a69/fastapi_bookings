@@ -1,9 +1,12 @@
+import { useState } from "react"
 import {
   AlertTriangle,
+  BookmarkPlus,
   CalendarCheck,
   Clock,
   FastForward,
   FlaskConical,
+  History,
   Pause,
   Play,
   Square,
@@ -14,6 +17,14 @@ import { Link, useLocation } from "react-router-dom"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import {
   Select,
   SelectContent,
@@ -58,14 +69,18 @@ export function SimulationControlBar() {
     isMutating,
     tenantTimezone,
     session,
+    checkpoints,
     activeActorCount,
     start,
     pause,
     stop,
     step,
     updateConfig,
+    createCheckpoint,
+    rewindCheckpoint,
   } = useSimulation()
   const { pathname } = useLocation()
+  const [rewindDialogOpen, setRewindDialogOpen] = useState(false)
 
   if (!isSandbox || !session) {
     return null
@@ -75,6 +90,21 @@ export function SimulationControlBar() {
   const isPaused = session.status === "paused"
   const canStep = !isRunning && !isMutating
   const formattedClock = formatVirtualDateTime(session.virtual_now, tenantTimezone)
+  const latestCheckpoint = checkpoints.length > 0 ? checkpoints[0] : null
+  const latestCheckpointTime = latestCheckpoint
+    ? formatVirtualDateTime(latestCheckpoint.virtual_now, tenantTimezone)
+    : ""
+
+  const handleConfirmRewindLast = async () => {
+    if (!latestCheckpoint) return
+    const ok = await rewindCheckpoint(
+      latestCheckpoint.id,
+      Boolean(session.replay_recorded_turns),
+    )
+    if (ok) {
+      setRewindDialogOpen(false)
+    }
+  }
 
   const currentSpeedValue = String(Math.round(session.speed_multiplier))
   const hasPresetSpeed = SPEED_OPTIONS.some((v) => String(v) === currentSpeedValue)
@@ -179,6 +209,34 @@ export function SimulationControlBar() {
             ))}
           </SelectContent>
         </Select>
+
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 gap-1 px-2 text-xs"
+          disabled={isMutating}
+          title="Save a manual checkpoint at the current virtual time"
+          onClick={() => void createCheckpoint()}
+        >
+          <BookmarkPlus className="h-3 w-3 text-indigo-500" />
+          <span className="hidden md:inline">Checkpoint</span>
+        </Button>
+
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 gap-1 px-2 text-xs"
+          disabled={isMutating || !latestCheckpoint}
+          title={
+            latestCheckpoint
+              ? `Rewind to "${latestCheckpoint.label}" (${latestCheckpointTime})`
+              : "No checkpoints saved yet"
+          }
+          onClick={() => setRewindDialogOpen(true)}
+        >
+          <History className="h-3 w-3 text-amber-600 dark:text-amber-400" />
+          <span className="hidden md:inline">Rewind Last</span>
+        </Button>
       </div>
 
       {/* Right: Live Counters & Dashboard Link */}
@@ -223,6 +281,62 @@ export function SimulationControlBar() {
           </Button>
         )}
       </div>
+
+      {/* Confirm Rewind Last Checkpoint Dialog */}
+      <Dialog open={rewindDialogOpen} onOpenChange={setRewindDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <History className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              Rewind to Latest Checkpoint?
+            </DialogTitle>
+            <DialogDescription>
+              {latestCheckpoint ? (
+                <>
+                  Restore sandbox state to{" "}
+                  <strong className="text-foreground">{latestCheckpoint.label}</strong> at{" "}
+                  <span className="font-mono">{latestCheckpointTime}</span>. The simulation
+                  will pause at that exact virtual timestamp.
+                </>
+              ) : (
+                "No checkpoint available to rewind."
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          {latestCheckpoint && (
+            <div className="rounded-md border bg-muted/40 p-2.5 text-xs text-muted-foreground space-y-1">
+              <p>
+                Snapshot counts: {latestCheckpoint.actors_count} actors ·{" "}
+                {latestCheckpoint.bookings_count} bookings ·{" "}
+                {latestCheckpoint.messages_count} messages · {latestCheckpoint.errors_count}{" "}
+                errors
+              </p>
+              <p>
+                Deterministic client-turn replay:{" "}
+                <strong className="text-foreground">
+                  {session.replay_recorded_turns ? "Enabled" : "Disabled"}
+                </strong>
+              </p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={isMutating}
+              onClick={() => setRewindDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              disabled={isMutating || !latestCheckpoint}
+              onClick={() => void handleConfirmRewindLast()}
+            >
+              <History className="mr-1.5 h-3.5 w-3.5" />
+              Confirm Rewind
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

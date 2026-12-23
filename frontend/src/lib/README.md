@@ -15,9 +15,11 @@ configuration.
 
 - `api.ts`: same-origin HTTP requests, tenant headers, token handling, and safe
   session/error navigation.
-- `simulation-api.ts`: strongly typed API client and virtual-clock timezone
-  formatters for `/api/admin/simulation/{state,start,pause,stop,step,config,reset}`
-  built on `apiClient`.
+- `simulation-api.ts`: strongly typed API client, virtual-clock timezone
+  formatters, and checkpoint size formatter for
+  `/api/admin/simulation/{state,start,pause,stop,step,config,reset}` and
+  `/api/admin/simulation/checkpoints` (`GET`, `POST`, `POST /{id}/rewind`,
+  `DELETE /{id}`) built on `apiClient`.
 - `api.test.ts`: regression tests for hostname classification, header selection,
   fail-closed local auth bypass, fail-closed quick-tunnel tenant handling,
   logout, and error handling.

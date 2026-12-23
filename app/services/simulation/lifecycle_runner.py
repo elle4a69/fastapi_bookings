@@ -30,6 +30,7 @@ from ...db.database import SessionLocal
 from ...models import (
     Booking,
     BookingEvent,
+    BookingEventType,
     SimulationActor,
     SimulationEvent,
     SimulationSession,
@@ -249,6 +250,22 @@ def _allocate_acma_phone(db: Session, session_id: int) -> str:
         .filter(SimulationActor.session_id == session_id)
         .all()
     }
+    session_row = (
+        db.query(SimulationSession.tenant_id)
+        .filter(SimulationSession.id == session_id)
+        .first()
+    )
+    if session_row and session_row[0] is not None:
+        used.update(
+            row[0]
+            for row in db.query(SmsAccount.sender_address)
+            .filter(
+                SmsAccount.tenant_id == session_row[0],
+                SmsAccount.sender_address.isnot(None),
+            )
+            .all()
+            if row and row[0]
+        )
     for n in range(1, 1000):
         candidate = f"+61491570{n:03d}"
         if candidate not in used:
@@ -336,6 +353,59 @@ def _load_conversation_history(db: Session, conversation_id: int) -> List[Dict[s
     return history
 
 
+def _append_recorded_turn(
+    meta: Optional[Dict[str, Any]],
+    *,
+    turn: int,
+    intent: str,
+    text: str,
+) -> Dict[str, Any]:
+    """Return a fresh metadata dict with the recorded synthetic customer turn appended."""
+    updated = dict(meta or {})
+    turns = list(updated.get("recorded_turns") or [])
+    turns.append({"turn": int(turn), "intent": str(intent), "text": str(text)})
+    updated["recorded_turns"] = turns
+    return updated
+
+
+def _lookup_replayed_turn(
+    session: SimulationSession,
+    phone: str,
+    *,
+    turn: int,
+    intent: Optional[str] = None,
+) -> Optional[tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Look up a previously recorded customer turn for ``phone`` when replay is enabled."""
+    if not getattr(session, "replay_recorded_turns", False):
+        return None
+    script = getattr(session, "replay_script_json", None)
+    if not isinstance(script, dict):
+        return None
+    entry = script.get(phone)
+    if not isinstance(entry, dict):
+        return None
+    turns = entry.get("recorded_turns")
+    if not isinstance(turns, list):
+        return None
+
+    # Prefer exact (turn, intent) match first, then fallback to exact turn match
+    fallback_match: Optional[Dict[str, Any]] = None
+    for item in turns:
+        if not isinstance(item, dict):
+            continue
+        if int(item.get("turn") or 0) != int(turn):
+            continue
+        if not item.get("text"):
+            continue
+        if intent is not None and item.get("intent") == intent:
+            return entry, item
+        if fallback_match is None:
+            fallback_match = item
+    if fallback_match is not None:
+        return entry, fallback_match
+    return None
+
+
 async def _spawn_actor_if_due(
     db: Session,
     session: SimulationSession,
@@ -356,21 +426,33 @@ async def _spawn_actor_if_due(
         return
 
     phone = _allocate_acma_phone(db, session.id)
-    persona = random.choice(PERSONAS)
-    behavior = _pick_behavior_profile(session.behavior_weights_json)
-    scenario = _scenario_for_behavior(behavior)
+    replayed = False
+    replayed_hit = _lookup_replayed_turn(session, phone, turn=1, intent="spawn")
+    if replayed_hit is not None:
+        script_entry, turn_entry = replayed_hit
+        persona = _persona_by_key(str(script_entry.get("persona_key") or PERSONAS[0]["id"]))
+        behavior = str(
+            script_entry.get("behavior_profile")
+            or _pick_behavior_profile(session.behavior_weights_json)
+        )
+        opening_text = str(turn_entry["text"])
+        replayed = True
+    else:
+        persona = random.choice(PERSONAS)
+        behavior = _pick_behavior_profile(session.behavior_weights_json)
+        scenario = _scenario_for_behavior(behavior)
 
-    # Generate opening SMS via real OpenAI persona generator (fail-closed!)
-    opening_text = await asyncio.to_thread(
-        generate_bootcamp_persona_reply,
-        persona,
-        [],
-        f"sim-{session.run_epoch}-{phone}",
-        scenario,
-        db=db,
-        tenant_id=session.tenant_id,
-        provider_id=account.provider_id,
-    )
+        # Generate opening SMS via real OpenAI persona generator (fail-closed!)
+        opening_text = await asyncio.to_thread(
+            generate_bootcamp_persona_reply,
+            persona,
+            [],
+            f"sim-{session.run_epoch}-{phone}",
+            scenario,
+            db=db,
+            tenant_id=session.tenant_id,
+            provider_id=account.provider_id,
+        )
 
     msg_id = f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}"
     req = _build_synthetic_webhook_request(
@@ -380,18 +462,21 @@ async def _spawn_actor_if_due(
         received_at=vnow,
         message_id=msg_id,
     )
-    await process_inbound_webhook(db, "simulator", account.public_id, req)
+    webhook_res = await process_inbound_webhook(db, "simulator", account.public_id, req)
 
-    conv = (
-        db.query(SmsConversation)
-        .filter(
-            SmsConversation.tenant_id == session.tenant_id,
-            SmsConversation.sms_account_id == account.id,
-            SmsConversation.customer_address == phone,
+    conv_id = webhook_res.get("conversation_id") if isinstance(webhook_res, dict) else None
+    if conv_id is None:
+        conv = (
+            db.query(SmsConversation)
+            .filter(
+                SmsConversation.tenant_id == session.tenant_id,
+                SmsConversation.sms_account_id == account.id,
+                SmsConversation.customer_address.in_([phone, phone.lstrip("+")]),
+            )
+            .order_by(SmsConversation.id.desc())
+            .first()
         )
-        .order_by(SmsConversation.id.desc())
-        .first()
-    )
+        conv_id = conv.id if conv else None
 
     actor = SimulationActor(
         tenant_id=session.tenant_id,
@@ -401,11 +486,16 @@ async def _spawn_actor_if_due(
         phone=phone,
         behavior_profile=behavior,
         stage="inquiring",
-        conversation_id=conv.id if conv else None,
+        conversation_id=conv_id,
         next_action_at=None,
         turn_count=1,
         max_turns=10,
-        metadata_json={"spawned_at": vnow.isoformat()},
+        metadata_json=_append_recorded_turn(
+            {"spawned_at": vnow.isoformat()},
+            turn=1,
+            intent="spawn",
+            text=opening_text,
+        ),
     )
     db.add(actor)
     db.flush()
@@ -420,7 +510,11 @@ async def _spawn_actor_if_due(
         category="inbound_sms",
         summary=f"Spawned {actor.display_name} ({behavior}) via {phone}",
         actor_id=actor.id,
-        details={"persona_key": actor.persona_key, "behavior_profile": behavior},
+        details={
+            "persona_key": actor.persona_key,
+            "behavior_profile": behavior,
+            "replayed": replayed,
+        },
         virtual_at=vnow,
     )
     db.commit()
@@ -541,20 +635,28 @@ async def _handle_conversational_reply(
         db.commit()
         return
 
-    persona = _persona_by_key(actor.persona_key)
-    history = _load_conversation_history(db, actor.conversation_id)
-    scenario = _scenario_for_behavior(actor.behavior_profile, intent=intent)
+    next_turn = int(actor.turn_count or 0) + 1
+    replayed = False
+    replayed_hit = _lookup_replayed_turn(session, actor.phone, turn=next_turn, intent=intent)
+    if replayed_hit is not None:
+        _, turn_entry = replayed_hit
+        reply_text = str(turn_entry["text"])
+        replayed = True
+    else:
+        persona = _persona_by_key(actor.persona_key)
+        history = _load_conversation_history(db, actor.conversation_id)
+        scenario = _scenario_for_behavior(actor.behavior_profile, intent=intent)
 
-    reply_text = await asyncio.to_thread(
-        generate_bootcamp_persona_reply,
-        persona,
-        history,
-        f"sim-{session.run_epoch}-{actor.phone}-t{actor.turn_count + 1}",
-        scenario,
-        db=db,
-        tenant_id=session.tenant_id,
-        provider_id=account.provider_id,
-    )
+        reply_text = await asyncio.to_thread(
+            generate_bootcamp_persona_reply,
+            persona,
+            history,
+            f"sim-{session.run_epoch}-{actor.phone}-t{next_turn}",
+            scenario,
+            db=db,
+            tenant_id=session.tenant_id,
+            provider_id=account.provider_id,
+        )
 
     msg_id = f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}"
     req = _build_synthetic_webhook_request(
@@ -567,16 +669,25 @@ async def _handle_conversational_reply(
     await process_inbound_webhook(db, "simulator", account.public_id, req)
 
     actor.last_processed_outbound_msg_id = latest_outbound.id
-    actor.turn_count = int(actor.turn_count or 0) + 1
+    actor.turn_count = next_turn
     meta.pop("pending_reply_at", None)
-    actor.metadata_json = meta
+    actor.metadata_json = _append_recorded_turn(
+        meta,
+        turn=actor.turn_count,
+        intent=intent,
+        text=reply_text,
+    )
     record_simulation_event(
         db,
         session,
         category="inbound_sms",
         summary=f"{actor.display_name} replied (turn {actor.turn_count})",
         actor_id=actor.id,
-        details={"outbound_msg_id": latest_outbound.id, "turn_count": actor.turn_count},
+        details={
+            "outbound_msg_id": latest_outbound.id,
+            "turn_count": actor.turn_count,
+            "replayed": replayed,
+        },
         virtual_at=vnow,
     )
     db.commit()
@@ -671,7 +782,7 @@ def _perform_actor_cancellation(
         db.add(
             BookingEvent(
                 booking_id=booking.id,
-                type="cancelled",
+                type=BookingEventType.CANCELLED,
                 data=json.dumps({"source": "simulation_harness", "reason": "synthetic_client_cancel"}),
             )
         )
@@ -751,23 +862,36 @@ async def _progress_actors(
                     elif actor.behavior_profile == "cancel":
                         _perform_actor_cancellation(db, session, actor, vnow)
                     elif actor.behavior_profile == "reschedule":
-                        persona = _persona_by_key(actor.persona_key)
-                        history = (
-                            _load_conversation_history(db, actor.conversation_id)
-                            if actor.conversation_id
-                            else []
+                        next_turn = int(actor.turn_count or 0) + 1
+                        replayed = False
+                        replayed_hit = _lookup_replayed_turn(
+                            session,
+                            actor.phone,
+                            turn=next_turn,
+                            intent="reschedule",
                         )
-                        scenario = _scenario_for_behavior("reschedule", intent="reschedule")
-                        resched_msg = await asyncio.to_thread(
-                            generate_bootcamp_persona_reply,
-                            persona,
-                            history,
-                            f"sim-{session.run_epoch}-{actor.phone}-resched",
-                            scenario,
-                            db=db,
-                            tenant_id=session.tenant_id,
-                            provider_id=account.provider_id,
-                        )
+                        if replayed_hit is not None:
+                            _, turn_entry = replayed_hit
+                            resched_msg = str(turn_entry["text"])
+                            replayed = True
+                        else:
+                            persona = _persona_by_key(actor.persona_key)
+                            history = (
+                                _load_conversation_history(db, actor.conversation_id)
+                                if actor.conversation_id
+                                else []
+                            )
+                            scenario = _scenario_for_behavior("reschedule", intent="reschedule")
+                            resched_msg = await asyncio.to_thread(
+                                generate_bootcamp_persona_reply,
+                                persona,
+                                history,
+                                f"sim-{session.run_epoch}-{actor.phone}-resched",
+                                scenario,
+                                db=db,
+                                tenant_id=session.tenant_id,
+                                provider_id=account.provider_id,
+                            )
                         req = _build_synthetic_webhook_request(
                             sender=actor.phone,
                             to=account.sender_address or "+61491570000",
@@ -776,6 +900,13 @@ async def _progress_actors(
                             message_id=f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}",
                         )
                         await process_inbound_webhook(db, "simulator", account.public_id, req)
+                        actor.turn_count = next_turn
+                        actor.metadata_json = _append_recorded_turn(
+                            actor.metadata_json,
+                            turn=actor.turn_count,
+                            intent="reschedule",
+                            text=resched_msg,
+                        )
                         actor.stage = "inquiring"
                         actor.next_action_at = None
                         record_simulation_event(
@@ -784,6 +915,11 @@ async def _progress_actors(
                             category="inbound_sms",
                             summary=f"{actor.display_name} requested reschedule for Booking #{actor.booking_id}",
                             actor_id=actor.id,
+                            details={
+                                "booking_id": actor.booking_id,
+                                "turn_count": actor.turn_count,
+                                "replayed": replayed,
+                            },
                             virtual_at=vnow,
                         )
                         db.commit()
@@ -890,6 +1026,16 @@ async def run_single_simulation_tick(
 
         # 3. Synthetic client reactions & lifecycle progression
         await _progress_actors(db, session, account, vnow)
+
+        # 4. Automatic point-in-time checkpoint (runs inside already-held tick lease)
+        try:
+            from .checkpoint_service import maybe_create_auto_checkpoint
+
+            maybe_create_auto_checkpoint(db, session)
+        except Exception as exc:
+            db.rollback()
+            _record_error(db, session, stage_name="auto_checkpoint", exc=exc)
+            db.commit()
 
 
 async def step_simulation(

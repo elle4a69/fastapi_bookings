@@ -12,15 +12,20 @@ import { toast } from "sonner"
 import { useAuth } from "@/context/auth-context"
 import { ApiError, getAdminAccessToken } from "@/lib/api"
 import {
+  createSimulationCheckpoint,
+  deleteSimulationCheckpoint,
   getSimulationState,
+  listSimulationCheckpoints,
   pauseSimulation,
   resetSimulation,
+  rewindSimulationCheckpoint,
   startSimulation,
   stepSimulation,
   stopSimulation,
   TERMINAL_ACTOR_STAGES,
   updateSimulationConfig,
   type SimulationActor,
+  type SimulationCheckpoint,
   type SimulationConfigPatchRequest,
   type SimulationEvent,
   type SimulationResetRequest,
@@ -40,6 +45,7 @@ export interface SimulationContextValue {
   session: SimulationSession | null
   actors: SimulationActor[]
   events: SimulationEvent[]
+  checkpoints: SimulationCheckpoint[]
   activeActorCount: number
   refresh: (query?: SimulationStateQuery) => Promise<void>
   start: (payload?: SimulationStartRequest) => Promise<boolean>
@@ -48,6 +54,9 @@ export interface SimulationContextValue {
   step: (minutes: number) => Promise<boolean>
   updateConfig: (payload: SimulationConfigPatchRequest) => Promise<boolean>
   reset: (payload?: SimulationResetRequest) => Promise<boolean>
+  createCheckpoint: (label?: string) => Promise<SimulationCheckpoint | null>
+  rewindCheckpoint: (checkpointId: number, replayRecordedTurns: boolean) => Promise<boolean>
+  deleteCheckpoint: (checkpointId: number) => Promise<boolean>
 }
 
 const DEFAULT_CONTEXT_VALUE: SimulationContextValue = {
@@ -60,6 +69,7 @@ const DEFAULT_CONTEXT_VALUE: SimulationContextValue = {
   session: null,
   actors: [],
   events: [],
+  checkpoints: [],
   activeActorCount: 0,
   refresh: async () => {},
   start: async () => false,
@@ -68,6 +78,9 @@ const DEFAULT_CONTEXT_VALUE: SimulationContextValue = {
   step: async () => false,
   updateConfig: async () => false,
   reset: async () => false,
+  createCheckpoint: async () => null,
+  rewindCheckpoint: async () => false,
+  deleteCheckpoint: async () => false,
 }
 
 const SimulationContext = createContext<SimulationContextValue>(DEFAULT_CONTEXT_VALUE)
@@ -78,7 +91,14 @@ function extractErrorMessage(err: unknown, fallback: string): string {
       return (
         err.data?.detail ||
         err.data?.error?.message ||
-        "A simulation tick is already in flight or the runner is active. Pause first or try again shortly."
+        "A simulation tick is currently in flight. Pause the simulation or wait a moment and try again."
+      )
+    }
+    if (err.status === 413) {
+      return (
+        err.data?.detail ||
+        err.data?.error?.message ||
+        "Checkpoint snapshot exceeds the maximum allowed size cap."
       )
     }
     return err.data?.detail || err.data?.error?.message || err.message || fallback
@@ -100,6 +120,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
   const [session, setSession] = useState<SimulationSession | null>(null)
   const [actors, setActors] = useState<SimulationActor[]>([])
   const [events, setEvents] = useState<SimulationEvent[]>([])
+  const [checkpoints, setCheckpoints] = useState<SimulationCheckpoint[]>([])
 
   const inFlightRef = useRef<boolean>(false)
   const mountedRef = useRef<boolean>(true)
@@ -119,8 +140,17 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     setSession(sandboxFlag ? (data.session ?? null) : null)
     setActors(sandboxFlag && Array.isArray(data.actors) ? data.actors : [])
     setEvents(sandboxFlag && Array.isArray(data.events) ? data.events : [])
+    if (!sandboxFlag) {
+      setCheckpoints([])
+    }
     setError(null)
     setIsLoaded(true)
+  }, [])
+
+  const hydrateCheckpoints = useCallback(async () => {
+    const res = await listSimulationCheckpoints()
+    if (!mountedRef.current) return
+    setCheckpoints(Array.isArray(res?.checkpoints) ? res.checkpoints : [])
   }, [])
 
   const refresh = useCallback(
@@ -129,6 +159,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       const token = getAdminAccessToken()
       if (!token) {
         setIsSandbox(false)
+        setCheckpoints([])
         setIsLoaded(true)
         return
       }
@@ -137,6 +168,10 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         setIsLoading(true)
         const data = await getSimulationState(query)
         applyState(data)
+        // Strictly zero checkpoint API calls on non-sandbox tenants
+        if (Boolean(data?.is_sandbox)) {
+          await hydrateCheckpoints()
+        }
       } catch (err) {
         if (!mountedRef.current) return
         const msg = extractErrorMessage(err, "Failed to load simulation state")
@@ -149,7 +184,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         }
       }
     },
-    [applyState],
+    [applyState, hydrateCheckpoints],
   )
 
   // Initial probe once authenticated admin session is ready
@@ -160,6 +195,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       setSession(null)
       setActors([])
       setEvents([])
+      setCheckpoints([])
       setIsLoaded(true)
       return
     }
@@ -184,11 +220,15 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       action: () => Promise<SimulationStateResponse>,
       errorFallback: string,
       successMessage?: string,
+      refreshCheckpointsAfter = false,
     ): Promise<boolean> => {
       setIsMutating(true)
       try {
         const data = await action()
         applyState(data)
+        if (refreshCheckpointsAfter && Boolean(data?.is_sandbox)) {
+          await hydrateCheckpoints()
+        }
         if (successMessage) {
           toast.success(successMessage)
         }
@@ -204,7 +244,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         }
       }
     },
-    [applyState],
+    [applyState, hydrateCheckpoints],
   )
 
   const start = useCallback(
@@ -243,6 +283,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         () => stepSimulation(minutes),
         `Failed to advance simulation by +${minutes}m`,
         `Advanced virtual clock by +${minutes}m`,
+        true,
       ),
     [runMutation],
   )
@@ -263,8 +304,69 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         () => resetSimulation(payload),
         "Failed to reset simulation sandbox",
         "Sandbox reset to a clean morning",
+        true,
       ),
     [runMutation],
+  )
+
+  const createCheckpoint = useCallback(
+    async (label?: string): Promise<SimulationCheckpoint | null> => {
+      setIsMutating(true)
+      try {
+        const created = await createSimulationCheckpoint(label)
+        await hydrateCheckpoints()
+        toast.success(`Saved checkpoint "${created.label}"`)
+        return created
+      } catch (err) {
+        const msg = extractErrorMessage(err, "Failed to save checkpoint")
+        setError(msg)
+        toast.error(msg)
+        return null
+      } finally {
+        if (mountedRef.current) {
+          setIsMutating(false)
+        }
+      }
+    },
+    [hydrateCheckpoints],
+  )
+
+  const rewindCheckpoint = useCallback(
+    async (checkpointId: number, replayRecordedTurns: boolean): Promise<boolean> => {
+      const target = checkpoints.find((cp) => cp.id === checkpointId)
+      const labelText = target ? `"${target.label}"` : `#${checkpointId}`
+      return runMutation(
+        () => rewindSimulationCheckpoint(checkpointId, replayRecordedTurns),
+        "Failed to rewind to checkpoint",
+        `Rewound to ${labelText} (paused)${replayRecordedTurns ? " · Replay enabled" : ""}`,
+        true,
+      )
+    },
+    [checkpoints, runMutation],
+  )
+
+  const deleteCheckpoint = useCallback(
+    async (checkpointId: number): Promise<boolean> => {
+      setIsMutating(true)
+      try {
+        await deleteSimulationCheckpoint(checkpointId)
+        if (mountedRef.current) {
+          setCheckpoints((prev) => prev.filter((cp) => cp.id !== checkpointId))
+        }
+        toast.success("Checkpoint deleted")
+        return true
+      } catch (err) {
+        const msg = extractErrorMessage(err, "Failed to delete checkpoint")
+        setError(msg)
+        toast.error(msg)
+        return false
+      } finally {
+        if (mountedRef.current) {
+          setIsMutating(false)
+        }
+      }
+    },
+    [],
   )
 
   const activeActorCount = useMemo(
@@ -283,6 +385,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       session,
       actors,
       events,
+      checkpoints,
       activeActorCount,
       refresh,
       start,
@@ -291,6 +394,9 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       step,
       updateConfig,
       reset,
+      createCheckpoint,
+      rewindCheckpoint,
+      deleteCheckpoint,
     }),
     [
       isSandbox,
@@ -302,6 +408,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       session,
       actors,
       events,
+      checkpoints,
       activeActorCount,
       refresh,
       start,
@@ -310,6 +417,9 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       step,
       updateConfig,
       reset,
+      createCheckpoint,
+      rewindCheckpoint,
+      deleteCheckpoint,
     ],
   )
 

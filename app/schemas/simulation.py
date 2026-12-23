@@ -53,6 +53,10 @@ class SimulationSessionResponse(BaseModel):
     total_errors: int = 0
     run_epoch: int = 1
     seed_value: Optional[int] = None
+    replay_recorded_turns: bool = False
+    auto_checkpoint_interval_sim_minutes: int = 30
+    max_checkpoints: int = 20
+    last_checkpoint_virtual_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -132,6 +136,9 @@ class SimulationConfigPatchRequest(BaseModel):
     spawn_interval_sim_minutes: Optional[int] = Field(default=None, ge=5, le=240)
     max_concurrent_clients: Optional[int] = Field(default=None, ge=1, le=25)
     behavior_weights: Optional[BehaviorWeightsPatch] = None
+    replay_recorded_turns: Optional[bool] = None
+    auto_checkpoint_interval_sim_minutes: Optional[int] = Field(default=None, ge=0, le=240)
+    max_checkpoints: Optional[int] = Field(default=None, ge=1, le=100)
 
     @field_validator("behavior_weights")
     @classmethod
@@ -145,3 +152,41 @@ class SimulationResetRequest(BaseModel):
     """Request body for resetting a sandbox tenant to a clean day."""
 
     start_time: Optional[datetime] = None
+
+
+class SimulationCheckpointResponse(BaseModel):
+    """Serialized checkpoint metadata (snapshot_json is deliberately excluded)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tenant_id: int
+    session_id: int
+    label: str
+    kind: str
+    virtual_now: datetime
+    run_epoch: int
+    actors_count: int = 0
+    bookings_count: int = 0
+    messages_count: int = 0
+    errors_count: int = 0
+    size_bytes: int = 0
+    created_at: datetime
+
+
+class SimulationCheckpointListResponse(BaseModel):
+    """List wrapper for GET /api/admin/simulation/checkpoints."""
+
+    checkpoints: List[SimulationCheckpointResponse] = Field(default_factory=list)
+
+
+class SimulationCheckpointCreateRequest(BaseModel):
+    """Request body for POST /api/admin/simulation/checkpoints."""
+
+    label: Optional[str] = Field(default=None, max_length=160)
+
+
+class SimulationRewindRequest(BaseModel):
+    """Request body for POST /api/admin/simulation/checkpoints/{id}/rewind."""
+
+    replay_recorded_turns: bool = False

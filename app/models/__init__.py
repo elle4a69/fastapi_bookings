@@ -177,6 +177,7 @@ from .simulation import (
     SimulationSession,
     SimulationActor,
     SimulationEvent,
+    SimulationCheckpoint,
 )
 
 __all__ = [
@@ -330,6 +331,7 @@ __all__ = [
     "SimulationSession",
     "SimulationActor",
     "SimulationEvent",
+    "SimulationCheckpoint",
 ]
 
 

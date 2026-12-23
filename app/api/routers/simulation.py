@@ -23,13 +23,27 @@ from ...schemas.simulation import (
     BehaviorWeightsPatch,
     BehaviorWeightsSchema,
     SimulationActorResponse,
+    SimulationCheckpointCreateRequest,
+    SimulationCheckpointListResponse,
+    SimulationCheckpointResponse,
     SimulationConfigPatchRequest,
     SimulationEventResponse,
     SimulationResetRequest,
+    SimulationRewindRequest,
     SimulationSessionResponse,
     SimulationStartRequest,
     SimulationStateResponse,
     SimulationStepRequest,
+)
+from ...services.simulation.checkpoint_service import (
+    CheckpointConflictError,
+    CheckpointCorruptError,
+    CheckpointNotFoundError,
+    CheckpointSizeExceededError,
+    create_checkpoint,
+    delete_checkpoint,
+    list_checkpoints,
+    rewind_to_checkpoint,
 )
 from ...services.simulation.lifecycle_runner import (
     SimulationLeaseConflictError,
@@ -125,6 +139,18 @@ def _serialize_session(session: SimulationSession) -> SimulationSessionResponse:
         total_errors=int(session.total_errors or 0),
         run_epoch=int(session.run_epoch or 1),
         seed_value=session.seed_value,
+        replay_recorded_turns=bool(getattr(session, "replay_recorded_turns", False)),
+        auto_checkpoint_interval_sim_minutes=int(
+            getattr(session, "auto_checkpoint_interval_sim_minutes", 30)
+            if getattr(session, "auto_checkpoint_interval_sim_minutes", None) is not None
+            else 30
+        ),
+        max_checkpoints=int(getattr(session, "max_checkpoints", 20) or 20),
+        last_checkpoint_virtual_at=(
+            _as_utc(session.last_checkpoint_virtual_at)
+            if getattr(session, "last_checkpoint_virtual_at", None)
+            else None
+        ),
         created_at=_as_utc(session.created_at) if session.created_at else None,
         updated_at=_as_utc(session.updated_at) if session.updated_at else None,
     )
@@ -317,6 +343,14 @@ def patch_simulation_config(
         session.behavior_weights_json = _merge_behavior_weights(
             session.behavior_weights_json, payload.behavior_weights
         )
+    if payload.replay_recorded_turns is not None:
+        session.replay_recorded_turns = bool(payload.replay_recorded_turns)
+    if payload.auto_checkpoint_interval_sim_minutes is not None:
+        session.auto_checkpoint_interval_sim_minutes = int(
+            payload.auto_checkpoint_interval_sim_minutes
+        )
+    if payload.max_checkpoints is not None:
+        session.max_checkpoints = int(payload.max_checkpoints)
 
     record_simulation_event(
         db,
@@ -327,11 +361,111 @@ def patch_simulation_config(
             "speed_multiplier": session.speed_multiplier,
             "spawn_interval_sim_minutes": session.spawn_interval_sim_minutes,
             "max_concurrent_clients": session.max_concurrent_clients,
+            "replay_recorded_turns": session.replay_recorded_turns,
+            "auto_checkpoint_interval_sim_minutes": session.auto_checkpoint_interval_sim_minutes,
+            "max_checkpoints": session.max_checkpoints,
         },
     )
     db.commit()
     db.refresh(session)
     return _build_state_response(db, tenant, session)
+
+
+@router.get("/checkpoints", response_model=SimulationCheckpointListResponse)
+def list_simulation_checkpoints_endpoint(
+    current_user: User = Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationCheckpointListResponse:
+    """List checkpoint metadata (without snapshot_json); returns [] on live tenants."""
+    if not getattr(tenant, "is_sandbox", False):
+        return SimulationCheckpointListResponse(checkpoints=[])
+    _ensure_session(db, tenant)
+    items = list_checkpoints(db, tenant.id)
+    return SimulationCheckpointListResponse(
+        checkpoints=[SimulationCheckpointResponse.model_validate(cp) for cp in items]
+    )
+
+
+@router.post(
+    "/checkpoints",
+    response_model=SimulationCheckpointResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_simulation_checkpoint_endpoint(
+    payload: Optional[SimulationCheckpointCreateRequest] = None,
+    current_user: User = Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationCheckpointResponse:
+    """Create a manual point-in-time checkpoint on a sandbox tenant."""
+    _require_sandbox_tenant(tenant)
+    _ensure_session(db, tenant)
+    try:
+        cp = create_checkpoint(
+            db,
+            tenant.id,
+            label=payload.label if payload else None,
+            kind="manual",
+            check_lease=True,
+        )
+    except CheckpointConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CheckpointSizeExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    return SimulationCheckpointResponse.model_validate(cp)
+
+
+@router.post("/checkpoints/{checkpoint_id}/rewind", response_model=SimulationStateResponse)
+def rewind_simulation_checkpoint_endpoint(
+    checkpoint_id: int,
+    payload: Optional[SimulationRewindRequest] = None,
+    current_user: User = Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationStateResponse:
+    """Transactionally rewind sandbox mutable state to a saved checkpoint."""
+    _require_sandbox_tenant(tenant)
+    _ensure_session(db, tenant)
+    try:
+        session, _ = rewind_to_checkpoint(
+            db,
+            tenant.id,
+            checkpoint_id,
+            replay_recorded_turns=bool(payload.replay_recorded_turns) if payload else False,
+        )
+    except CheckpointNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CheckpointConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CheckpointCorruptError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    return _build_state_response(db, tenant, session)
+
+
+@router.delete("/checkpoints/{checkpoint_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_simulation_checkpoint_endpoint(
+    checkpoint_id: int,
+    current_user: User = Depends(get_current_admin),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> None:
+    """Delete a saved checkpoint from the sandbox tenant."""
+    _require_sandbox_tenant(tenant)
+    try:
+        delete_checkpoint(db, tenant.id, checkpoint_id)
+    except CheckpointNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
 @router.post("/reset", response_model=SimulationStateResponse)

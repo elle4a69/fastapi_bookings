@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import sqlalchemy as sa
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -76,6 +77,26 @@ class SimulationSession(Base):
     # Phase 2 continuity columns (checkpoint/replay epoch & deterministic seed)
     run_epoch = Column(Integer, nullable=False, default=1, server_default="1")
     seed_value = Column(Integer, nullable=True)
+    replay_recorded_turns = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=sa.false(),
+    )
+    replay_script_json = Column(JSON, nullable=True)
+    auto_checkpoint_interval_sim_minutes = Column(
+        Integer,
+        nullable=False,
+        default=30,
+        server_default="30",
+    )
+    max_checkpoints = Column(
+        Integer,
+        nullable=False,
+        default=20,
+        server_default="20",
+    )
+    last_checkpoint_virtual_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
@@ -88,6 +109,11 @@ class SimulationSession(Base):
     )
     events = relationship(
         "SimulationEvent",
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+    checkpoints = relationship(
+        "SimulationCheckpoint",
         back_populates="session",
         cascade="all, delete-orphan",
     )
@@ -203,4 +229,49 @@ class SimulationEvent(Base):
         return (
             f"<SimulationEvent id={self.id} tenant_id={self.tenant_id} "
             f"level={self.level} category={self.category}>"
+        )
+
+
+class SimulationCheckpoint(Base):
+    """Point-in-time compressed snapshot of a sandbox tenant's mutable lifecycle state."""
+
+    __tablename__ = "simulation_checkpoints"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("simulation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    label = Column(String(160), nullable=False)
+    kind = Column(
+        String(24),
+        nullable=False,
+        default="manual",
+        server_default="manual",
+        index=True,
+    )
+    virtual_now = Column(DateTime(timezone=True), nullable=False, index=True)
+    run_epoch = Column(Integer, nullable=False, default=1, server_default="1")
+    actors_count = Column(Integer, nullable=False, default=0, server_default="0")
+    bookings_count = Column(Integer, nullable=False, default=0, server_default="0")
+    messages_count = Column(Integer, nullable=False, default=0, server_default="0")
+    errors_count = Column(Integer, nullable=False, default=0, server_default="0")
+    snapshot_json = Column(Text, nullable=False)
+    size_bytes = Column(Integer, nullable=False, default=0, server_default="0")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    session = relationship("SimulationSession", back_populates="checkpoints")
+
+    def __repr__(self) -> str:
+        return (
+            f"<SimulationCheckpoint id={self.id} tenant_id={self.tenant_id} "
+            f"kind={self.kind} virtual_now={self.virtual_now}>"
         )

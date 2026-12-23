@@ -33,6 +33,8 @@ export type SimulationEventCategory =
   | "late_monitor"
   | "error"
 
+export type SimulationCheckpointKind = "auto" | "manual" | "pre_error"
+
 export interface BehaviorWeights {
   on_time: number
   late: number
@@ -70,8 +72,40 @@ export interface SimulationSession {
   total_errors: number
   run_epoch: number
   seed_value: number | null
+  replay_recorded_turns: boolean
+  auto_checkpoint_interval_sim_minutes: number
+  max_checkpoints: number
+  last_checkpoint_virtual_at: string | null
   created_at?: string | null
   updated_at?: string | null
+}
+
+export interface SimulationCheckpoint {
+  id: number
+  tenant_id?: number
+  session_id?: number
+  label: string
+  kind: SimulationCheckpointKind | string
+  virtual_now: string
+  run_epoch: number
+  actors_count: number
+  bookings_count: number
+  messages_count: number
+  errors_count: number
+  size_bytes: number
+  created_at: string
+}
+
+export interface SimulationCheckpointListResponse {
+  checkpoints: SimulationCheckpoint[]
+}
+
+export interface SimulationCheckpointCreateRequest {
+  label?: string
+}
+
+export interface SimulationCheckpointRewindRequest {
+  replay_recorded_turns: boolean
 }
 
 export interface SimulationActor {
@@ -139,6 +173,9 @@ export interface SimulationConfigPatchRequest {
   spawn_interval_sim_minutes?: number
   max_concurrent_clients?: number
   behavior_weights?: Partial<BehaviorWeights>
+  replay_recorded_turns?: boolean
+  auto_checkpoint_interval_sim_minutes?: number
+  max_checkpoints?: number
 }
 
 export interface SimulationResetRequest {
@@ -205,6 +242,48 @@ export async function resetSimulation(
     "/api/admin/simulation/reset",
     payload ?? {},
   )
+}
+
+export async function listSimulationCheckpoints(): Promise<SimulationCheckpointListResponse> {
+  return apiClient.get<SimulationCheckpointListResponse>(
+    "/api/admin/simulation/checkpoints",
+  )
+}
+
+export async function createSimulationCheckpoint(
+  label?: string,
+): Promise<SimulationCheckpoint> {
+  const trimmed = label?.trim()
+  const payload: SimulationCheckpointCreateRequest = trimmed ? { label: trimmed } : {}
+  return apiClient.post<SimulationCheckpoint>(
+    "/api/admin/simulation/checkpoints",
+    payload,
+  )
+}
+
+export async function rewindSimulationCheckpoint(
+  checkpointId: number,
+  replayRecordedTurns = false,
+): Promise<SimulationStateResponse> {
+  const payload: SimulationCheckpointRewindRequest = {
+    replay_recorded_turns: replayRecordedTurns,
+  }
+  return apiClient.post<SimulationStateResponse>(
+    `/api/admin/simulation/checkpoints/${checkpointId}/rewind`,
+    payload,
+  )
+}
+
+export async function deleteSimulationCheckpoint(checkpointId: number): Promise<void> {
+  await apiClient.delete<void>(`/api/admin/simulation/checkpoints/${checkpointId}`)
+}
+
+export function formatCheckpointSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B"
+  if (bytes < 1024) return `${bytes} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KB`
+  return `${(kb / 1024).toFixed(2)} MB`
 }
 
 export function formatVirtualDateTime(

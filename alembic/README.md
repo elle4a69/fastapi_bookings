@@ -218,6 +218,7 @@ drop indexes on downgrade. The transactional index build uses a five-second
 lock-acquisition timeout but may block writes while building; assess table size,
 permissions and a suitable maintenance window before rollout. SQLite skips it.
 
-## Lifecycle Simulation Harness (`o0e1f2a3b420`)
+## Lifecycle Simulation Harness (`o0e1f2a3b420`, `p1f2a3b4c521`)
 
-Revision `o0e1f2a3b420` (`o0e1f2a3b420_add_simulation_harness_tables.py`, current single `head`, chained off `n9d0e1f2a319`) adds `tenants.is_sandbox` (`ix_tenants_is_sandbox`) and creates `simulation_sessions` (including `tick_locked_until`, `tick_lease_token`, `run_epoch`, and `seed_value`), `simulation_actors`, and `simulation_events` with SQLite + PostgreSQL compatibility.
+- Revision `o0e1f2a3b420` (`o0e1f2a3b420_add_simulation_harness_tables.py`, chained off `n9d0e1f2a319`) adds `tenants.is_sandbox` (`ix_tenants_is_sandbox`) and creates `simulation_sessions` (including `tick_locked_until`, `tick_lease_token`, `run_epoch`, and `seed_value`), `simulation_actors`, and `simulation_events` with SQLite + PostgreSQL compatibility.
+- Revision `p1f2a3b4c521` (`p1f2a3b4c521_add_simulation_checkpoints.py`, current single `head`, chained off `o0e1f2a3b420`) creates `simulation_checkpoints` (with `tenant_id`, `session_id`, `kind`, and `virtual_now` indexes) and adds Phase 2 replay/checkpoint columns (`replay_recorded_turns`, `replay_script_json`, `auto_checkpoint_interval_sim_minutes`, `max_checkpoints`, `last_checkpoint_virtual_at`) to `simulation_sessions`, with `batch_alter_table` downgrade parity for SQLite and PostgreSQL.

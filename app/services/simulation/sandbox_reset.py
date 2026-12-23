@@ -1,11 +1,12 @@
 """FK-Safe Sandbox Tenant Reset for the Lifecycle Simulation Harness.
 
-Deletes ALL mutable lifecycle rows for an ``is_sandbox=True`` tenant in strict
-foreign-key dependency order (safe under PostgreSQL and SQLite with
-``PRAGMA foreign_keys=ON``), while preserving all cloned static configuration
-(providers, workdays, services, add-ons, operational settings, prompt profiles,
-curated memories, style examples, reminder rules, notification templates,
-simulator SMS accounts, and entitlement grants).
+Deletes ALL 43 mutable lifecycle tables for an ``is_sandbox=True`` tenant in
+strict foreign-key dependency order (safe under PostgreSQL and SQLite with
+``PRAGMA foreign_keys=ON``), while preserving ``simulation_checkpoints``,
+admin ``DeviceToken`` rows (``client_id IS NULL``), and all cloned static
+configuration (providers, workdays, services, add-ons, operational settings,
+prompt profiles, curated memories, style examples, reminder rules, notification
+templates, simulator SMS accounts, and entitlement grants).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from ...models import (
     GdprConsent,
     GoogleCalendarEventLink,
     Invoice,
+    InvoiceLine,
     ManagementReviewRequest,
     Notification,
     NotificationLog,
@@ -60,7 +62,9 @@ from ...models import (
     SmsNote,
     SmsOutboundJob,
     Tenant,
+    Tip,
     WaitlistEntry,
+    WebhookDelivery,
 )
 from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS
 from ..sms.transports.fake import FakeTransportAdapter
@@ -83,41 +87,13 @@ def _ids(rows) -> List[int]:
     return [row[0] for row in rows if row and row[0] is not None]
 
 
-def reset_sandbox_tenant(
-    db: Session,
-    tenant_id: int,
-    *,
-    start_time: Optional[datetime] = None,
-    commit: bool = True,
-) -> SimulationSession:
-    """Reset all mutable lifecycle records on a sandbox tenant in strict FK order.
+def clear_mutable_sandbox_tables(db: Session, tenant_id: int) -> None:
+    """Delete all 43 mutable lifecycle tables for ``tenant_id`` in strict FK order.
 
-    Raises:
-        ValueError: If the tenant does not exist.
-        PermissionError: If ``tenant.is_sandbox`` is False.
-        SandboxResetConflictError: If an unexpired tick lease is currently held.
+    Shared by both ``reset_sandbox_tenant()`` and ``rewind_to_checkpoint()``.
+    Preserves ``simulation_checkpoints``, admin ``DeviceToken`` rows
+    (``client_id IS NULL``), and all static cloned fixtures.
     """
-    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    if tenant is None:
-        raise ValueError(f"Tenant {tenant_id} not found.")
-    if not tenant.is_sandbox:
-        raise PermissionError(
-            f"Refusing to reset non-sandbox tenant '{tenant.subdomain}' (id={tenant.id})."
-        )
-
-    session = (
-        db.query(SimulationSession).filter(SimulationSession.tenant_id == tenant_id).first()
-    )
-    now_wall = datetime.now(timezone.utc)
-    if (
-        session is not None
-        and session.tick_locked_until is not None
-        and _as_utc(session.tick_locked_until) > now_wall
-    ):
-        raise SandboxResetConflictError(
-            "Cannot reset sandbox while a simulation tick is actively running."
-        )
-
     # Collect parent IDs for tables that do not carry a tenant_id column
     booking_ids = _ids(db.query(Booking.id).filter(Booking.tenant_id == tenant_id).all())
     client_ids = _ids(db.query(Client.id).filter(Client.tenant_id == tenant_id).all())
@@ -149,7 +125,7 @@ def reset_sandbox_tenant(
         )
     arrival_ids = sorted(set(arrival_ids))
 
-    # 1. Simulation telemetry & actors (child -> parent)
+    # 1. Simulation telemetry & actors (child -> parent; preserves simulation_checkpoints)
     db.query(SimulationEvent).filter(SimulationEvent.tenant_id == tenant_id).delete(
         synchronize_session=False
     )
@@ -221,7 +197,7 @@ def reset_sandbox_tenant(
         synchronize_session=False
     )
 
-    # 5. Notification logs, notifications, outbox events
+    # 5. Notification logs, notifications, webhook deliveries, outbox events
     if booking_ids:
         db.query(NotificationLog).filter(NotificationLog.booking_id.in_(booking_ids)).delete(
             synchronize_session=False
@@ -245,6 +221,10 @@ def reset_sandbox_tenant(
             NotificationLog.notification_id.in_(notif_ids)
         ).delete(synchronize_session=False)
     db.query(Notification).filter(Notification.tenant_id == tenant_id).delete(
+        synchronize_session=False
+    )
+    # Delete WebhookDelivery BEFORE OutboxEvent (FK: webhook_deliveries.outbox_event_id -> outbox_events.id)
+    db.query(WebhookDelivery).filter(WebhookDelivery.tenant_id == tenant_id).delete(
         synchronize_session=False
     )
     db.query(OutboxEvent).filter(OutboxEvent.tenant_id == tenant_id).delete(
@@ -272,6 +252,13 @@ def reset_sandbox_tenant(
         synchronize_session=False
     )
     db.query(Payment).filter(Payment.tenant_id == tenant_id).delete(
+        synchronize_session=False
+    )
+    # Delete InvoiceLine and Tip BEFORE Invoice (FK: invoice_lines.invoice_id, tips.invoice_id -> invoices.id)
+    db.query(InvoiceLine).filter(InvoiceLine.tenant_id == tenant_id).delete(
+        synchronize_session=False
+    )
+    db.query(Tip).filter(Tip.tenant_id == tenant_id).delete(
         synchronize_session=False
     )
     db.query(Invoice).filter(Invoice.tenant_id == tenant_id).delete(
@@ -314,10 +301,51 @@ def reset_sandbox_tenant(
         synchronize_session=False
     )
 
+
+def reset_sandbox_tenant(
+    db: Session,
+    tenant_id: int,
+    *,
+    start_time: Optional[datetime] = None,
+    commit: bool = True,
+) -> SimulationSession:
+    """Reset all 43 mutable lifecycle tables on a sandbox tenant in strict FK order.
+
+    Preserves ``simulation_checkpoints`` across epochs while resetting replay
+    state and ``last_checkpoint_virtual_at`` on ``SimulationSession``.
+
+    Raises:
+        ValueError: If the tenant does not exist.
+        PermissionError: If ``tenant.is_sandbox`` is False.
+        SandboxResetConflictError: If an unexpired tick lease is currently held.
+    """
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if tenant is None:
+        raise ValueError(f"Tenant {tenant_id} not found.")
+    if not tenant.is_sandbox:
+        raise PermissionError(
+            f"Refusing to reset non-sandbox tenant '{tenant.subdomain}' (id={tenant.id})."
+        )
+
+    session = (
+        db.query(SimulationSession).filter(SimulationSession.tenant_id == tenant_id).first()
+    )
+    now_wall = datetime.now(timezone.utc)
+    if (
+        session is not None
+        and session.tick_locked_until is not None
+        and _as_utc(session.tick_locked_until) > now_wall
+    ):
+        raise SandboxResetConflictError(
+            "Cannot reset sandbox while a simulation tick is actively running."
+        )
+
+    clear_mutable_sandbox_tables(db, tenant_id)
+
     # Clear in-memory simulator sent_messages ring buffer
     FakeTransportAdapter.sent_messages.clear()
 
-    # Reset SimulationSession clock & counters
+    # Reset SimulationSession clock, counters & Phase 2 replay/checkpoint pointers
     reset_vnow = (
         _as_utc(start_time)
         if start_time is not None
@@ -343,6 +371,9 @@ def reset_sandbox_tenant(
             total_arrivals_completed=0,
             total_errors=0,
             run_epoch=1,
+            replay_recorded_turns=False,
+            replay_script_json=None,
+            last_checkpoint_virtual_at=None,
         )
         db.add(session)
     else:
@@ -359,6 +390,9 @@ def reset_sandbox_tenant(
         session.total_arrivals_completed = 0
         session.total_errors = 0
         session.run_epoch = int(session.run_epoch or 1) + 1
+        session.replay_recorded_turns = False
+        session.replay_script_json = None
+        session.last_checkpoint_virtual_at = None
 
     if commit:
         db.commit()

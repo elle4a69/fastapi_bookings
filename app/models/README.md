@@ -76,7 +76,7 @@ app/models/                   # 56 domain model modules + __init__.py (57 files 
 ├── service.py                # Service (treatments, durations, pricing, buffers, in-call/out-call flags)
 ├── service_provider.py       # ServiceProvider (service-to-provider assignments)
 ├── short_link.py             # ShortLink (native Postgres general & Fernet-encrypted arrival short URLs)
-├── simulation.py             # SimulationSession (virtual clock, atomic tick lease, run_epoch/seed_value), SimulationActor, SimulationEvent (Lifecycle Simulation Harness, migration `o0e1f2a3b420`)
+├── simulation.py             # SimulationSession (virtual clock, atomic tick lease, run_epoch/seed_value, replay_recorded_turns, replay_script_json, auto_checkpoint_interval_sim_minutes, max_checkpoints, last_checkpoint_virtual_at), SimulationActor, SimulationEvent, SimulationCheckpoint (Lifecycle Simulation Harness, migrations `o0e1f2a3b420` & `p1f2a3b4c521`)
 ├── sms_account.py            # SmsAccount (tenant SMS line credentials, prompt profile, AI mode, debounce/cooldown/AU mobile controls)
 ├── sms_arrival.py            # SmsArrivalSession, SmsArrivalMessage, SmsArrivalCallSignal, SmsArrivalCallSession (Arrivals v2 lifecycle, timers, voice guard, live chat with media_rel_path, and stateful WebRTC calls)
 ├── sms_bootcamp.py           # SmsBootcampRun, SmsBootcampConversation, SmsBootcampMessage, SmsBootcampSettings

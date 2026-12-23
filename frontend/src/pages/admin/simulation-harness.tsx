@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from "react"
 import {
   Activity,
   AlertTriangle,
+  BookmarkPlus,
   CalendarCheck,
   ChevronDown,
   ChevronRight,
   Clock,
   FastForward,
   FlaskConical,
+  History,
   MessageSquareText,
   Pause,
   Play,
@@ -16,6 +18,7 @@ import {
   Save,
   ShieldAlert,
   Square,
+  Trash2,
   UserCheck,
   Users,
 } from "lucide-react"
@@ -41,6 +44,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { Switch } from "@/components/ui/switch"
 import {
   Table,
   TableBody,
@@ -53,9 +57,11 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useSimulation } from "@/context/simulation-context"
 import {
   DEFAULT_BEHAVIOR_WEIGHTS,
+  formatCheckpointSize,
   formatVirtualDateTime,
   formatVirtualTime,
   type BehaviorWeights,
+  type SimulationCheckpoint,
   type SimulationEvent,
 } from "@/lib/simulation-api"
 
@@ -115,6 +121,37 @@ function levelBadgeVariant(level: string): "default" | "secondary" | "destructiv
   return "outline"
 }
 
+function checkpointKindLabel(kind: string): string {
+  switch (kind) {
+    case "auto":
+      return "Auto"
+    case "pre_error":
+      return "Pre-Error"
+    default:
+      return "Manual"
+  }
+}
+
+function checkpointKindBadgeClass(cp: SimulationCheckpoint): string {
+  if (cp.kind === "pre_error" || cp.errors_count > 0) {
+    return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+  }
+  if (cp.kind === "auto") {
+    return "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30"
+  }
+  return "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+}
+
+function checkpointMarkerDotClass(cp: SimulationCheckpoint): string {
+  if (cp.kind === "pre_error" || cp.errors_count > 0) {
+    return "bg-rose-500 border-rose-200 dark:border-rose-900"
+  }
+  if (cp.kind === "auto") {
+    return "bg-slate-500 border-slate-200 dark:border-slate-800"
+  }
+  return "bg-indigo-500 border-indigo-200 dark:border-indigo-900"
+}
+
 function matchesEventFilter(event: SimulationEvent, tab: EventFilterTab): boolean {
   switch (tab) {
     case "errors":
@@ -143,6 +180,7 @@ export default function SimulationHarnessPage() {
     session,
     actors,
     events,
+    checkpoints,
     activeActorCount,
     refresh,
     start,
@@ -151,6 +189,9 @@ export default function SimulationHarnessPage() {
     step,
     updateConfig,
     reset,
+    createCheckpoint,
+    rewindCheckpoint,
+    deleteCheckpoint,
   } = useSimulation()
 
   // Local editable configuration state synced from server session
@@ -160,6 +201,16 @@ export default function SimulationHarnessPage() {
   const [weights, setWeights] = useState<BehaviorWeights>(DEFAULT_BEHAVIOR_WEIGHTS)
   const [configDirty, setConfigDirty] = useState<boolean>(false)
   const [weightsDirty, setWeightsDirty] = useState<boolean>(false)
+
+  // Phase 2: Checkpoints & time-travel state
+  const [checkpointLabel, setCheckpointLabel] = useState<string>("")
+  const [autoCheckpointInterval, setAutoCheckpointInterval] = useState<number>(30)
+  const [maxCheckpoints, setMaxCheckpoints] = useState<number>(20)
+  const [checkpointConfigDirty, setCheckpointConfigDirty] = useState<boolean>(false)
+  const [replayRecordedTurns, setReplayRecordedTurns] = useState<boolean>(false)
+  const [selectedCheckpointId, setSelectedCheckpointId] = useState<number | null>(null)
+  const [pendingRewindCheckpoint, setPendingRewindCheckpoint] =
+    useState<SimulationCheckpoint | null>(null)
 
   const [resetDialogOpen, setResetDialogOpen] = useState<boolean>(false)
   const [eventTab, setEventTab] = useState<EventFilterTab>("all")
@@ -172,6 +223,11 @@ export default function SimulationHarnessPage() {
       setSpawnInterval(session.spawn_interval_sim_minutes)
       setMaxClients(session.max_concurrent_clients)
     }
+    if (!checkpointConfigDirty) {
+      setAutoCheckpointInterval(session.auto_checkpoint_interval_sim_minutes ?? 30)
+      setMaxCheckpoints(session.max_checkpoints ?? 20)
+    }
+    setReplayRecordedTurns(Boolean(session.replay_recorded_turns))
     if (!weightsDirty && session.behavior_weights) {
       setWeights({
         on_time: session.behavior_weights.on_time ?? DEFAULT_BEHAVIOR_WEIGHTS.on_time,
@@ -183,7 +239,7 @@ export default function SimulationHarnessPage() {
           session.behavior_weights.inquiry_only ?? DEFAULT_BEHAVIOR_WEIGHTS.inquiry_only,
       })
     }
-  }, [session, configDirty, weightsDirty])
+  }, [session, configDirty, checkpointConfigDirty, weightsDirty])
 
   const totalWeight = useMemo(
     () =>
@@ -200,6 +256,34 @@ export default function SimulationHarnessPage() {
     () => events.filter((ev) => matchesEventFilter(ev, eventTab)),
     [events, eventTab],
   )
+
+  const chronologicalCheckpoints = useMemo(() => {
+    return [...checkpoints].sort((a, b) => {
+      const ta = new Date(a.virtual_now).getTime()
+      const tb = new Date(b.virtual_now).getTime()
+      if (ta !== tb) return ta - tb
+      return a.id - b.id
+    })
+  }, [checkpoints])
+
+  const timelineMarkers = useMemo(() => {
+    if (chronologicalCheckpoints.length === 0) return []
+    const times = chronologicalCheckpoints.map((cp) => new Date(cp.virtual_now).getTime())
+    const nowMs = session?.virtual_now ? new Date(session.virtual_now).getTime() : times[times.length - 1]
+    const minMs = Math.min(...times)
+    const maxMs = Math.max(nowMs, ...times)
+    const span = maxMs - minMs
+    return chronologicalCheckpoints.map((cp, idx) => {
+      const t = times[idx]
+      const pct =
+        span > 0
+          ? Math.min(96, Math.max(4, ((t - minMs) / span) * 92 + 4))
+          : chronologicalCheckpoints.length === 1
+            ? 50
+            : 4 + (idx / (chronologicalCheckpoints.length - 1)) * 92
+      return { checkpoint: cp, leftPct: pct }
+    })
+  }, [chronologicalCheckpoints, session?.virtual_now])
 
   const toggleEventDetails = (eventId: number) => {
     setExpandedEventIds((prev) => {
@@ -233,12 +317,46 @@ export default function SimulationHarnessPage() {
     }
   }
 
+  const handleSaveCheckpointConfig = async () => {
+    const ok = await updateConfig({
+      auto_checkpoint_interval_sim_minutes: Math.min(240, Math.max(0, autoCheckpointInterval)),
+      max_checkpoints: Math.min(100, Math.max(1, maxCheckpoints)),
+    })
+    if (ok) {
+      setCheckpointConfigDirty(false)
+    }
+  }
+
+  const handleCreateManualCheckpoint = async () => {
+    const created = await createCheckpoint(checkpointLabel)
+    if (created) {
+      setCheckpointLabel("")
+      setSelectedCheckpointId(created.id)
+    }
+  }
+
+  const handleToggleReplayTurns = async (checked: boolean) => {
+    setReplayRecordedTurns(checked)
+    await updateConfig({ replay_recorded_turns: checked })
+  }
+
+  const handleConfirmRewind = async () => {
+    if (!pendingRewindCheckpoint) return
+    const ok = await rewindCheckpoint(pendingRewindCheckpoint.id, replayRecordedTurns)
+    if (ok) {
+      setPendingRewindCheckpoint(null)
+    }
+  }
+
   const handleConfirmReset = async () => {
     const ok = await reset()
     if (ok) {
       setResetDialogOpen(false)
       setConfigDirty(false)
       setWeightsDirty(false)
+      setCheckpointConfigDirty(false)
+      setSelectedCheckpointId(null)
+      setPendingRewindCheckpoint(null)
       setExpandedEventIds(new Set())
     }
   }
@@ -669,6 +787,292 @@ export default function SimulationHarnessPage() {
         </Card>
       </div>
 
+      {/* Checkpoints & Time-Travel Rewind Card */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <History className="h-4 w-4 text-indigo-500" />
+                Checkpoints &amp; Time-Travel Rewind
+              </CardTitle>
+              <CardDescription>
+                Snapshot full sandbox state at any virtual timestamp, scrub back after a
+                bug fix, and optionally replay the exact recorded customer SMS turns.
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              <Badge variant="outline">
+                {chronologicalCheckpoints.length} / {session.max_checkpoints ?? 20} saved
+              </Badge>
+              {session.last_checkpoint_virtual_at && (
+                <span className="text-[11px] font-mono text-muted-foreground hidden sm:inline">
+                  Last: {formatVirtualTime(session.last_checkpoint_virtual_at, tenantTimezone)}
+                </span>
+              )}
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {/* Manual Checkpoint Save + Replay Toggle + Retention Settings */}
+          <div className="grid gap-3 lg:grid-cols-12">
+            {/* Manual Checkpoint Input */}
+            <div className="flex flex-wrap items-end gap-2 lg:col-span-5">
+              <div className="min-w-[180px] flex-1 space-y-1">
+                <Label htmlFor="sim-checkpoint-label" className="text-xs">
+                  Manual Checkpoint Label
+                </Label>
+                <Input
+                  id="sim-checkpoint-label"
+                  type="text"
+                  maxLength={160}
+                  placeholder="Optional label (e.g. Before arrival surge)"
+                  value={checkpointLabel}
+                  onChange={(e) => setCheckpointLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !isMutating) {
+                      void handleCreateManualCheckpoint()
+                    }
+                  }}
+                />
+              </div>
+              <Button
+                size="sm"
+                className="h-9"
+                disabled={isMutating}
+                onClick={() => void handleCreateManualCheckpoint()}
+              >
+                <BookmarkPlus className="mr-1.5 h-3.5 w-3.5" />
+                Save Checkpoint
+              </Button>
+            </div>
+
+            {/* Auto-Checkpoint Interval & Max Retention */}
+            <div className="flex flex-wrap items-end gap-2 lg:col-span-4">
+              <div className="w-28 space-y-1">
+                <Label htmlFor="sim-auto-cp-interval" className="text-xs">
+                  Auto (sim min)
+                </Label>
+                <Input
+                  id="sim-auto-cp-interval"
+                  type="number"
+                  min={0}
+                  max={240}
+                  title="0 disables automatic checkpoints"
+                  value={autoCheckpointInterval}
+                  onChange={(e) => {
+                    setAutoCheckpointInterval(
+                      Math.max(0, Math.min(240, Number(e.target.value) || 0)),
+                    )
+                    setCheckpointConfigDirty(true)
+                  }}
+                />
+              </div>
+              <div className="w-24 space-y-1">
+                <Label htmlFor="sim-max-checkpoints" className="text-xs">
+                  Max Kept
+                </Label>
+                <Input
+                  id="sim-max-checkpoints"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={maxCheckpoints}
+                  onChange={(e) => {
+                    setMaxCheckpoints(
+                      Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                    )
+                    setCheckpointConfigDirty(true)
+                  }}
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                disabled={isMutating || !checkpointConfigDirty}
+                onClick={() => void handleSaveCheckpointConfig()}
+              >
+                <Save className="mr-1.5 h-3.5 w-3.5" />
+                Save
+              </Button>
+            </div>
+
+            {/* Replay Recorded Client Turns Toggle */}
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 lg:col-span-3">
+              <div className="space-y-0.5">
+                <Label
+                  htmlFor="sim-replay-turns-switch"
+                  className="text-xs font-medium cursor-pointer"
+                >
+                  Replay recorded client turns
+                </Label>
+                <p className="text-[11px] text-muted-foreground leading-tight">
+                  Re-send prior customer SMS verbatim after rewind
+                </p>
+              </div>
+              <Switch
+                id="sim-replay-turns-switch"
+                checked={replayRecordedTurns}
+                disabled={isMutating}
+                onCheckedChange={(checked) => void handleToggleReplayTurns(checked)}
+              />
+            </div>
+          </div>
+
+          {/* Visual Horizontal Timeline Track */}
+          {chronologicalCheckpoints.length === 0 ? (
+            <div className="rounded-lg border border-dashed py-7 text-center text-sm text-muted-foreground">
+              No checkpoints saved yet. Save a manual checkpoint or step/run the simulation
+              to capture automatic checkpoints.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="rounded-lg border bg-muted/20 px-4 py-3">
+                <div className="mb-2 flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span className="font-mono">
+                    {formatVirtualTime(chronologicalCheckpoints[0].virtual_now, tenantTimezone)}
+                  </span>
+                  <span className="flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-full bg-indigo-500" />
+                      Manual
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-full bg-slate-500" />
+                      Auto
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-full bg-rose-500" />
+                      Errors
+                    </span>
+                  </span>
+                  <span className="font-mono font-semibold text-foreground">
+                    Now · {formatVirtualTime(session.virtual_now, tenantTimezone)}
+                  </span>
+                </div>
+
+                <div className="relative flex h-8 items-center">
+                  {/* Track line */}
+                  <div className="h-1 w-full rounded-full bg-border" />
+                  {/* Live "Now" endpoint */}
+                  <div
+                    className="absolute right-0 top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full border-2 border-emerald-200 bg-emerald-500 shadow-xs"
+                    title={`Current virtual clock: ${formatVirtualDateTime(session.virtual_now, tenantTimezone)}`}
+                  />
+                  {/* Checkpoint markers */}
+                  {timelineMarkers.map(({ checkpoint: cp, leftPct }) => {
+                    const isSelected = selectedCheckpointId === cp.id
+                    return (
+                      <button
+                        key={cp.id}
+                        type="button"
+                        style={{ left: `${leftPct}%` }}
+                        onClick={() =>
+                          setSelectedCheckpointId((prev) => (prev === cp.id ? null : cp.id))
+                        }
+                        title={`${cp.label} (${checkpointKindLabel(cp.kind)}) · ${formatVirtualDateTime(cp.virtual_now, tenantTimezone)}`}
+                        aria-label={`Select checkpoint ${cp.label}`}
+                        className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 transition-transform cursor-pointer ${checkpointMarkerDotClass(cp)} ${
+                          isSelected
+                            ? "h-4 w-4 scale-125 ring-2 ring-primary ring-offset-1"
+                            : "h-3 w-3 hover:scale-125"
+                        }`}
+                      />
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Chronological Checkpoint Markers List */}
+              <div className="space-y-2">
+                {chronologicalCheckpoints.map((cp) => {
+                  const isSelected = selectedCheckpointId === cp.id
+                  return (
+                    <div
+                      key={cp.id}
+                      onClick={() => setSelectedCheckpointId(cp.id)}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors cursor-pointer ${
+                        isSelected
+                          ? "border-primary bg-primary/5"
+                          : "border-border bg-card hover:bg-muted/40"
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] font-semibold ${checkpointKindBadgeClass(cp)}`}
+                        >
+                          {checkpointKindLabel(cp.kind)}
+                        </Badge>
+                        <span className="font-semibold text-foreground truncate">
+                          {cp.label}
+                        </span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {formatVirtualDateTime(cp.virtual_now, tenantTimezone)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                        <span title="Actors in checkpoint">
+                          <strong className="text-foreground">{cp.actors_count}</strong> actors
+                        </span>
+                        <span>·</span>
+                        <span title="Bookings in checkpoint">
+                          <strong className="text-foreground">{cp.bookings_count}</strong> bookings
+                        </span>
+                        <span>·</span>
+                        <span title="SMS messages in checkpoint">
+                          <strong className="text-foreground">{cp.messages_count}</strong> msgs
+                        </span>
+                        <span>·</span>
+                        <span
+                          className={cp.errors_count > 0 ? "text-destructive font-semibold" : ""}
+                          title="Errors in checkpoint"
+                        >
+                          <strong>{cp.errors_count}</strong> errors
+                        </span>
+                        <span>·</span>
+                        <span className="font-mono" title="Compressed snapshot size">
+                          {formatCheckpointSize(cp.size_bytes)}
+                        </span>
+                      </div>
+
+                      <div
+                        className="flex items-center gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 gap-1 px-2 text-xs"
+                          disabled={isMutating}
+                          onClick={() => setPendingRewindCheckpoint(cp)}
+                        >
+                          <History className="h-3 w-3" />
+                          Rewind Here
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
+                          disabled={isMutating}
+                          aria-label={`Delete checkpoint ${cp.label}`}
+                          title="Delete checkpoint"
+                          onClick={() => void deleteCheckpoint(cp.id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Synthetic Client Roster Table */}
       <Card>
         <CardHeader className="pb-3">
@@ -871,6 +1275,68 @@ export default function SimulationHarnessPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Rewind Checkpoint Confirmation Dialog */}
+      <Dialog
+        open={pendingRewindCheckpoint !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingRewindCheckpoint(null)
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <History className="h-4 w-4 text-indigo-500" />
+              Rewind Simulation to Checkpoint?
+            </DialogTitle>
+            <DialogDescription>
+              {pendingRewindCheckpoint && (
+                <>
+                  Rewinding will pause the simulation at{" "}
+                  <span className="font-mono font-semibold text-foreground">
+                    {formatVirtualDateTime(pendingRewindCheckpoint.virtual_now, tenantTimezone)}
+                  </span>{" "}
+                  and restore all mutable sandbox tables to{" "}
+                  <strong className="text-foreground">{pendingRewindCheckpoint.label}</strong>.
+                </>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          {pendingRewindCheckpoint && (
+            <div className="rounded-md border bg-muted/40 p-3 text-xs text-muted-foreground space-y-1">
+              <p>
+                Restored state: {pendingRewindCheckpoint.actors_count} actors ·{" "}
+                {pendingRewindCheckpoint.bookings_count} bookings ·{" "}
+                {pendingRewindCheckpoint.messages_count} messages ·{" "}
+                {pendingRewindCheckpoint.errors_count} errors (
+                {formatCheckpointSize(pendingRewindCheckpoint.size_bytes)})
+              </p>
+              <p>
+                Deterministic client-turn replay:{" "}
+                <strong className="text-foreground">
+                  {replayRecordedTurns ? "Enabled (will replay recorded customer SMS)" : "Disabled"}
+                </strong>
+              </p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={isMutating}
+              onClick={() => setPendingRewindCheckpoint(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              disabled={isMutating || !pendingRewindCheckpoint}
+              onClick={() => void handleConfirmRewind()}
+            >
+              <History className="mr-1.5 h-3.5 w-3.5" />
+              Confirm Rewind
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Reset Sandbox Confirmation Dialog */}
       <Dialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
