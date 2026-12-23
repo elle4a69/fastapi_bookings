@@ -1240,7 +1240,9 @@ def get_active_daily_agent_note(
     if not raw_note:
         return None
     if row.daily_agent_note_expires_at is not None:
-        now = _ensure_utc(now_utc or datetime.now(timezone.utc))
+        from ...core.clock import tenant_now
+
+        now = _ensure_utc(now_utc if now_utc is not None else tenant_now(tenant_id, db))
         if _ensure_utc(row.daily_agent_note_expires_at) <= now:
             return None
     return raw_note

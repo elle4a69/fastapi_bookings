@@ -291,6 +291,10 @@ def format_structured_operational_data(
     provider: Optional[Any] = None,
     services: Optional[List[Any]] = None,
     locations: Optional[List[Any]] = None,
+    add_ons: Optional[List[Any]] = None,
+    work_days: Optional[List[Any]] = None,
+    special_days: Optional[List[Any]] = None,
+    min_booking_notice_minutes: Optional[int] = None,
 ) -> str:
     """Formats provider operational menu and configuration cleanly outside prose prompts."""
     lines: List[str] = []
@@ -346,6 +350,57 @@ def format_structured_operational_data(
         if out_call_radius is not None:
             lines.append(f"Out-call Coverage Radius: {out_call_radius} km (Base Surcharge: ${surcharge})")
 
+    if min_booking_notice_minutes is not None:
+        lines.append(f"Minimum Booking Advance Notice: {int(min_booking_notice_minutes)} mins")
+
+    # Weekly Working Hours (ProviderWorkDay)
+    if work_days:
+        _day_names = (
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        )
+        lines.append("Weekly Working Hours:")
+        for wd in work_days:
+            wd_num = wd.get("weekday") if isinstance(wd, dict) else getattr(wd, "weekday", None)
+            is_working = wd.get("is_working", True) if isinstance(wd, dict) else getattr(wd, "is_working", True)
+            s_time = wd.get("start_time") if isinstance(wd, dict) else getattr(wd, "start_time", None)
+            e_time = wd.get("end_time") if isinstance(wd, dict) else getattr(wd, "end_time", None)
+            day_label = (
+                _day_names[wd_num]
+                if isinstance(wd_num, int) and 0 <= wd_num <= 6
+                else f"Day {wd_num}"
+            )
+            if not is_working:
+                lines.append(f"- {day_label}: Closed / Off")
+            elif s_time and e_time:
+                lines.append(f"- {day_label}: {s_time} - {e_time}")
+            else:
+                lines.append(f"- {day_label}: Open (all day)")
+
+    # Upcoming Schedule Overrides (ProviderSpecialDay)
+    if special_days:
+        lines.append("Upcoming Schedule Overrides (Next 14 Days):")
+        for sd in special_days:
+            sd_date = sd.get("date") if isinstance(sd, dict) else getattr(sd, "date", None)
+            is_working = sd.get("is_working", False) if isinstance(sd, dict) else getattr(sd, "is_working", False)
+            s_time = sd.get("start_time") if isinstance(sd, dict) else getattr(sd, "start_time", None)
+            e_time = sd.get("end_time") if isinstance(sd, dict) else getattr(sd, "end_time", None)
+            reason = sd.get("reason") if isinstance(sd, dict) else getattr(sd, "reason", None)
+            date_str = sd_date.isoformat() if hasattr(sd_date, "isoformat") else str(sd_date)
+            if not is_working:
+                status_str = "Closed / Unavailable"
+            elif s_time and e_time:
+                status_str = f"Open {s_time} - {e_time}"
+            else:
+                status_str = "Open"
+            reason_suffix = f" ({reason})" if reason else ""
+            lines.append(f"- {date_str}: {status_str}{reason_suffix}")
+
     # Services
     if services:
         lines.append("Available Services & Pricing:")
@@ -386,6 +441,24 @@ def format_structured_operational_data(
             if s_desc:
                 svc_line += f" ({s_desc})"
             lines.append(svc_line)
+
+    # Add-ons
+    if add_ons:
+        lines.append("Available Add-Ons:")
+        for ao in add_ons:
+            ao_name = getattr(ao, "name", None) or (ao.get("name") if isinstance(ao, dict) else "Add-On")
+            ao_price = getattr(ao, "price", None)
+            if ao_price is None and isinstance(ao, dict):
+                ao_price = ao.get("price")
+            ao_dur = getattr(ao, "duration", None)
+            if ao_dur is None and isinstance(ao, dict):
+                ao_dur = ao.get("duration", 0)
+            ao_desc = getattr(ao, "description", None) or (ao.get("description") if isinstance(ao, dict) else "")
+            price_str = f"${ao_price}" if ao_price is not None else "Free"
+            ao_line = f"- {ao_name} | Price: {price_str} | Extra Duration: {ao_dur or 0} mins"
+            if ao_desc:
+                ao_line += f" ({ao_desc})"
+            lines.append(ao_line)
 
     # Locations
     if locations:

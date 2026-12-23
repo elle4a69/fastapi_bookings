@@ -311,6 +311,7 @@ def service_lookup_tool(
     if db is None:
         return {"error": "Database session required for service lookup.", "success": False}
 
+    from ...models.addon import AddOn
     from ...models.service import Service
 
     query = db.query(Service).filter(
@@ -318,12 +319,18 @@ def service_lookup_tool(
         Service.active.is_(True),
         Service.deleted_at.is_(None),
     )
+    addon_query = db.query(AddOn).filter(
+        AddOn.tenant_id == context.tenant_id,
+        AddOn.active.is_(True),
+    )
 
     query_str = str(service_id_or_slug).strip()
     if query_str.isdigit():
         query = query.filter(Service.id == int(query_str))
+        addon_query = addon_query.filter(AddOn.id == int(query_str))
     else:
         query = query.filter(Service.name.ilike(f"%{query_str}%"))
+        addon_query = addon_query.filter(AddOn.name.ilike(f"%{query_str}%"))
 
     services = query.all()
     results = [
@@ -339,11 +346,23 @@ def service_lookup_tool(
         }
         for s in services
     ]
+    add_on_results = [
+        {
+            "id": a.id,
+            "name": a.name,
+            "description": a.description,
+            "duration": a.duration,
+            "price": float(a.price) if a.price is not None else None,
+        }
+        for a in addon_query.order_by(AddOn.id.asc()).all()
+    ]
 
     return {
         "success": True,
         "count": len(results),
         "services": results,
+        "add_ons": add_on_results,
+        "add_on_count": len(add_on_results),
     }
 
 
@@ -599,6 +618,7 @@ def list_booking_services_tool(
     if db is None:
         return {"error": "Database session required for listing services.", "success": False}
 
+    from ...models.addon import AddOn
     from ...models.service import Service
     from ...models.service_provider import ServiceProvider
 
@@ -628,6 +648,16 @@ def list_booking_services_tool(
             .all()
         )
 
+    add_ons = (
+        db.query(AddOn)
+        .filter(
+            AddOn.tenant_id == context.tenant_id,
+            AddOn.active.is_(True),
+        )
+        .order_by(AddOn.id.asc())
+        .all()
+    )
+
     items = [
         {
             "id": str(s.id),
@@ -641,7 +671,24 @@ def list_booking_services_tool(
         }
         for s in services
     ]
-    return {"success": True, "status": "ok", "services": items, "count": len(items)}
+    add_on_items = [
+        {
+            "id": str(a.id),
+            "name": a.name,
+            "description": a.description,
+            "duration_minutes": a.duration,
+            "price": float(a.price) if a.price is not None else None,
+        }
+        for a in add_ons
+    ]
+    return {
+        "success": True,
+        "status": "ok",
+        "services": items,
+        "count": len(items),
+        "add_ons": add_on_items,
+        "add_on_count": len(add_on_items),
+    }
 
 
 def get_times_today_tool(

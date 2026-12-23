@@ -1034,12 +1034,48 @@ def run_assistant_runtime_sms_turn(
     burst_messages: Optional[List[SmsMessage]] = None,
 ):
     """Execute a live SMS turn through AssistantRuntimeService with booking & arrival tools."""
-    from ..assistant.runtime_context import ClientInfo, RuntimeContext
+    from ...models.location import Location, LocationProvider
+    from ..assistant.runtime_context import ClientInfo, LocationInfo, RuntimeContext
     from ..assistant.runtime_service import AssistantRuntimeService
 
     mode = effective_ai_mode or (account.ai_mode if account else "autopilot")
-    tenant_tz, _ = _tenant_timezone(db, conversation.tenant_id)
+    tenant_tz, tenant_tz_name = _tenant_timezone(db, conversation.tenant_id)
     now_local = tenant_now(conversation.tenant_id, db).astimezone(tenant_tz)
+
+    loc_obj = None
+    if conversation.provider_id is not None:
+        loc_obj = (
+            db.query(Location)
+            .join(LocationProvider, LocationProvider.location_id == Location.id)
+            .filter(
+                Location.tenant_id == conversation.tenant_id,
+                Location.active.is_(True),
+                LocationProvider.provider_id == conversation.provider_id,
+                LocationProvider.tenant_id == conversation.tenant_id,
+            )
+            .order_by(Location.id.asc())
+            .first()
+        )
+    if loc_obj is None:
+        loc_obj = (
+            db.query(Location)
+            .filter(
+                Location.tenant_id == conversation.tenant_id,
+                Location.active.is_(True),
+            )
+            .order_by(Location.id.asc())
+            .first()
+        )
+    location_info = (
+        LocationInfo(
+            id=loc_obj.id,
+            name=loc_obj.name,
+            address=loc_obj.address,
+            timezone=(loc_obj.timezone or tenant_tz_name or "UTC"),
+        )
+        if loc_obj is not None
+        else None
+    )
 
     context = RuntimeContext(
         tenant_id=conversation.tenant_id,
@@ -1051,6 +1087,7 @@ def run_assistant_runtime_sms_turn(
             id=conversation.client_id,
             phone=conversation.customer_address,
         ),
+        location=location_info,
     )
     context.set_flag("turn_ref", turn_ref)
     if mode == "autopilot":
@@ -1112,6 +1149,7 @@ def run_assistant_runtime_sms_turn(
         db=db,
         runtime_context=context,
         user_message=formatted_user_message,
+        retrieval_query=message_body,
         is_simulation=False,
         allow_booking_mutations=True,
         conversation_state=conversation_state,

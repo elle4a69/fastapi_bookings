@@ -229,28 +229,40 @@ def _resolve_channel(context: RuntimeContext, db: Optional[Session]) -> str:
     return context.channel_type or "sms"
 
 
-def _get_context_datetime(context: RuntimeContext) -> datetime:
-    tz_str = "UTC"
-    if context.location and context.location.timezone:
-        tz_str = context.location.timezone
+def _get_context_datetime(context: RuntimeContext, db: Optional[Session] = None) -> datetime:
+    tz_str: Optional[str] = None
+    if db is not None and getattr(context, "tenant_id", None):
+        from ...models.tenant import Tenant
+
+        tenant = db.query(Tenant).filter(Tenant.id == context.tenant_id).first()
+        if tenant is not None and getattr(tenant, "timezone", None):
+            cleaned_tz = str(tenant.timezone).strip()
+            if cleaned_tz:
+                tz_str = cleaned_tz
+    if not tz_str and context.location and getattr(context.location, "timezone", None):
+        cleaned_loc_tz = str(context.location.timezone).strip()
+        if cleaned_loc_tz:
+            tz_str = cleaned_loc_tz
+    if not tz_str:
+        tz_str = "UTC"
     try:
         tz = ZoneInfo(tz_str)
     except Exception:
         tz = timezone.utc
     from ...core.clock import tenant_now
 
-    return tenant_now(getattr(context, "tenant_id", None)).astimezone(tz)
+    return tenant_now(getattr(context, "tenant_id", None), db).astimezone(tz)
 
 
 def _resolve_current_date(context: RuntimeContext, db: Optional[Session]) -> str:
-    """Resolve current date formatted for the location timezone."""
-    now_dt = _get_context_datetime(context)
+    """Resolve current date formatted for the tenant/location timezone."""
+    now_dt = _get_context_datetime(context, db)
     return now_dt.strftime("%A, %B %d, %Y")
 
 
 def _resolve_current_time(context: RuntimeContext, db: Optional[Session]) -> str:
-    """Resolve current time formatted for the location timezone."""
-    now_dt = _get_context_datetime(context)
+    """Resolve current time formatted for the tenant/location timezone."""
+    now_dt = _get_context_datetime(context, db)
     return now_dt.strftime("%I:%M %p %Z").strip()
 
 
@@ -335,20 +347,7 @@ def _resolve_cancellation_window(context: RuntimeContext, db: Optional[Session])
 
 
 def _get_tenant_datetime(context: RuntimeContext, db: Optional[Session]) -> datetime:
-    if context.location and context.location.timezone:
-        return _get_context_datetime(context)
-    if db is not None and context.tenant_id:
-        from ...models.tenant import Tenant
-
-        from ...core.clock import tenant_now
-
-        tenant = db.query(Tenant).filter(Tenant.id == context.tenant_id).first()
-        tz_str = (getattr(tenant, "timezone", None) or "UTC").strip() or "UTC"
-        try:
-            return tenant_now(context.tenant_id, db).astimezone(ZoneInfo(tz_str))
-        except Exception:
-            pass
-    return _get_context_datetime(context)
+    return _get_context_datetime(context, db)
 
 
 def _resolve_information_url(context: RuntimeContext, db: Optional[Session]) -> str:
@@ -457,6 +456,22 @@ def _resolve_booking_arrival_notes(context: RuntimeContext, db: Optional[Session
     if parking:
         return parking
     return (op_settings.arrival_welcome_message or "").strip()
+
+
+def _resolve_arrival_address(context: RuntimeContext, db: Optional[Session]) -> str:
+    """Resolve tenant arrival street address from TenantOperationalSettings."""
+    if db is None:
+        return ""
+    from ...models.operational_settings import TenantOperationalSettings
+
+    op_settings = (
+        db.query(TenantOperationalSettings)
+        .filter(TenantOperationalSettings.tenant_id == context.tenant_id)
+        .first()
+    )
+    if op_settings is None:
+        return ""
+    return (op_settings.arrival_address or "").strip()
 
 
 def create_default_variable_registry() -> VariableRegistry:
@@ -622,6 +637,15 @@ def create_default_variable_registry() -> VariableRegistry:
             scope="tenant",
             resolver_func=_resolve_booking_arrival_notes,
             description="Arrival parking instructions or welcome message.",
+        )
+    )
+    reg.register(
+        VariableDefinition(
+            name="arrival_address",
+            source="database",
+            scope="tenant",
+            resolver_func=_resolve_arrival_address,
+            description="Tenant arrival street address.",
         )
     )
     return reg

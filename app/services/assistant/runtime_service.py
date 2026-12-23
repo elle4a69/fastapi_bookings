@@ -51,6 +51,7 @@ TOOL_SERVER_BOUND_KEYS: Dict[str, List[str]] = {
     "check_exact_time": ["tenant_id", "provider_id"],
     "signal_customer_arrival": ["tenant_id", "provider_id", "conversation_id"],
     "propose_booking": ["tenant_id", "provider_id", "conversation_id", "sms_account_id"],
+    "send_ai_photos": ["tenant_id", "provider_id", "conversation_id", "sms_account_id"],
 }
 
 _AUDIT_REDACTED_KEYS = frozenset(
@@ -212,6 +213,7 @@ class AssistantRuntimeService:
         is_simulation: bool = False,
         allow_booking_mutations: bool = False,
         conversation_state: Optional[Dict[str, Any]] = None,
+        retrieval_query: Optional[str] = None,
         **kwargs: Any,
     ) -> RuntimeTurnResult:
         """Execute a single assistant turn with multi-turn tool calling and audit tracking.
@@ -224,6 +226,8 @@ class AssistantRuntimeService:
             model: Optional model name (e.g. 'gpt-4o-mini', 'gpt-4o').
             temperature: Optional sampling temperature.
             is_simulation: True if running within simulation/sandbox mode.
+            retrieval_query: Optional unwrapped customer text used for semantic embeddings,
+                knowledge retrieval, and style-intent detection (defaults to ``user_message``).
 
         Returns:
             RuntimeTurnResult containing reply_text, executed_tools audit log,
@@ -232,6 +236,9 @@ class AssistantRuntimeService:
         settings_dict = dict(settings_data or {})
         tenant_id = runtime_context.tenant_id
         provider_id = runtime_context.provider_id
+        effective_retrieval_query = (
+            retrieval_query if retrieval_query is not None else user_message
+        )
 
         # 1. Ensure user message is appended to runtime_context turns if not already last
         if user_message:
@@ -249,13 +256,13 @@ class AssistantRuntimeService:
                     db=db,
                     tenant_id=tenant_id,
                     provider_id=provider_id,
-                    detected_intent=detect_style_intent(user_message),
+                    detected_intent=detect_style_intent(effective_retrieval_query),
                     limit=3,
                 )
             except Exception as exc:
                 logger.warning("Style example retrieval failed: %s", exc)
 
-        # 3. Retrieve curated memory via knowledge gateway (Tier 7)
+        # 3. Retrieve curated memory via knowledge gateway (Tier 7 & Tier 8)
         from ..knowledge.embeddings import (
             EmbeddingUpstreamError,
             embed_text_sync,
@@ -265,13 +272,15 @@ class AssistantRuntimeService:
         from ..knowledge.types import RetrievalQuery
 
         curated_memories: List[Any] = []
-        if db and tenant_id and user_message:
+        behavioural_rules: List[Any] = []
+        retrieved_examples: List[Any] = []
+        if db and tenant_id and effective_retrieval_query:
             bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
             is_postgres = bind is not None and getattr(bind.dialect, "name", "") == "postgresql"
             query_embedding: Optional[List[float]] = None
             if is_postgres and is_embeddings_configured():
                 try:
-                    query_embedding = embed_text_sync(user_message)
+                    query_embedding = embed_text_sync(effective_retrieval_query)
                 except EmbeddingUpstreamError as exc:
                     raise AssistantRuntimeUpstreamError(
                         f"Semantic query embedding failed: {exc}"
@@ -282,13 +291,18 @@ class AssistantRuntimeService:
                     RetrievalQuery(
                         tenant_id=tenant_id,
                         provider_id=provider_id,
-                        query=user_message,
+                        query=effective_retrieval_query,
                         embedding=query_embedding,
                     ),
                     db=db,
                 )
-                if retrieval_res and getattr(retrieval_res, "facts", None):
-                    curated_memories.extend(retrieval_res.facts)
+                if retrieval_res:
+                    if getattr(retrieval_res, "facts", None):
+                        curated_memories.extend(retrieval_res.facts)
+                    if getattr(retrieval_res, "behavioural_rules", None):
+                        behavioural_rules.extend(retrieval_res.behavioural_rules)
+                    if getattr(retrieval_res, "examples", None):
+                        retrieved_examples.extend(retrieval_res.examples)
             except Exception as exc:
                 logger.warning("Knowledge gateway retrieval in runtime service failed: %s", exc)
 
@@ -333,6 +347,46 @@ class AssistantRuntimeService:
         role_description = settings_dict.get("role_description")
         agent_name = settings_dict.get("agent_name") or "Tori"
 
+        # Active SmsPromptProfile takes precedence over SmsBootcampSettings.system_prompt_template
+        if not provider_overlay and db and tenant_id:
+            raw_account_id = getattr(runtime_context, "channel_account_id", None)
+            sms_account_id: Optional[int] = None
+            if isinstance(raw_account_id, int):
+                sms_account_id = raw_account_id
+            elif isinstance(raw_account_id, str) and raw_account_id.strip().isdigit():
+                sms_account_id = int(raw_account_id.strip())
+
+            def _lookup_prompt_profile(
+                *,
+                prov_id: Optional[int],
+                acct_id: Optional[int],
+            ) -> Optional[SmsPromptProfile]:
+                q = db.query(SmsPromptProfile).filter(
+                    SmsPromptProfile.tenant_id == tenant_id,
+                    SmsPromptProfile.is_active.is_(True),
+                )
+                if prov_id is not None:
+                    q = q.filter(SmsPromptProfile.provider_id == prov_id)
+                else:
+                    q = q.filter(SmsPromptProfile.provider_id.is_(None))
+                if acct_id is not None:
+                    q = q.filter(SmsPromptProfile.sms_account_id == acct_id)
+                else:
+                    q = q.filter(SmsPromptProfile.sms_account_id.is_(None))
+                return q.order_by(SmsPromptProfile.updated_at.desc(), SmsPromptProfile.id.desc()).first()
+
+            prompt_prof = None
+            if sms_account_id is not None:
+                prompt_prof = _lookup_prompt_profile(prov_id=provider_id, acct_id=sms_account_id)
+                if not prompt_prof and provider_id is not None:
+                    prompt_prof = _lookup_prompt_profile(prov_id=None, acct_id=sms_account_id)
+            if not prompt_prof:
+                prompt_prof = _lookup_prompt_profile(prov_id=provider_id, acct_id=None)
+            if not prompt_prof and provider_id is not None:
+                prompt_prof = _lookup_prompt_profile(prov_id=None, acct_id=None)
+            if prompt_prof and prompt_prof.system_prompt:
+                provider_overlay = prompt_prof.system_prompt
+
         if bootcamp_settings:
             if not provider_overlay:
                 provider_overlay = bootcamp_settings.system_prompt_template
@@ -349,29 +403,6 @@ class AssistantRuntimeService:
             if not model:
                 model = getattr(bootcamp_settings, "model", None)
 
-        if not provider_overlay and db and tenant_id:
-            prompt_prof = (
-                db.query(SmsPromptProfile)
-                .filter(
-                    SmsPromptProfile.tenant_id == tenant_id,
-                    SmsPromptProfile.provider_id == provider_id,
-                    SmsPromptProfile.is_active.is_(True),
-                )
-                .first()
-            )
-            if not prompt_prof and provider_id is not None:
-                prompt_prof = (
-                    db.query(SmsPromptProfile)
-                    .filter(
-                        SmsPromptProfile.tenant_id == tenant_id,
-                        SmsPromptProfile.provider_id.is_(None),
-                        SmsPromptProfile.is_active.is_(True),
-                    )
-                    .first()
-                )
-            if prompt_prof and prompt_prof.system_prompt:
-                provider_overlay = prompt_prof.system_prompt
-
         provider_overlay = _render_runtime_template(
             provider_overlay,
             tenant_name=tenant_obj.name if tenant_obj else "Booking Services",
@@ -384,8 +415,17 @@ class AssistantRuntimeService:
             provider_overlay = "\n\n".join(part for part in (provider_overlay, role_block) if part)
 
         if db and tenant_id:
-            from ..sms.bootcamp_service import format_structured_operational_data
+            from datetime import timedelta
+            from zoneinfo import ZoneInfo
+            from sqlalchemy import or_
+            from ...core.clock import tenant_now
+            from ...models.addon import AddOn
+            from ...models.operational_settings import AiPhotoAsset
+            from ...models.schedule import ProviderSpecialDay, ProviderWorkDay
             from ...models.service_provider import ServiceProvider
+            from ..sms.bootcamp_service import format_structured_operational_data
+            from ..sms.operational_settings_service import get_min_booking_notice_minutes
+
             if provider_id:
                 services = (
                     db.query(Service)
@@ -393,25 +433,124 @@ class AssistantRuntimeService:
                     .filter(
                         Service.tenant_id == tenant_id,
                         Service.active.is_(True),
+                        Service.deleted_at.is_(None),
                         ServiceProvider.provider_id == provider_id,
                         ServiceProvider.tenant_id == tenant_id,
                     )
+                    .order_by(Service.id.asc())
                     .all()
                 )
             else:
                 services = (
                     db.query(Service)
-                    .filter(Service.tenant_id == tenant_id, Service.active.is_(True))
+                    .filter(
+                        Service.tenant_id == tenant_id,
+                        Service.active.is_(True),
+                        Service.deleted_at.is_(None),
+                    )
+                    .order_by(Service.id.asc())
                     .all()
                 )
-            if (services or provider_obj) and ("Services Offered:" not in (provider_overlay or "")):
-                structured_info = format_structured_operational_data(
-                    provider_obj,
-                    services,
-                    [location_obj] if location_obj else None,
+
+            add_ons = (
+                db.query(AddOn)
+                .filter(AddOn.tenant_id == tenant_id, AddOn.active.is_(True))
+                .order_by(AddOn.id.asc())
+                .all()
+            )
+
+            work_days: List[ProviderWorkDay] = []
+            if provider_id is not None:
+                work_days = (
+                    db.query(ProviderWorkDay)
+                    .filter(
+                        ProviderWorkDay.tenant_id == tenant_id,
+                        ProviderWorkDay.provider_id == provider_id,
+                    )
+                    .order_by(ProviderWorkDay.weekday.asc(), ProviderWorkDay.start_time.asc())
+                    .all()
                 )
-                if structured_info:
-                    provider_overlay = "\n\n".join(part for part in (provider_overlay, structured_info) if part)
+            if not work_days:
+                work_days = (
+                    db.query(ProviderWorkDay)
+                    .filter(
+                        ProviderWorkDay.tenant_id == tenant_id,
+                        ProviderWorkDay.provider_id.is_(None),
+                    )
+                    .order_by(ProviderWorkDay.weekday.asc(), ProviderWorkDay.start_time.asc())
+                    .all()
+                )
+
+            tz_name = (
+                (getattr(tenant_obj, "timezone", None) or "").strip()
+                or (
+                    getattr(runtime_context.location, "timezone", None)
+                    if runtime_context.location
+                    else ""
+                )
+                or "UTC"
+            )
+            try:
+                local_tz = ZoneInfo(tz_name)
+            except Exception:
+                local_tz = timezone.utc
+            today_local = tenant_now(tenant_id, db).astimezone(local_tz).date()
+            horizon_end = today_local + timedelta(days=14)
+            special_days_q = db.query(ProviderSpecialDay).filter(
+                ProviderSpecialDay.tenant_id == tenant_id,
+                ProviderSpecialDay.date >= today_local,
+                ProviderSpecialDay.date <= horizon_end,
+            )
+            if provider_id is not None:
+                special_days_q = special_days_q.filter(
+                    or_(
+                        ProviderSpecialDay.provider_id == provider_id,
+                        ProviderSpecialDay.provider_id.is_(None),
+                    )
+                )
+            else:
+                special_days_q = special_days_q.filter(ProviderSpecialDay.provider_id.is_(None))
+            special_days = special_days_q.order_by(
+                ProviderSpecialDay.date.asc(), ProviderSpecialDay.id.asc()
+            ).all()
+
+            min_booking_notice_minutes = get_min_booking_notice_minutes(db, tenant_id)
+
+            structured_info = format_structured_operational_data(
+                provider_obj,
+                services,
+                [location_obj] if location_obj else None,
+                add_ons=add_ons,
+                work_days=work_days,
+                special_days=special_days,
+                min_booking_notice_minutes=min_booking_notice_minutes,
+            )
+            if structured_info:
+                provider_overlay = "\n\n".join(
+                    part for part in (provider_overlay, structured_info) if part
+                )
+
+            approved_photos_q = db.query(AiPhotoAsset).filter(
+                AiPhotoAsset.tenant_id == tenant_id,
+                AiPhotoAsset.ok_to_share.is_(True),
+            )
+            if provider_id is not None:
+                approved_photos_q = approved_photos_q.filter(
+                    or_(
+                        AiPhotoAsset.provider_id == provider_id,
+                        AiPhotoAsset.provider_id.is_(None),
+                    )
+                )
+            approved_photos = approved_photos_q.order_by(AiPhotoAsset.id.asc()).all()
+            if approved_photos:
+                photo_lines = ["Approved Photos Available for `send_ai_photos`:"]
+                for photo in approved_photos:
+                    label = (photo.label or "").strip() or (photo.filename or f"Photo {photo.id}")
+                    photo_lines.append(f"- id={photo.id}: {label}")
+                photos_block = "\n".join(photo_lines)
+                provider_overlay = "\n\n".join(
+                    part for part in (provider_overlay, photos_block) if part
+                )
 
         configured_model = model or settings_dict.get("model") or "gpt-4o-mini"
         effective_temp = temperature if temperature is not None else settings_dict.get("temperature", 0.7)
@@ -435,18 +574,21 @@ class AssistantRuntimeService:
                     effective_conversation_state = {}
                 effective_conversation_state["daily_agent_note"] = active_daily_note
 
+        combined_style_examples = list(style_examples) + list(retrieved_examples)
+
         assembled = assembler.assemble(
             context=runtime_context,
             tenant_policy=effective_tenant_policy,
             provider_overlay=provider_overlay,
             style_profile=style_profile,
             curated_memories=curated_memories,
-            style_examples=style_examples,
+            style_examples=combined_style_examples,
             conversation_state=effective_conversation_state,
             db=db,
             training_notes=custom_notes,
             learned_facts=learned_facts,
             style_prior=style_profile,
+            behavioural_rules=behavioural_rules,
         )
 
         # 6. Prepare Tool Definitions & Multi-Turn Loop
@@ -590,12 +732,13 @@ class AssistantRuntimeService:
                     provider_overlay=provider_overlay,
                     style_profile=style_profile,
                     curated_memories=curated_memories,
-                    style_examples=style_examples,
-                    conversation_state=conversation_state,
+                    style_examples=combined_style_examples,
+                    conversation_state=effective_conversation_state,
                     db=db,
                     training_notes=custom_notes,
                     learned_facts=learned_facts,
                     style_prior=style_profile,
+                    behavioural_rules=behavioural_rules,
                 )
 
         except AssistantRuntimeUnavailableError:

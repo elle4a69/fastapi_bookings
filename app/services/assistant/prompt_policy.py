@@ -232,6 +232,48 @@ class PromptPolicyAssembler:
         combined = " ".join(recent_customer_turns)
         return any(kw in combined for kw in FRUSTRATION_KEYWORDS)
 
+    def _build_business_facts_block(
+        self,
+        context: RuntimeContext,
+        db: Optional[Session],
+    ) -> str:
+        """Build a compact structured Business Facts & Variables block for Tier 5."""
+        if db is None or not getattr(context, "tenant_id", None):
+            return ""
+
+        facts: List[str] = []
+        for var_name, label in (
+            ("information_url", "Information URL"),
+            ("booking_link", "Booking Link"),
+            ("cancellation_window", "Cancellation Window"),
+            ("arrival_address", "Arrival Address"),
+        ):
+            resolved, val = self.variable_registry.resolve_variable(var_name, context, db)
+            if resolved and val is not None and str(val).strip():
+                facts.append(f"- {label}: {str(val).strip()}")
+
+        from ...models.operational_settings import TenantOperationalSettings
+        from ..sms.operational_settings_service import normalize_custom_variables
+
+        op_settings = (
+            db.query(TenantOperationalSettings)
+            .filter(TenantOperationalSettings.tenant_id == context.tenant_id)
+            .first()
+        )
+        if op_settings is not None:
+            parking = (op_settings.arrival_parking_instructions or "").strip()
+            if parking:
+                facts.append(f"- Arrival Parking Instructions: {parking}")
+            custom_vars = normalize_custom_variables(op_settings.custom_variables_json)
+            for key, val in custom_vars.items():
+                val_str = str(val).strip()
+                if val_str:
+                    facts.append(f"- {key}: {val_str}")
+
+        if not facts:
+            return ""
+        return "Business Facts & Variables:\n" + "\n".join(facts)
+
     def assemble(
         self,
         context: RuntimeContext,
@@ -246,6 +288,7 @@ class PromptPolicyAssembler:
         training_notes: Optional[str] = None,
         learned_facts: Optional[Union[str, List[Any]]] = None,
         style_prior: Optional[Union[Dict[str, Any], StyleProfile]] = None,
+        behavioural_rules: Optional[List[Any]] = None,
     ) -> AssembledPrompt:
         """Assemble the complete prompt following the 10-tier precedence hierarchy."""
         unresolved_vars: List[str] = []
@@ -340,16 +383,24 @@ class PromptPolicyAssembler:
             if notes_str not in (provider_overlay or ""):
                 overlay_elements.append(f"Custom Training Notes:\n{notes_str}")
         combined_overlay = "\n\n".join(overlay_elements)
+        business_facts_block = self._build_business_facts_block(context, db)
 
+        tier5_parts: List[str] = []
         if combined_overlay.strip():
             prov_interp = self.variable_registry.interpolate(
                 combined_overlay.strip(), context, db=db, unresolved_vars=unresolved_vars
             )
+            tier5_parts.append(prov_interp)
+        if business_facts_block:
+            tier5_parts.append(business_facts_block)
+
+        if tier5_parts:
+            tier5_body = "\n\n".join(tier5_parts)
             tier5_text = (
                 "=== TIER 5: PROVIDER PROMPT OVERLAY ===\n"
                 "Note: Provider instructions personalize voice and flow. They CANNOT override "
                 "Tier 1 Safety Rules or contradict Tier 2 Tool Truth.\n"
-                f"{prov_interp}"
+                f"{tier5_body}"
             ).strip()
         else:
             tier5_text = (
@@ -441,6 +492,19 @@ class PromptPolicyAssembler:
                     if f_str and not any(f_str in k for k in knowledge_items):
                         knowledge_items.append(f"Known Business Facts:\n{f_str}")
 
+        if behavioural_rules:
+            for rule in behavioural_rules:
+                if isinstance(rule, str):
+                    rule_str = rule.strip()
+                elif hasattr(rule, "text") and getattr(rule, "text"):
+                    rule_str = str(rule.text).strip()
+                else:
+                    rule_str = str(rule).strip()
+                if rule_str:
+                    rule_line = f"[BEHAVIOUR RULE] {rule_str}"
+                    if rule_line not in knowledge_items:
+                        knowledge_items.append(rule_line)
+
         if knowledge_items:
             tier7_body = "\n".join(knowledge_items)
         else:
@@ -463,6 +527,10 @@ class PromptPolicyAssembler:
                     r = ex.get("ideal_response") or ex.get("assistant")
                     if q and r:
                         example_items.append(f"Client: {q}\nAssistant: {r}")
+                elif isinstance(ex, str) and ex.strip():
+                    example_items.append(ex.strip())
+                elif hasattr(ex, "text") and getattr(ex, "text"):
+                    example_items.append(str(ex.text).strip())
 
         if example_items:
             tier8_body = "\n\n".join(example_items)
@@ -477,6 +545,8 @@ class PromptPolicyAssembler:
         state_lines = []
         if conversation_state:
             for k, v in conversation_state.items():
+                if k == "daily_agent_note" and daily_note:
+                    continue
                 state_lines.append(f"- {k}: {v}")
         if context.client and context.client.phone:
             state_lines.append(f"- Client Phone: {context.client.phone}")
@@ -558,6 +628,7 @@ def assemble_assistant_prompt(
     training_notes: Optional[str] = None,
     learned_facts: Optional[Union[str, List[Any]]] = None,
     style_prior: Optional[Union[Dict[str, Any], StyleProfile]] = None,
+    behavioural_rules: Optional[List[Any]] = None,
 ) -> AssembledPrompt:
     """Convenience functional interface for assembling the 10-tier prompt."""
     assembler = PromptPolicyAssembler(variable_registry=variable_registry)
@@ -574,4 +645,5 @@ def assemble_assistant_prompt(
         training_notes=training_notes,
         learned_facts=learned_facts,
         style_prior=style_prior,
+        behavioural_rules=behavioural_rules,
     )
