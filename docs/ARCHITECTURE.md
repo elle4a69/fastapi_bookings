@@ -6,7 +6,7 @@ This document specifies the technical architecture, domain models, concurrency g
 
 ## 1. High-Level Architectural Topology
 
-FastAPI Bookings is structured around an event-driven, multi-tenant backend built on FastAPI and SQLAlchemy, integrating transactional outbox workers, autonomous dialogue agents, and real-time frontend consumers.
+FastAPI Bookings is structured around an event-driven, multi-tenant backend built on FastAPI and SQLAlchemy, integrating transactional outbox workers, autonomous dialogue agents, and real-time frontend consumers. The backend Python dependency stack (`requirements.txt`) includes the official `openai` SDK (`openai>=1.50.0`) for LLM chat completions, tool calling, and vector embedding generation across the Native Business Assistant, SMS AI orchestrator, and knowledge curation services.
 
 ```mermaid
 graph TB
