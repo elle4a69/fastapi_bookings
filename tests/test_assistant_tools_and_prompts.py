@@ -595,3 +595,68 @@ def test_address_validation_tool():
     res_empty = address_validation_tool(context=context, query="")
     assert res_empty["valid"] is False
     assert "cannot be empty" in res_empty["error"]
+
+
+def test_execute_tool_rejects_unexpected_start_time_for_check_availability(seeded_db, caplog):
+    """Passing unexpected start_time to check_availability returns structured error with check_exact_time hint."""
+    engine = AssistantToolEngine()
+    context = RuntimeContext(tenant_id=1, provider_id=101)
+
+    with caplog.at_level("WARNING", logger="app.services.assistant.tools"):
+        result = engine.execute_tool(
+            tool_name="check_availability",
+            arguments={
+                "service_id": 301,
+                "start_time": "2026-10-01T09:00:00+10:00",
+            },
+            context=context,
+            db=seeded_db,
+        )
+
+    assert result["success"] is False
+    assert "start_time" in result["error"]
+    assert "check_exact_time" in result["error"]
+    assert "start_date" in result["error"]
+    assert "end_date" in result["error"]
+    assert set(result["required_parameters"]) == {"service_id", "start_date", "end_date"}
+    assert "start_date" in result["accepted_parameters"]
+    assert "end_date" in result["accepted_parameters"]
+    assert "context" not in result["accepted_parameters"]
+    assert "db" not in result["accepted_parameters"]
+    assert len(context.tool_executions) == 1
+    assert context.tool_executions[0].success is False
+    assert context.tool_executions[0].tool_name == "check_availability"
+    assert any(
+        "Invalid arguments for tool check_availability" in r.getMessage() and r.exc_info is None
+        for r in caplog.records
+    )
+
+
+def test_execute_tool_rejects_missing_required_parameters(seeded_db):
+    """Missing required parameters return structured error with required_parameters without TypeError."""
+    engine = AssistantToolEngine()
+    context = RuntimeContext(tenant_id=1, provider_id=101)
+
+    result = engine.execute_tool(
+        tool_name="quote_travel",
+        arguments={"origin_location_id": 201},
+        context=context,
+        db=seeded_db,
+    )
+
+    assert result["success"] is False
+    assert "destination_address" in result["error"]
+    assert result["required_parameters"] == ["origin_location_id", "destination_address"]
+    assert result["accepted_parameters"] == ["origin_location_id", "destination_address"]
+    assert len(context.tool_executions) == 1
+    assert context.tool_executions[0].success is False
+
+
+def test_check_availability_tool_schema_mentions_check_exact_time():
+    """Verify check_availability OpenAI schema guides models to use check_exact_time for a specific start_time."""
+    defs = get_assistant_tool_definitions(allow_booking_mutations=False)
+    check_avail = next(d for d in defs if d["function"]["name"] == "check_availability")
+    desc = check_avail["function"]["description"]
+    assert "start_date" in desc
+    assert "end_date" in desc
+    assert "check_exact_time" in desc

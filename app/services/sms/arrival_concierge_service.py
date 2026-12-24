@@ -44,7 +44,14 @@ def _resolve_openai_api_key() -> str:
 
 def _resolve_concierge_model() -> str:
     configured = (settings.BUSINESS_ASSISTANT_TEXT_MODEL or "").strip()
-    return configured or DEFAULT_CONCIERGE_MODEL
+    if not configured:
+        return DEFAULT_CONCIERGE_MODEL
+    from ..business_assistant.runtime import BusinessAssistantTextRuntime
+
+    return (
+        BusinessAssistantTextRuntime._resolve_chat_model(configured)
+        or DEFAULT_CONCIERGE_MODEL
+    )
 
 
 def _build_concierge_system_prompt(db: Session, scoped: ScopedArrival) -> str:
@@ -145,12 +152,15 @@ async def generate_concierge_reply(
     system_prompt = _build_concierge_system_prompt(db, scoped)
     messages = _build_message_history(db, scoped, system_prompt, customer_message)
 
-    request_body = {
+    request_body: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_tokens": 180,
-        "temperature": 0.4,
     }
+    if model.lower().startswith(("gpt-5", "o1", "o3", "o4")):
+        request_body["max_completion_tokens"] = 180
+    else:
+        request_body["max_tokens"] = 180
+        request_body["temperature"] = 0.4
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -166,11 +176,21 @@ async def generate_concierge_reply(
             response.raise_for_status()
             data = response.json()
     except Exception as exc:
-        logger.warning(
-            "arrival_concierge_provider_error arrival_session_id=%s error_type=%s",
-            scoped.session.id,
-            type(exc).__name__,
-        )
+        if isinstance(exc, httpx.HTTPStatusError):
+            logger.warning(
+                "arrival_concierge_provider_error arrival_session_id=%s model=%s status_code=%s error_type=%s",
+                scoped.session.id,
+                model,
+                exc.response.status_code,
+                type(exc).__name__,
+            )
+        else:
+            logger.warning(
+                "arrival_concierge_provider_error arrival_session_id=%s model=%s error_type=%s",
+                scoped.session.id,
+                model,
+                type(exc).__name__,
+            )
         raise ConciergeUnavailableError(
             "Waiting concierge model request failed."
         ) from exc

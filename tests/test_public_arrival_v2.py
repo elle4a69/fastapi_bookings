@@ -478,3 +478,159 @@ def test_public_message_max_length_enforced(client, arrival_v2_data):
         json={"body": "x" * 2001},
     )
     assert resp.status_code == 422
+
+
+def test_concierge_and_workflow_model_resolution_normalizes_live_aliases(monkeypatch):
+    from app.services.booking import appointment_workflow_service
+
+    monkeypatch.setattr(
+        arrival_concierge_service.settings,
+        "BUSINESS_ASSISTANT_TEXT_MODEL",
+        "gpt-6.1-terra",
+    )
+    monkeypatch.setattr(
+        appointment_workflow_service.settings,
+        "BUSINESS_ASSISTANT_TEXT_MODEL",
+        "gpt-6.1-terra",
+    )
+    assert arrival_concierge_service._resolve_concierge_model() == "gpt-4o"
+    assert appointment_workflow_service._resolve_workflow_model() == "gpt-4o"
+
+    monkeypatch.setattr(
+        arrival_concierge_service.settings,
+        "BUSINESS_ASSISTANT_TEXT_MODEL",
+        "",
+    )
+    monkeypatch.setattr(
+        appointment_workflow_service.settings,
+        "BUSINESS_ASSISTANT_TEXT_MODEL",
+        "",
+    )
+    assert (
+        arrival_concierge_service._resolve_concierge_model()
+        == arrival_concierge_service.DEFAULT_CONCIERGE_MODEL
+    )
+    assert (
+        appointment_workflow_service._resolve_workflow_model()
+        == appointment_workflow_service.DEFAULT_WORKFLOW_MODEL
+    )
+
+
+def test_concierge_http_status_error_logs_model_and_status_without_pii_and_fails_closed(
+    db_session, arrival_v2_data, monkeypatch, caplog
+):
+    from app.services.sms.arrival_service import ScopedArrival
+
+    inv = arrival_v2_data["invitation_a"]
+    account_a = db_session.get(
+        SmsAccount, arrival_v2_data["conversation_a"].sms_account_id
+    )
+    scoped = ScopedArrival(
+        session=inv.session,
+        booking=arrival_v2_data["booking_a"],
+        conversation=arrival_v2_data["conversation_a"],
+        account=account_a,
+    )
+    monkeypatch.setattr(
+        arrival_concierge_service.settings,
+        "OPENAI_API_KEY",
+        "sk-synthetic-concierge-test-key",
+    )
+    monkeypatch.setattr(
+        arrival_concierge_service.settings,
+        "BUSINESS_ASSISTANT_TEXT_MODEL",
+        "gpt-6.1-terra",
+    )
+
+    secret_body_marker = "SECRET_RESPONSE_BODY_SHOULD_NOT_BE_LOGGED"
+    captured_payloads = []
+
+    async def _error_post(self, url, *, json=None, headers=None, **kwargs):
+        captured_payloads.append(json)
+        req = httpx.Request("POST", url)
+        resp = httpx.Response(404, request=req, text=secret_body_marker)
+        raise httpx.HTTPStatusError("Not Found", request=req, response=resp)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _error_post)
+
+    with caplog.at_level("WARNING", logger=arrival_concierge_service.__name__):
+        with pytest.raises(arrival_concierge_service.ConciergeUnavailableError):
+            asyncio.run(
+                arrival_concierge_service.generate_concierge_reply(
+                    db_session,
+                    scoped=scoped,
+                    customer_message="SYNTHETIC_CUSTOMER_PII_MESSAGE",
+                )
+            )
+
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["model"] == "gpt-4o"
+    assert captured_payloads[0]["max_tokens"] == 180
+    assert captured_payloads[0]["temperature"] == 0.4
+
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "arrival_concierge_provider_error" in log_text
+    assert "model=gpt-4o" in log_text
+    assert "status_code=404" in log_text
+    assert secret_body_marker not in log_text
+    assert "SYNTHETIC_CUSTOMER_PII_MESSAGE" not in log_text
+    assert "sk-synthetic-concierge-test-key" not in log_text
+
+
+def test_concierge_reasoning_model_uses_max_completion_tokens_and_omits_temperature(
+    db_session, arrival_v2_data, monkeypatch
+):
+    from app.services.sms.arrival_service import ScopedArrival
+
+    inv = arrival_v2_data["invitation_a"]
+    account_a = db_session.get(
+        SmsAccount, arrival_v2_data["conversation_a"].sms_account_id
+    )
+    scoped = ScopedArrival(
+        session=inv.session,
+        booking=arrival_v2_data["booking_a"],
+        conversation=arrival_v2_data["conversation_a"],
+        account=account_a,
+    )
+    monkeypatch.setattr(
+        arrival_concierge_service.settings,
+        "OPENAI_API_KEY",
+        "sk-synthetic-concierge-test-key",
+    )
+    monkeypatch.setattr(
+        arrival_concierge_service.settings,
+        "BUSINESS_ASSISTANT_TEXT_MODEL",
+        "gpt-5-mini",
+    )
+
+    captured_payloads = []
+
+    class _OkResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "model": "gpt-5-mini",
+                "choices": [{"message": {"content": "I got your message and will reply shortly."}}],
+            }
+
+    async def _ok_post(self, url, *, json=None, headers=None, **kwargs):
+        captured_payloads.append(json)
+        return _OkResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _ok_post)
+
+    reply, meta = asyncio.run(
+        arrival_concierge_service.generate_concierge_reply(
+            db_session,
+            scoped=scoped,
+            customer_message="Arrived outside",
+        )
+    )
+    assert "reply shortly" in reply
+    assert meta["model"] == "gpt-5-mini"
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["max_completion_tokens"] == 180
+    assert "max_tokens" not in captured_payloads[0]
+    assert "temperature" not in captured_payloads[0]

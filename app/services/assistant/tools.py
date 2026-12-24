@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta, timezone
+import inspect
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1340,8 +1341,73 @@ class AssistantToolEngine:
             )
             context.set_flag("attempted_scoping_override", True)
 
-        # 3. Dispatch to handler with authoritative context and db session
+        # 3. Validate arguments against handler signature (excluding server-injected context/db)
         handler = self._handlers[tool_name]
+        sig = inspect.signature(handler)
+        server_injected = {"context", "db"}
+        has_var_keyword = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+        accepted_params = [
+            name
+            for name, param in sig.parameters.items()
+            if name not in server_injected
+            and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        required_params = [
+            name
+            for name, param in sig.parameters.items()
+            if name not in server_injected
+            and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and param.default is inspect.Parameter.empty
+        ]
+        accepted_set = set(accepted_params)
+        unexpected_args = sorted(
+            k
+            for k in clean_args.keys()
+            if k in server_injected or (not has_var_keyword and k not in accepted_set)
+        )
+        missing_args = [name for name in required_params if name not in clean_args]
+
+        if unexpected_args or missing_args:
+            parts: List[str] = []
+            if unexpected_args:
+                parts.append(
+                    f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_args)}."
+                )
+            if missing_args:
+                parts.append(
+                    f"Missing required argument(s) for '{tool_name}': {', '.join(missing_args)}."
+                )
+            if tool_name == "check_availability" and "start_time" in unexpected_args:
+                parts.append(
+                    "Pass start_date and end_date (YYYY-MM-DD) to check_availability, "
+                    "or call check_exact_time to check a specific start_time."
+                )
+            err_msg = " ".join(parts)
+            logger.warning(
+                "Invalid arguments for tool %s: unexpected=%s missing=%s",
+                tool_name,
+                unexpected_args,
+                missing_args,
+            )
+            error_result: Dict[str, Any] = {
+                "success": False,
+                "error": err_msg,
+                "accepted_parameters": accepted_params,
+                "required_parameters": required_params,
+            }
+            context.add_tool_execution(
+                tool_name=tool_name,
+                arguments=clean_args,
+                result=error_result,
+                success=False,
+                error=err_msg,
+            )
+            return error_result
+
+        # 4. Dispatch to handler with authoritative context and db session
         try:
             result = handler(context=context, db=db, **clean_args)
             success = result.get("success", True) if isinstance(result, dict) else True
@@ -1377,7 +1443,7 @@ ASSISTANT_TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "check_availability",
-            "description": "Check real-time appointment availability slots for a service between start_date and end_date.",
+            "description": "Check real-time appointment availability slots for a service between start_date and end_date. Pass start_date and end_date (YYYY-MM-DD); for a specific start_time, use check_exact_time.",
             "parameters": {
                 "type": "object",
                 "properties": {

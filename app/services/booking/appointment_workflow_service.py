@@ -203,7 +203,14 @@ def _resolve_openai_api_key() -> str:
 
 def _resolve_workflow_model() -> str:
     configured = (getattr(settings, "BUSINESS_ASSISTANT_TEXT_MODEL", None) or "").strip()
-    return configured or DEFAULT_WORKFLOW_MODEL
+    if not configured:
+        return DEFAULT_WORKFLOW_MODEL
+    from ..business_assistant.runtime import BusinessAssistantTextRuntime
+
+    return (
+        BusinessAssistantTextRuntime._resolve_chat_model(configured)
+        or DEFAULT_WORKFLOW_MODEL
+    )
 
 
 async def _call_openai_chat(
@@ -220,9 +227,12 @@ async def _call_openai_chat(
     body: Dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
     }
+    if model.lower().startswith(("gpt-5", "o1", "o3", "o4")):
+        body["max_completion_tokens"] = max_tokens
+    else:
+        body["temperature"] = temperature
+        body["max_tokens"] = max_tokens
     if response_format is not None:
         body["response_format"] = response_format
 
@@ -239,7 +249,19 @@ async def _call_openai_chat(
             resp.raise_for_status()
             data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.error("Appointment workflow OpenAI request failed: %s", type(exc).__name__)
+        if isinstance(exc, httpx.HTTPStatusError):
+            logger.error(
+                "Appointment workflow OpenAI request failed: model=%s status_code=%s error_type=%s",
+                model,
+                exc.response.status_code,
+                type(exc).__name__,
+            )
+        else:
+            logger.error(
+                "Appointment workflow OpenAI request failed: model=%s error_type=%s",
+                model,
+                type(exc).__name__,
+            )
         raise AppointmentWorkflowAIError(
             f"OpenAI request failed ({type(exc).__name__})."
         ) from None
