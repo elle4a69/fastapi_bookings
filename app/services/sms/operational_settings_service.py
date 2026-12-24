@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...core.config import settings
+from ...core.state_machine import BookingStatus
 from ...models.booking import Booking
 from ...models.bulk_sms import SmsOptOut
 from ...models.operational_settings import AiPhotoAsset, TenantOperationalSettings
@@ -1072,7 +1073,7 @@ CUSTOM_VARIABLE_MAX_COUNT = 50
 CUSTOM_VARIABLE_MAX_VALUE_LEN = 500
 CUSTOM_QA_MAX_RULES = 50
 QUIET_RULE_BYPASS_CATEGORIES = frozenset({"booking_end_warning", "manual_user_alarm"})
-_INACTIVE_BOOKING_STATUSES = frozenset({"cancelled", "canceled", "rejected", "no_show"})
+_INACTIVE_BOOKING_STATUSES = (BookingStatus.CANCELLED, BookingStatus.NO_SHOW)
 
 
 def _ensure_utc(dt: datetime) -> datetime:

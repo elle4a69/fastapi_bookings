@@ -103,10 +103,7 @@ def check_availability_tool(
         .first()
     )
     if not service:
-        return {
-            "error": f"Service id {service_id} not found or unauthorized for tenant {context.tenant_id}.",
-            "success": False,
-        }
+        return _service_not_found_payload(db, context.tenant_id, service_id)
 
     # 2. Authoritative Provider Selection
     provider_id = context.provider_id
@@ -486,18 +483,53 @@ def _resolve_tenant_tz(db: Session, tenant_id: int) -> Tuple[ZoneInfo, str]:
         return ZoneInfo("Australia/Sydney"), "Australia/Sydney"
 
 
+def _list_tenant_active_services(db: Session, tenant_id: int) -> List[Dict[str, Any]]:
+    from ...models.service import Service
+
+    rows = (
+        db.query(Service)
+        .filter(
+            Service.tenant_id == tenant_id,
+            Service.active.is_(True),
+            Service.deleted_at.is_(None),
+        )
+        .order_by(Service.id.asc())
+        .all()
+    )
+    return [{"service_id": s.id, "name": s.name} for s in rows]
+
+
+def _service_not_found_payload(
+    db: Session,
+    tenant_id: int,
+    service_id: Any,
+) -> Dict[str, Any]:
+    hint = "Use one of these valid service_ids or call list_booking_services()."
+    return {
+        "error": f"Service id {service_id} not found or unauthorized for tenant {tenant_id}.",
+        "available_services": _list_tenant_active_services(db, tenant_id),
+        "hint": hint,
+        "success": False,
+    }
+
+
 def _resolve_scoped_service_and_provider(
     db: Session,
     context: RuntimeContext,
     service_id: Union[int, str],
-) -> Tuple[Optional[Any], Optional[Any], Optional[str]]:
+) -> Tuple[Optional[Any], Optional[Any], Optional[Union[str, Dict[str, Any]]]]:
     from ...models.provider import Provider
     from ...models.service import Service
 
     try:
         sid = int(str(service_id).strip())
     except (TypeError, ValueError):
-        return None, None, f"Invalid service_id: {service_id}"
+        return None, None, {
+            "error": f"Invalid service_id: {service_id}",
+            "available_services": _list_tenant_active_services(db, context.tenant_id),
+            "hint": "Use one of these valid service_ids or call list_booking_services().",
+            "success": False,
+        }
 
     service = (
         db.query(Service)
@@ -510,7 +542,7 @@ def _resolve_scoped_service_and_provider(
         .first()
     )
     if not service:
-        return None, None, f"Service id {sid} not found or unauthorized for tenant {context.tenant_id}."
+        return None, None, _service_not_found_payload(db, context.tenant_id, sid)
 
     provider_id = context.provider_id
     if provider_id is not None:
@@ -703,6 +735,8 @@ def get_times_today_tool(
         return {"error": "Database session required for availability checking.", "success": False}
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
+        if isinstance(err, dict):
+            return err
         return {"error": err or "Service or provider unavailable.", "success": False}
     from ...core.clock import tenant_now
 
@@ -736,6 +770,8 @@ def get_times_tomorrow_tool(
         return {"error": "Database session required for availability checking.", "success": False}
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
+        if isinstance(err, dict):
+            return err
         return {"error": err or "Service or provider unavailable.", "success": False}
     from ...core.clock import tenant_now
 
@@ -768,6 +804,8 @@ def get_next_available_tool(
         return {"error": "Database session required for availability checking.", "success": False}
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
+        if isinstance(err, dict):
+            return err
         return {"error": err or "Service or provider unavailable.", "success": False}
     from ...core.clock import tenant_now
 
@@ -818,6 +856,8 @@ def check_exact_time_tool(
         return {"error": "Database session required for availability checking.", "success": False}
     service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
     if err or not service or not prov:
+        if isinstance(err, dict):
+            return err
         return {"error": err or "Service or provider unavailable.", "success": False}
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
 
@@ -1548,7 +1588,10 @@ ASSISTANT_TOOL_DEFINITIONS = [
                     },
                     "start_time": {
                         "type": "string",
-                        "description": "Requested start time in ISO-8601 format.",
+                        "description": (
+                            "Requested start time. Use 24-hour ISO-8601 time with timezone offset "
+                            "(e.g., 1:30 PM = 13:30:00+11:00, 11:20 PM = 23:20:00+11:00 — never 01:30 for 1:30 PM)."
+                        ),
                     },
                     "service_mode": {
                         "type": "string",
@@ -1602,8 +1645,8 @@ PROPOSE_BOOKING_TOOL_DEFINITION: Dict[str, Any] = {
                 "start_time": {
                     "type": "string",
                     "description": (
-                        "Proposed appointment start time in ISO-8601 format "
-                        "(e.g. '2026-12-15T14:00:00' in business local time or with timezone offset)."
+                        "Proposed appointment start time. Use 24-hour ISO-8601 time with timezone offset "
+                        "(e.g., 1:30 PM = 13:30:00+11:00, 11:20 PM = 23:20:00+11:00 — never 01:30 for 1:30 PM)."
                     ),
                 },
                 "service_mode": {

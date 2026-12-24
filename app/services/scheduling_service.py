@@ -309,6 +309,7 @@ def compute_availability(
                         working_end = min(working_end, l_end)
 
             # Step 4: Clamp the identified working window to the search window [start_time, end_time]
+            grid_anchor = working_start
             working_start = max(working_start, start_time)
             working_end = min(working_end, end_time)
 
@@ -426,10 +427,16 @@ def compute_availability(
                     if slot_start >= working_start and slot_start + duration <= working_end:
                         candidate_starts.append(slot_start)
             else:
+                slot_interval = timedelta(minutes=15)
                 current_slot = working_start
+                if working_start > grid_anchor:
+                    offset = working_start - grid_anchor
+                    rem = offset % slot_interval
+                    if rem:
+                        current_slot = working_start + (slot_interval - rem)
                 while current_slot + duration <= working_end:
                     candidate_starts.append(current_slot)
-                    current_slot += timedelta(minutes=15)
+                    current_slot += slot_interval
 
             if active_slot_intervals:
                 candidate_starts = [

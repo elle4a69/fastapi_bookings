@@ -405,6 +405,9 @@ def format_structured_operational_data(
     if services:
         lines.append("Available Services & Pricing:")
         for s in services:
+            s_id = getattr(s, "id", None)
+            if s_id is None and isinstance(s, dict):
+                s_id = s.get("id")
             s_name = getattr(s, "name", None) or (s.get("name") if isinstance(s, dict) else "Service")
             s_dur = getattr(s, "duration", None)
             if s_dur is None and isinstance(s, dict):
@@ -421,7 +424,8 @@ def format_structured_operational_data(
             s_out = s.get("allow_out_call") if isinstance(s, dict) else getattr(s, "allow_out_call", None)
             s_out_price = s.get("outcall_price") if isinstance(s, dict) else getattr(s, "outcall_price", None)
 
-            svc_line = f"- {s_name} | Duration: {s_dur} mins | Price: ${s_price}"
+            id_prefix = f"[service_id={s_id}] " if s_id is not None else ""
+            svc_line = f"- {id_prefix}{s_name} | Duration: {s_dur} mins | Price: ${s_price}"
             if s_out_price is not None:
                 svc_line += f" (Out-Call: ${s_out_price})"
             if s_in is not None or s_out is not None:
@@ -446,6 +450,9 @@ def format_structured_operational_data(
     if add_ons:
         lines.append("Available Add-Ons:")
         for ao in add_ons:
+            ao_id = getattr(ao, "id", None)
+            if ao_id is None and isinstance(ao, dict):
+                ao_id = ao.get("id")
             ao_name = getattr(ao, "name", None) or (ao.get("name") if isinstance(ao, dict) else "Add-On")
             ao_price = getattr(ao, "price", None)
             if ao_price is None and isinstance(ao, dict):
@@ -455,7 +462,8 @@ def format_structured_operational_data(
                 ao_dur = ao.get("duration", 0)
             ao_desc = getattr(ao, "description", None) or (ao.get("description") if isinstance(ao, dict) else "")
             price_str = f"${ao_price}" if ao_price is not None else "Free"
-            ao_line = f"- {ao_name} | Price: {price_str} | Extra Duration: {ao_dur or 0} mins"
+            ao_id_prefix = f"[add_on_id={ao_id}] " if ao_id is not None else ""
+            ao_line = f"- {ao_id_prefix}{ao_name} | Price: {price_str} | Extra Duration: {ao_dur or 0} mins"
             if ao_desc:
                 ao_line += f" ({ao_desc})"
             lines.append(ao_line)

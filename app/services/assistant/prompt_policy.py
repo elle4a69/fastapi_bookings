@@ -325,6 +325,8 @@ class PromptPolicyAssembler:
             "- Available authoritative tools: get_current_time, list_booking_services, get_times_today, "
             "get_times_tomorrow, get_next_available, check_exact_time, check_availability, quote_travel, "
             "service_lookup, provider_lookup, address_validation, signal_customer_arrival, propose_booking, send_ai_photos.\n"
+            "- Always use the exact service_id shown in Services Offered, and always call "
+            "check_exact_time (or get_times_today/check_availability) in the current turn before calling propose_booking.\n"
             f"{tool_results_block}"
         ).strip()
         sections["tier_2_tool_truth"] = tier2_text

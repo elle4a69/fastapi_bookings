@@ -872,6 +872,37 @@ async def _progress_actors(
         try:
             if actor.stage == "inquiring":
                 _detect_new_booking_for_actor(db, session, actor, vnow)
+                if actor.stage == "inquiring" and actor.conversation_id is not None:
+                    conv = (
+                        db.query(SmsConversation)
+                        .filter(
+                            SmsConversation.id == actor.conversation_id,
+                            SmsConversation.tenant_id == session.tenant_id,
+                        )
+                        .first()
+                    )
+                    if conv is not None and conv.state == "needs-review":
+                        actor.stage = "abandoned"
+                        actor.next_action_at = None
+                        record_simulation_event(
+                            db,
+                            session,
+                            level="warn",
+                            category="inbound_sms",
+                            summary=(
+                                f"{actor.display_name} conversation #{conv.id} escalated to "
+                                "needs-review — abandoned to free concurrency slot"
+                            ),
+                            actor_id=actor.id,
+                            details={
+                                "conversation_id": conv.id,
+                                "conversation_state": conv.state,
+                                "reason": "needs_review_escalation",
+                            },
+                            virtual_at=vnow,
+                        )
+                        db.commit()
+                        continue
                 if actor.stage == "inquiring":
                     await _handle_conversational_reply(db, session, account, actor, vnow)
                 continue
