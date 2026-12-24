@@ -57,6 +57,13 @@ CLI usage to provision a sandbox tenant from a live tenant:
 .\.venv\Scripts\python.exe scripts/clone_sandbox_tenant.py --source tori --target tori-sim --name "Tori (Simulation Sandbox)"
 ```
 
+CLI usage to launch the local Windows closed-loop repair watcher (auto-loads `SIMULATION_WATCHER_TOKEN` and any unset overrides from `%USERPROFILE%\.fastapi_bookings_watcher.env` without echoing secrets, defaults `SIMULATION_BASE_URL` to `https://tori-sim.passistant.biz` and `ORACLE_DEPLOY_CMD` to the Alembic-free `cmd.exe` `git archive | ssh ... docker compose up -d --build` command, and passes extra CLI flags such as `--once`, `--dry-run`, or `--check-env` through to `scripts/closed_loop_watcher.py`):
+```powershell
+.\scripts\start_closed_loop_watcher.ps1
+# Single-cycle dry-run smoke check:
+.\scripts\start_closed_loop_watcher.ps1 --once --dry-run
+```
+
 ---
 
 ## 4. Core Workflows & Contracts
