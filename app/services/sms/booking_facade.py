@@ -1,14 +1,17 @@
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 
+from ...core.clock import tenant_now
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.client import Client
 from ...models.booking import Booking
 from ...models.location import Location
+from ...models.tenant import Tenant
 from ...services.scheduling_service import compute_availability, allocate_resources, release_resources
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.transports.base import normalize_sms_destination
@@ -85,8 +88,18 @@ def check_availability(
     if date is not None:
         target_dates = [date]
     else:
-        now_dt = datetime.now(timezone.utc)
+        now_dt = tenant_now(provider.tenant_id, db)
         target_dates = [now_dt + timedelta(days=i) for i in range(max(1, search_days))]
+
+    tenant = db.query(Tenant).filter(Tenant.id == provider.tenant_id).first()
+    tz_name = (
+        (tenant.timezone if tenant and tenant.timezone else "Australia/Sydney").strip()
+        or "Australia/Sydney"
+    )
+    try:
+        tenant_tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        tenant_tz = ZoneInfo("UTC")
 
     all_slots: List[Dict[str, Any]] = []
     from ..booking.availability_service import get_available_slots
@@ -104,6 +117,10 @@ def check_availability(
             client_postcode=client_postcode,
         )
         for s in day_slots:
+            start_dt = s["start"]
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
+            local_start = start_dt.astimezone(tenant_tz)
             slot_item = {
                 "service_id": service.id,
                 "service_name": service.name,
@@ -112,7 +129,7 @@ def check_availability(
                 "service_mode": service_mode,
                 "start": s["start"].isoformat(),
                 "end": s["end"].isoformat(),
-                "display": s["start"].strftime("%A %B %d at %I:%M %p"),
+                "display": local_start.strftime("%A %B %d at %I:%M %p"),
             }
             if "operational_window" in s:
                 slot_item["operational_window"] = s["operational_window"]

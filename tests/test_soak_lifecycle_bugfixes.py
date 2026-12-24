@@ -1,0 +1,716 @@
+"""Focused regression tests for the 10 closed-loop soak bugfixes (P0-1..4, P1-1..3, P2-1..3)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+from app.api.deps import get_current_tenant_user
+from app.core.clock import clear_sandbox_clock_cache, virtual_clock_context
+from app.core.state_machine import BookingStatus
+from app.models import (
+    Booking,
+    Client,
+    NotificationLog,
+    PlatformEntitlementGrant,
+    Provider,
+    ProviderWorkDay,
+    Service,
+    ServiceProvider,
+    SimulationActor,
+    SimulationSession,
+    SmsAccount,
+    SmsConversation,
+    SmsMessage,
+    SmsOutboundJob,
+    Tenant,
+    User,
+)
+from app.services.assistant.runtime_context import RuntimeContext
+from app.services.assistant.runtime_service import (
+    AssistantRuntimeService,
+    AssistantRuntimeUpstreamError,
+)
+from app.services.resident_agent.sentinel_scheduler import SentinelScheduler
+from app.services.simulation.lifecycle_runner import (
+    _detect_new_booking_for_actor,
+    _handle_conversational_reply,
+    _load_conversation_history,
+    _progress_actors,
+    _spawn_actor_if_due,
+    acquire_simulation_lease,
+    release_simulation_lease,
+)
+from app.services.simulation.sandbox_cloner import compute_next_business_day_0900_utc
+from app.services.sms.ai_orchestrator import (
+    run_assistant_runtime_sms_turn,
+    strip_internal_timestamp_prefixes,
+)
+from app.services.sms.booking_facade import check_availability
+from app.services.sms.outbox_worker import process_pending_sms_outbound_jobs
+
+
+def _make_sandbox_fixture(db_session, *, tz: str = "Australia/Sydney"):
+    tenant = Tenant(
+        name="Soak Bugfix Salon",
+        subdomain=f"soak-fix-{int(datetime.now(timezone.utc).timestamp() * 1000) % 1000000}",
+        timezone=tz,
+        is_sandbox=True,
+    )
+    db_session.add(tenant)
+    db_session.flush()
+
+    provider = Provider(
+        tenant_id=tenant.id,
+        name="Tori",
+        active=True,
+    )
+    db_session.add(provider)
+    db_session.flush()
+
+    service = Service(
+        tenant_id=tenant.id,
+        name="60 Min Massage",
+        duration=60,
+        price=150,
+        active=True,
+    )
+    db_session.add(service)
+    db_session.flush()
+
+    db_session.add(
+        ServiceProvider(
+            tenant_id=tenant.id,
+            service_id=service.id,
+            provider_id=provider.id,
+        )
+    )
+
+    account = SmsAccount(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        display_name="Sim Line",
+        transport_type="simulator",
+        sender_address="+61491570000",
+        is_enabled=True,
+        ai_mode="auto-reply",
+    )
+    db_session.add(account)
+    db_session.flush()
+
+    vnow = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    session = SimulationSession(
+        tenant_id=tenant.id,
+        status="running",
+        virtual_now=vnow,
+        next_spawn_at=vnow,
+        speed_multiplier=15.0,
+        spawn_interval_sim_minutes=45,
+        max_concurrent_clients=8,
+        run_epoch=1,
+    )
+    db_session.add(session)
+    db_session.commit()
+    return tenant, provider, service, account, session
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Synthetic Actor Amnesia & Thread Safety
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_load_conversation_history_uses_persona_tori_and_text(db_session):
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570001",
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            SmsMessage(
+                tenant_id=tenant.id,
+                provider_id=provider.id,
+                sms_account_id=account.id,
+                conversation_id=conv.id,
+                body="Hi, free today?",
+                direction="inbound",
+                author_type="customer",
+                status="received",
+            ),
+            SmsMessage(
+                tenant_id=tenant.id,
+                provider_id=provider.id,
+                sms_account_id=account.id,
+                conversation_id=conv.id,
+                body="Yes, 2pm is open!",
+                direction="outbound",
+                author_type="ai",
+                status="sent",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    history = _load_conversation_history(db_session, conv.id)
+    assert history == [
+        {"role": "persona", "text": "Hi, free today?"},
+        {"role": "tori", "text": "Yes, 2pm is open!"},
+    ]
+
+
+def test_p0_1_spawn_and_reply_seed_and_thread_safety(db_session):
+    tenant, provider, _service, account, session = _make_sandbox_fixture(db_session)
+    vnow = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    captured_calls = []
+
+    def _fake_persona_reply(persona, history, seed=None, scenario=None, **kwargs):
+        captured_calls.append(
+            {"history": history, "seed": seed, "scenario": scenario, "kwargs": kwargs}
+        )
+        return "Sounds great, let's book 2pm!"
+
+    with patch(
+        "app.services.simulation.lifecycle_runner.generate_bootcamp_persona_reply",
+        side_effect=_fake_persona_reply,
+    ):
+        asyncio.run(_spawn_actor_if_due(db_session, session, account, vnow))
+
+    assert len(captured_calls) == 1
+    spawn_call = captured_calls[0]
+    assert spawn_call["seed"] == spawn_call["scenario"]["initial_prompt"]
+    assert not str(spawn_call["seed"]).startswith("sim-")
+    assert spawn_call["kwargs"]["db"] is None
+    assert spawn_call["kwargs"]["service_names"] == ["60 Min Massage"]
+
+    # Now test conversational reply passes seed=None, db=None, and persona/tori history
+    actor = db_session.query(SimulationActor).filter(SimulationActor.session_id == session.id).first()
+    assert actor is not None and actor.conversation_id is not None
+
+    out_msg = SmsMessage(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        conversation_id=actor.conversation_id,
+        body="How about 2pm for a 60 Min Massage?",
+        direction="outbound",
+        author_type="ai",
+        status="sent",
+    )
+    db_session.add(out_msg)
+    actor.metadata_json = {**(actor.metadata_json or {}), "pending_reply_at": vnow.isoformat()}
+    db_session.commit()
+
+    with patch(
+        "app.services.simulation.lifecycle_runner.generate_bootcamp_persona_reply",
+        side_effect=_fake_persona_reply,
+    ):
+        asyncio.run(_handle_conversational_reply(db_session, session, account, actor, vnow + timedelta(minutes=5)))
+
+    assert len(captured_calls) == 2
+    reply_call = captured_calls[1]
+    assert reply_call["seed"] is None
+    assert reply_call["kwargs"]["db"] is None
+    assert reply_call["kwargs"]["service_names"] == ["60 Min Massage"]
+    assert any(item["role"] == "tori" and "2pm" in item["text"] for item in reply_call["history"])
+
+
+# ---------------------------------------------------------------------------
+# P0-2: Workday-Aware Sandbox Start Date
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_compute_next_business_day_respects_provider_workdays(db_session):
+    tenant, provider, _service, _account, _session = _make_sandbox_fixture(
+        db_session, tz="Australia/Sydney"
+    )
+    # Provider only works Wednesday (weekday=2) starting at 11:00 local
+    db_session.add(
+        ProviderWorkDay(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            weekday=2,
+            start_time="11:00",
+            end_time="19:00",
+            is_working=True,
+        )
+    )
+    db_session.commit()
+
+    # Reference: Monday 2026-12-28 00:00 UTC (11:00 AEDT Mon)
+    ref_utc = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    result_utc = compute_next_business_day_0900_utc(
+        "Australia/Sydney", reference_utc=ref_utc, db=db_session, tenant_id=tenant.id
+    )
+    result_local = result_utc.astimezone(ZoneInfo("Australia/Sydney"))
+    assert result_local.weekday() == 2  # Wednesday
+    assert result_local.hour == 11 and result_local.minute == 0
+
+    # If a workday starts earlier than 09:00 (e.g., 07:30 on Tuesday), clamp to 09:00 local
+    db_session.add(
+        ProviderWorkDay(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            weekday=1,
+            start_time="07:30",
+            end_time="17:00",
+            is_working=True,
+        )
+    )
+    db_session.commit()
+    result_tue_utc = compute_next_business_day_0900_utc(
+        "Australia/Sydney", reference_utc=ref_utc, db=db_session, tenant_id=tenant.id
+    )
+    result_tue_local = result_tue_utc.astimezone(ZoneInfo("Australia/Sydney"))
+    assert result_tue_local.weekday() == 1  # Tuesday
+    assert result_tue_local.hour == 9 and result_tue_local.minute == 0
+
+
+# ---------------------------------------------------------------------------
+# P0-3: get_current_tenant_user accepts db and binds sandbox clock without NameError
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_get_current_tenant_user_binds_sandbox_clock(db_session):
+    tenant, _provider, _service, _account, _session = _make_sandbox_fixture(db_session)
+    user = User(
+        tenant_id=tenant.id,
+        login="sandbox-admin",
+        password_hash="not-used",
+        role="owner",
+        is_active=True,
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    clear_sandbox_clock_cache(tenant.id)
+    res_tenant, res_user = asyncio.run(
+        get_current_tenant_user(current_user=user, tenant=tenant, db=db_session)
+    )
+    assert res_tenant.id == tenant.id
+    assert res_user.id == user.id
+
+
+# ---------------------------------------------------------------------------
+# P0-4: Empty Reply After Booking Confirmation Returns TurnResult Cleanly
+# ---------------------------------------------------------------------------
+
+
+def test_p0_4_empty_reply_after_booking_confirmation_succeeds_but_empty_without_booking_fails_closed(
+    db_session,
+):
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570009",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    def _make_fake_openai(tool_calls_first, final_content):
+        call_index = {"n": 0}
+
+        class _FakeCompletions:
+            def create(self, **kwargs):
+                call_index["n"] += 1
+                if call_index["n"] == 1 and tool_calls_first:
+                    tc = SimpleNamespace(
+                        id="call_1",
+                        function=SimpleNamespace(
+                            name="confirm_booking_proposal",
+                            arguments="{}",
+                        ),
+                    )
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+                    )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=final_content, tool_calls=None))]
+                )
+
+        class _FakeOpenAI:
+            def __init__(self, **kwargs):
+                self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        return _FakeOpenAI
+
+    ctx_ok = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        conversation_id=conv.id,
+        channel="sms",
+    )
+    with patch(
+        "app.services.assistant.runtime_service.is_openai_available", return_value=True
+    ), patch(
+        "openai.OpenAI", _make_fake_openai(tool_calls_first=True, final_content="")
+    ), patch(
+        "app.services.assistant.tools.AssistantToolEngine.execute_tool",
+        return_value={"success": True, "booking_id": 42, "confirmation_sms_enqueued": True},
+    ):
+        turn_res = AssistantRuntimeService.execute_turn(
+            db=db_session,
+            runtime_context=ctx_ok,
+            user_message="Yes please confirm",
+            allow_booking_mutations=True,
+        )
+    assert turn_res.reply_text == ""
+    assert conv.state != "needs-review"
+
+    # Without any booking confirmation, empty reply MUST still fail closed
+    ctx_fail = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        conversation_id=conv.id,
+        channel="sms",
+    )
+    with patch(
+        "app.services.assistant.runtime_service.is_openai_available", return_value=True
+    ), patch(
+        "openai.OpenAI", _make_fake_openai(tool_calls_first=False, final_content="")
+    ):
+        with pytest.raises(AssistantRuntimeUpstreamError):
+            AssistantRuntimeService.execute_turn(
+                db=db_session,
+                runtime_context=ctx_fail,
+                user_message="Hi there",
+                allow_booking_mutations=True,
+            )
+
+
+# ---------------------------------------------------------------------------
+# P1-1: Strip/Prevent [Sent: ...] Leak in Outbound Customer SMS
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_strip_internal_timestamp_prefixes_and_no_sent_prefix_in_history(db_session):
+    assert (
+        strip_internal_timestamp_prefixes(
+            "[Sent: Monday 28 Dec 2026, 09:05 AM AEDT]\n[Processing now: Mon 28 Dec]\nSure, 2pm works!"
+        )
+        == "Sure, 2pm works!"
+    )
+    assert strip_internal_timestamp_prefixes("Normal SMS reply") == "Normal SMS reply"
+
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570011",
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    db_session.add(
+        SmsMessage(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            sms_account_id=account.id,
+            conversation_id=conv.id,
+            body="Sure, I have 2pm available.",
+            direction="outbound",
+            author_type="ai",
+            status="sent",
+        )
+    )
+    db_session.commit()
+
+    captured_ctx = {}
+
+    def _fake_execute_turn(**kwargs):
+        captured_ctx["context"] = kwargs["runtime_context"]
+        return SimpleNamespace(reply_text="Booked!", executed_tools=[], runtime_context=kwargs["runtime_context"])
+
+    with patch(
+        "app.services.assistant.runtime_service.AssistantRuntimeService.execute_turn",
+        side_effect=_fake_execute_turn,
+    ):
+        run_assistant_runtime_sms_turn(
+            db=db_session,
+            account=account,
+            conversation=conv,
+            message_body="Sounds good!",
+            turn_ref="turn-1",
+        )
+
+    assistant_turns = [
+        t for t in captured_ctx["context"].message_history if t.role == "assistant"
+    ]
+    assert len(assistant_turns) == 1
+    assert assistant_turns[0].content == "Sure, I have 2pm available."
+    assert "[Sent:" not in assistant_turns[0].content
+
+
+# ---------------------------------------------------------------------------
+# P1-2: Local Timezone Display & tenant_now in booking_facade.check_availability
+# ---------------------------------------------------------------------------
+
+
+def test_p1_2_check_availability_uses_tenant_now_and_local_display(db_session):
+    tenant, provider, service, _account, _session = _make_sandbox_fixture(
+        db_session, tz="Australia/Sydney"
+    )
+    # 2026-12-28 00:00 UTC == Monday 28 Dec 2026 11:00 AM AEDT
+    vnow = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    seen_dates = []
+
+    def _fake_get_available_slots(**kwargs):
+        seen_dates.append(kwargs["date"])
+        if len(seen_dates) == 1:
+            return [
+                {
+                    "start": datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc),
+                    "end": datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc),
+                }
+            ]
+        return []
+
+    with virtual_clock_context(vnow, tenant.id), patch(
+        "app.services.booking.availability_service.get_available_slots",
+        side_effect=_fake_get_available_slots,
+    ):
+        slots = check_availability(
+            db=db_session,
+            provider_id=provider.id,
+            service_id=service.id,
+            date=None,
+            search_days=1,
+        )
+
+    assert len(seen_dates) == 1
+    assert seen_dates[0] == vnow
+    assert len(slots) == 1
+    assert slots[0]["display"] == "Monday December 28 at 11:00 AM"
+
+
+# ---------------------------------------------------------------------------
+# P1-3: Reschedule Actor Detection & Progression to Arrival
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_reschedule_actor_clears_booking_and_detects_rescheduled_booking(db_session):
+    tenant, provider, service, account, session = _make_sandbox_fixture(db_session)
+    vnow = datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc)
+    orig_start = datetime(2026, 12, 28, 1, 45, tzinfo=timezone.utc)
+
+    client = Client(tenant_id=tenant.id, name="Alex", phone="+61491570022")
+    db_session.add(client)
+    db_session.flush()
+
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570022",
+        client_id=client.id,
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    booking = Booking(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        service_id=service.id,
+        client_id=client.id,
+        client_name="Alex",
+        start_time=orig_start,
+        end_time=orig_start + timedelta(hours=1),
+        status=BookingStatus.CONFIRMED,
+    )
+    db_session.add(booking)
+    db_session.flush()
+
+    actor = SimulationActor(
+        tenant_id=tenant.id,
+        session_id=session.id,
+        persona_key="polite_planner",
+        display_name="Alex",
+        phone="+61491570022",
+        behavior_profile="reschedule",
+        stage="booking_confirmed",
+        conversation_id=conv.id,
+        booking_id=booking.id,
+        next_action_at=vnow,
+        turn_count=2,
+        max_turns=10,
+        metadata_json={},
+    )
+    db_session.add(actor)
+    db_session.commit()
+
+    with patch(
+        "app.services.simulation.lifecycle_runner.generate_bootcamp_persona_reply",
+        return_value="Could I push my appointment back by an hour?",
+    ):
+        asyncio.run(_progress_actors(db_session, session, account, vnow))
+
+    db_session.refresh(actor)
+    assert actor.stage == "inquiring"
+    assert actor.booking_id is None
+    assert actor.metadata_json["prev_booking_id"] == booking.id
+    assert actor.metadata_json["prev_start_time"] == orig_start.isoformat()
+
+    # Before the booking changes, _detect_new_booking_for_actor must NOT re-attach the old booking
+    _detect_new_booking_for_actor(db_session, session, actor, vnow + timedelta(minutes=2))
+    db_session.refresh(actor)
+    assert actor.stage == "inquiring"
+    assert actor.booking_id is None
+
+    # After the booking is rescheduled to a new start_time, actor detects it and schedules arrival
+    new_start = orig_start + timedelta(hours=1)
+    booking.start_time = new_start
+    booking.end_time = new_start + timedelta(hours=1)
+    db_session.commit()
+
+    _detect_new_booking_for_actor(db_session, session, actor, vnow + timedelta(minutes=5))
+    db_session.refresh(actor)
+    assert actor.stage == "booking_confirmed"
+    assert actor.booking_id == booking.id
+    assert actor.metadata_json.get("rescheduled") is True
+    assert actor.next_action_at is not None
+    # Scheduled around arrival (0..5 mins before new_start), NOT 45 mins before
+    delta_mins = (new_start - actor.next_action_at.replace(tzinfo=timezone.utc)).total_seconds() / 60.0
+    assert 0.0 <= delta_mins <= 5.0
+
+
+# ---------------------------------------------------------------------------
+# P2-1: SentinelScheduler._check_conversations does not crash with AttributeError
+# ---------------------------------------------------------------------------
+
+
+def test_p2_1_sentinel_check_conversations_no_attribute_error(db_session):
+    scheduler = SentinelScheduler()
+    res = scheduler._check_conversations(db_session)
+    assert "error" not in res
+    assert res["healthy"] is True
+    assert isinstance(res["orphaned_conversations"], int)
+
+
+# ---------------------------------------------------------------------------
+# P2-2: Outbox Delivery Syncs notification_logs.status & dispatched_at
+# ---------------------------------------------------------------------------
+
+
+def test_p2_2_outbox_delivery_updates_notification_log_status(db_session):
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    db_session.add_all(
+        [
+            PlatformEntitlementGrant(
+                tenant_id=tenant.id,
+                entitlement_key="sms.enabled",
+                value_type="boolean",
+                granted_value="true",
+                reason="test sandbox grant",
+                is_revoked=False,
+            ),
+            PlatformEntitlementGrant(
+                tenant_id=tenant.id,
+                entitlement_key="sms.monthly_outbound_messages",
+                value_type="numeric",
+                granted_value="1000000",
+                reason="test sandbox grant",
+                is_revoked=False,
+            ),
+        ]
+    )
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570033",
+    )
+    db_session.add(conv)
+    db_session.flush()
+
+    dedupe_key = f"t:{tenant.id}:confirm:1:booking:999"
+    log_row = NotificationLog(
+        channel="sms",
+        recipient="+61491570033",
+        body="Booking confirmed!",
+        status="queued",
+        provider="simulator",
+        dedupe_key=dedupe_key,
+    )
+    db_session.add(log_row)
+
+    msg = SmsMessage(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        conversation_id=conv.id,
+        body="Booking confirmed!",
+        direction="outbound",
+        author_type="system",
+        status="queued",
+        client_request_id=dedupe_key,
+    )
+    db_session.add(msg)
+    db_session.flush()
+
+    job = SmsOutboundJob(
+        tenant_id=tenant.id,
+        sms_account_id=account.id,
+        message_id=msg.id,
+        status="PENDING",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    vnow = datetime(2026, 12, 28, 0, 5, tzinfo=timezone.utc)
+    with virtual_clock_context(vnow, tenant.id):
+        asyncio.run(
+            process_pending_sms_outbound_jobs(
+                db_session,
+                tenant_id=tenant.id,
+                run_subticks=False,
+                now=vnow,
+            )
+        )
+
+    db_session.refresh(msg)
+    db_session.refresh(log_row)
+    assert msg.status == "sent"
+    assert log_row.status == "sent"
+    assert log_row.dispatched_at is not None
+
+
+# ---------------------------------------------------------------------------
+# P2-3: release_simulation_lease recovers from aborted SQLAlchemy transaction
+# ---------------------------------------------------------------------------
+
+
+def test_p2_3_release_simulation_lease_recovers_after_aborted_transaction(db_session):
+    _tenant, _provider, _service, _account, session = _make_sandbox_fixture(db_session)
+    session_id = session.id
+    token = acquire_simulation_lease(db_session, session_id, lease_seconds=120)
+    assert token is not None
+
+    # Force a real IntegrityError so the SQLAlchemy session enters pending-rollback state
+    dup_tenant = Tenant(
+        name="Dup",
+        subdomain=db_session.query(Tenant.subdomain).filter(Tenant.id == session.tenant_id).scalar(),
+        timezone="Australia/Sydney",
+    )
+    db_session.add(dup_tenant)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+
+    # release_simulation_lease must cleanly rollback and release the lease
+    release_simulation_lease(db_session, session_id, token)
+
+    db_session.refresh(session)
+    assert session.tick_locked_until is None
+    assert session.tick_lease_token is None

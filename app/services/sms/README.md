@@ -1253,3 +1253,10 @@ request-based URLs (including arrival call links) may have the wrong scheme.
 Verify the real topology, HTTPS links, OAuth callback and rate-limiting before
 release; `PUBLIC_BASE_URL` and `GOOGLE_CALENDAR_REDIRECT_URI` should be set to
 the intended public HTTPS values where supported.
+
+### Outbound SMS Hygiene, Local Slot Display & NotificationLog Sync
+
+- **No Internal Timestamp Leakage (`ai_orchestrator.py`)**: Assistant turns in conversation history are passed without `[Sent: ...]` prefixes so the LLM does not mimic internal framing, and `strip_internal_timestamp_prefixes()` defensively strips any leading `[Sent: ...]`, `[Received: ...]`, or `[Processing now: ...]` prefixes before outbound safety checks and queueing.
+- **Tenant-Local Availability Display (`booking_facade.py`)**: `check_availability()` resolves default search start dates via `tenant_now(provider.tenant_id, db)` (respecting sandbox virtual clocks) and formats slot `"display"` strings in `ZoneInfo(tenant.timezone)` rather than UTC.
+- **NotificationLog Delivery Sync (`outbox_worker.py`)**: When `process_pending_sms_outbound_jobs()` marks an `SmsMessage` as `"sent"` or `"delivered"`, any linked `NotificationLog` (`NotificationLog.dedupe_key == SmsMessage.client_request_id` and `status == "queued"`) is atomically updated to `status = "sent"` with `dispatched_at = tenant_now(message.tenant_id, db)`.
+- **Thread-Safe Persona Generation (`bootcamp_service.py`)**: `generate_bootcamp_persona_reply()` accepts pre-fetched `service_names` so async callers can load active services on the main thread and pass `db=None` across `asyncio.to_thread`.

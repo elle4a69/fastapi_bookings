@@ -750,9 +750,30 @@ class AssistantRuntimeService:
             ) from exc
 
         if not reply_text:
-            raise AssistantRuntimeUpstreamError(
-                "Assistant LLM completed without producing a reply."
-            )
+            booking_action_completed = False
+            for item in tool_outputs:
+                t_name = item.get("name")
+                t_out = item.get("output") if isinstance(item.get("output"), dict) else {}
+                if t_name in {"propose_booking", "confirm_booking_proposal", "create_booking"}:
+                    if t_out.get("confirmation_sms_enqueued") or (
+                        t_out.get("booking_id")
+                        and not t_out.get("error")
+                        and t_out.get("success", True)
+                    ):
+                        booking_action_completed = True
+                        break
+            if not booking_action_completed:
+                flags = (
+                    getattr(runtime_context, "evaluation_flags", None)
+                    or getattr(runtime_context, "flags", None)
+                    or {}
+                )
+                if flags.get("booking_confirmed") or flags.get("confirmation_sms_enqueued"):
+                    booking_action_completed = True
+            if not booking_action_completed:
+                raise AssistantRuntimeUpstreamError(
+                    "Assistant LLM completed without producing a reply."
+                )
 
         # Serialize style examples used
         style_examples_used = [

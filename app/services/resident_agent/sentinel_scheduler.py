@@ -194,11 +194,13 @@ class SentinelScheduler:
     def _check_conversations(self, db: Session) -> Dict[str, Any]:
         """Check for orphaned client conversations."""
         try:
-            # Orphaned conversations (no client or recipient phone)
+            # Orphaned conversations (no client and missing customer address)
             orphaned = (
-                db.query(SmsConversation)
+                db.query(SmsConversation.id)
                 .filter(
-                    (SmsConversation.client_id.is_(None)) & (SmsConversation.external_thread_id.is_(None))
+                    SmsConversation.client_id.is_(None),
+                    (SmsConversation.customer_address.is_(None))
+                    | (SmsConversation.customer_address == ""),
                 )
                 .count()
             )

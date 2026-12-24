@@ -140,7 +140,7 @@ result = AssistantRuntimeService.execute_turn(
 **Fail-Closed Runtime Contract**:
 - `AssistantRuntimeService.execute_turn` never synthesizes canned fallback replies or hardcoded travel/pricing defaults.
 - When `OPENAI_API_KEY` is unconfigured or the OpenAI SDK is unavailable, it raises `AssistantRuntimeUnavailableError` (mapped to HTTP `503` by `/api/admin/assistant-studio/simulate`).
-- When the upstream OpenAI call fails or completes without producing a reply, it raises `AssistantRuntimeUpstreamError` (mapped to HTTP `502` by `/api/admin/assistant-studio/simulate`).
+- When the upstream OpenAI call fails or completes without producing a reply — unless a booking confirmation tool (`propose_booking`, `confirm_booking_proposal`, or `create_booking`) already succeeded and confirmed the booking / enqueued a confirmation SMS in that turn — it raises `AssistantRuntimeUpstreamError` (mapped to HTTP `502` by `/api/admin/assistant-studio/simulate`). When a booking confirmation already succeeded in-turn, an empty `reply_text` returns `RuntimeTurnResult(reply_text="", ...)` cleanly without flipping the conversation to `needs-review`.
 
 ---
 

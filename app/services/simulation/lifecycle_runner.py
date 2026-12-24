@@ -54,7 +54,10 @@ from ..sms.arrival_service import (
 )
 from ..sms.booking_notification_service import process_due_booking_reminders
 from ..sms.bootcamp import PERSONAS
-from ..sms.bootcamp_service import generate_bootcamp_persona_reply
+from ..sms.bootcamp_service import (
+    _get_tenant_active_service_names,
+    generate_bootcamp_persona_reply,
+)
 from ..sms.inbound_service import process_inbound_webhook
 from ..sms.outbox_worker import process_pending_sms_outbound_jobs
 
@@ -133,17 +136,26 @@ def release_simulation_lease(
     lease_token: str,
 ) -> None:
     """Release a held simulation tick lease if the token still matches."""
-    db.query(SimulationSession).filter(
-        SimulationSession.id == session_id,
-        SimulationSession.tick_lease_token == lease_token,
-    ).update(
-        {
-            SimulationSession.tick_locked_until: None,
-            SimulationSession.tick_lease_token: None,
-        },
-        synchronize_session=False,
-    )
-    db.commit()
+    def _do_release() -> None:
+        db.query(SimulationSession).filter(
+            SimulationSession.id == session_id,
+            SimulationSession.tick_lease_token == lease_token,
+        ).update(
+            {
+                SimulationSession.tick_locked_until: None,
+                SimulationSession.tick_lease_token: None,
+            },
+            synchronize_session=False,
+        )
+        db.commit()
+
+    try:
+        if not db.is_active:
+            db.rollback()
+        _do_release()
+    except Exception:
+        db.rollback()
+        _do_release()
 
 
 def record_simulation_event(
@@ -348,8 +360,8 @@ def _load_conversation_history(db: Session, conversation_id: int) -> List[Dict[s
     )
     history: List[Dict[str, Any]] = []
     for m in msgs:
-        role = "client" if m.direction == "inbound" else "assistant"
-        history.append({"role": role, "content": m.body or ""})
+        role = "persona" if m.direction == "inbound" else "tori"
+        history.append({"role": role, "text": m.body or ""})
     return history
 
 
@@ -442,16 +454,22 @@ async def _spawn_actor_if_due(
         behavior = _pick_behavior_profile(session.behavior_weights_json)
         scenario = _scenario_for_behavior(behavior)
 
+        # Pre-fetch active service names on the main thread so `db` is never shared across threads
+        service_names = _get_tenant_active_service_names(
+            db, session.tenant_id, account.provider_id
+        )
+
         # Generate opening SMS via real OpenAI persona generator (fail-closed!)
         opening_text = await asyncio.to_thread(
             generate_bootcamp_persona_reply,
             persona,
             [],
-            f"sim-{session.run_epoch}-{phone}",
+            scenario.get("initial_prompt"),
             scenario,
-            db=db,
+            db=None,
             tenant_id=session.tenant_id,
             provider_id=account.provider_id,
+            service_names=service_names,
         )
 
     msg_id = f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}"
@@ -549,9 +567,24 @@ def _detect_new_booking_for_actor(
     if booking is None:
         return
 
+    meta = dict(actor.metadata_json or {})
+    prev_booking_id = meta.get("prev_booking_id")
+    prev_start_time = meta.get("prev_start_time")
+    start_utc = _as_utc(booking.start_time)
+
+    if prev_booking_id is not None:
+        same_booking = int(booking.id) == int(prev_booking_id)
+        same_start = prev_start_time is not None and start_utc.isoformat() == str(prev_start_time)
+        if same_booking and same_start:
+            # Booking has not been rescheduled yet
+            return
+        meta.pop("prev_booking_id", None)
+        meta.pop("prev_start_time", None)
+        meta["rescheduled"] = True
+        actor.metadata_json = meta
+
     actor.booking_id = booking.id
     actor.stage = "booking_confirmed"
-    start_utc = _as_utc(booking.start_time)
 
     if actor.behavior_profile == "on_time":
         actor.next_action_at = start_utc - timedelta(minutes=random.randint(0, 5))
@@ -559,6 +592,8 @@ def _detect_new_booking_for_actor(
         actor.next_action_at = start_utc + timedelta(minutes=12)
     elif actor.behavior_profile == "very_late":
         actor.next_action_at = start_utc + timedelta(minutes=30)
+    elif actor.behavior_profile == "reschedule" and meta.get("rescheduled"):
+        actor.next_action_at = start_utc - timedelta(minutes=random.randint(0, 5))
     elif actor.behavior_profile in {"cancel", "reschedule"}:
         actor.next_action_at = start_utc - timedelta(minutes=45)
     else:
@@ -646,16 +681,20 @@ async def _handle_conversational_reply(
         persona = _persona_by_key(actor.persona_key)
         history = _load_conversation_history(db, actor.conversation_id)
         scenario = _scenario_for_behavior(actor.behavior_profile, intent=intent)
+        service_names = _get_tenant_active_service_names(
+            db, session.tenant_id, account.provider_id
+        )
 
         reply_text = await asyncio.to_thread(
             generate_bootcamp_persona_reply,
             persona,
             history,
-            f"sim-{session.run_epoch}-{actor.phone}-t{next_turn}",
+            None,
             scenario,
-            db=db,
+            db=None,
             tenant_id=session.tenant_id,
             provider_id=account.provider_id,
+            service_names=service_names,
         )
 
     msg_id = f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}"
@@ -861,6 +900,8 @@ async def _progress_actors(
                         db.commit()
                     elif actor.behavior_profile == "cancel":
                         _perform_actor_cancellation(db, session, actor, vnow)
+                    elif actor.behavior_profile == "reschedule" and (actor.metadata_json or {}).get("rescheduled"):
+                        _perform_actor_arrival_checkin(db, session, actor, vnow)
                     elif actor.behavior_profile == "reschedule":
                         next_turn = int(actor.turn_count or 0) + 1
                         replayed = False
@@ -882,15 +923,19 @@ async def _progress_actors(
                                 else []
                             )
                             scenario = _scenario_for_behavior("reschedule", intent="reschedule")
+                            service_names = _get_tenant_active_service_names(
+                                db, session.tenant_id, account.provider_id
+                            )
                             resched_msg = await asyncio.to_thread(
                                 generate_bootcamp_persona_reply,
                                 persona,
                                 history,
-                                f"sim-{session.run_epoch}-{actor.phone}-resched",
+                                None,
                                 scenario,
-                                db=db,
+                                db=None,
                                 tenant_id=session.tenant_id,
                                 provider_id=account.provider_id,
+                                service_names=service_names,
                             )
                         req = _build_synthetic_webhook_request(
                             sender=actor.phone,
@@ -900,23 +945,42 @@ async def _progress_actors(
                             message_id=f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}",
                         )
                         await process_inbound_webhook(db, "simulator", account.public_id, req)
+                        prev_booking_id = actor.booking_id
+                        prev_start_iso: Optional[str] = None
+                        if prev_booking_id is not None:
+                            prev_booking = (
+                                db.query(Booking)
+                                .filter(
+                                    Booking.id == prev_booking_id,
+                                    Booking.tenant_id == session.tenant_id,
+                                )
+                                .first()
+                            )
+                            if prev_booking is not None and prev_booking.start_time is not None:
+                                prev_start_iso = _as_utc(prev_booking.start_time).isoformat()
                         actor.turn_count = next_turn
-                        actor.metadata_json = _append_recorded_turn(
+                        updated_meta = _append_recorded_turn(
                             actor.metadata_json,
                             turn=actor.turn_count,
                             intent="reschedule",
                             text=resched_msg,
                         )
+                        if prev_booking_id is not None:
+                            updated_meta["prev_booking_id"] = prev_booking_id
+                        if prev_start_iso is not None:
+                            updated_meta["prev_start_time"] = prev_start_iso
+                        actor.metadata_json = updated_meta
+                        actor.booking_id = None
                         actor.stage = "inquiring"
                         actor.next_action_at = None
                         record_simulation_event(
                             db,
                             session,
                             category="inbound_sms",
-                            summary=f"{actor.display_name} requested reschedule for Booking #{actor.booking_id}",
+                            summary=f"{actor.display_name} requested reschedule for Booking #{prev_booking_id}",
                             actor_id=actor.id,
                             details={
-                                "booking_id": actor.booking_id,
+                                "booking_id": prev_booking_id,
                                 "turn_count": actor.turn_count,
                                 "replayed": replayed,
                             },

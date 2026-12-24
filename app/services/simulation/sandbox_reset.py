@@ -349,7 +349,7 @@ def reset_sandbox_tenant(
     reset_vnow = (
         _as_utc(start_time)
         if start_time is not None
-        else compute_next_business_day_0900_utc(tenant.timezone)
+        else compute_next_business_day_0900_utc(tenant.timezone, db=db, tenant_id=tenant_id)
     )
     if session is None:
         session = SimulationSession(

@@ -839,6 +839,7 @@ def generate_bootcamp_persona_reply(
     db: Optional[Session] = None,
     tenant_id: Optional[int] = None,
     provider_id: Optional[int] = None,
+    service_names: Optional[List[str]] = None,
 ) -> str:
     """Generate simulated prospective client reply grounded in tenant services (fail-closed)."""
     if not _is_openai_available():
@@ -846,12 +847,16 @@ def generate_bootcamp_persona_reply(
             "OpenAI is not configured for Boot Camp persona generation."
         )
 
-    service_names = _get_tenant_active_service_names(db, tenant_id, provider_id)
+    resolved_service_names = (
+        list(service_names)
+        if service_names is not None
+        else _get_tenant_active_service_names(db, tenant_id, provider_id)
+    )
     domain_context = ""
-    if service_names:
+    if resolved_service_names:
         domain_context = (
             f"\n\nBusiness Domain Services Offered:\n"
-            f"- {', '.join(service_names)}\n"
+            f"- {', '.join(resolved_service_names)}\n"
             "Ground your enquiry naturally in these actual business services rather than unrelated generic examples."
         )
 

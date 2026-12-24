@@ -455,11 +455,25 @@ async def process_pending_sms_outbound_jobs(
                 if result.status == "success":
                     settle_sms_usage(db, message.tenant_id, usage_key, "accepted")
                     job.status = "SUCCESS"
+                    dispatched_now = tenant_now(message.tenant_id, db)
                     job.processed_at = datetime.now(timezone.utc)
                     job.lease_token = None
                     job.lease_expires_at = None
                     message.status = result.delivery_status or "sent"
                     message.provider_message_id = result.provider_message_id
+                    if message.client_request_id and message.status in {"sent", "delivered"}:
+                        from ...models.notification import NotificationLog
+
+                        db.query(NotificationLog).filter(
+                            NotificationLog.dedupe_key == message.client_request_id,
+                            NotificationLog.status == "queued",
+                        ).update(
+                            {
+                                NotificationLog.status: "sent",
+                                NotificationLog.dispatched_at: dispatched_now,
+                            },
+                            synchronize_session=False,
+                        )
                     logger.info(
                         "Dispatched outbound SMS (id=%s, status=%s) via %s",
                         message.id,

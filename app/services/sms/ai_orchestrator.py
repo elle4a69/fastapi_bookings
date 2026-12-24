@@ -37,6 +37,17 @@ from .operational_settings_service import (
 
 
 HANDOFF_RE = re.compile(r"\[\[HANDOFF(?::\s*(.*?))?\s*\]\]", re.IGNORECASE | re.DOTALL)
+_INTERNAL_TIMESTAMP_PREFIX_RE = re.compile(
+    r"^(?:\[(?:Sent|Received|Processing now):[^\]]*\]\s*)+",
+    re.IGNORECASE,
+)
+
+
+def strip_internal_timestamp_prefixes(text: str) -> str:
+    """Strip any leaked internal history timestamp prefixes from outbound AI SMS replies."""
+    if not text:
+        return ""
+    return _INTERNAL_TIMESTAMP_PREFIX_RE.sub("", text).strip()
 
 
 def match_custom_qa_rule(
@@ -862,7 +873,7 @@ async def run_ai_orchestration(
                         )
                         db.commit()
                         return True
-                    if exec_rec.tool_name == "propose_booking" and res.get("booking_id"):
+                    if exec_rec.tool_name in {"propose_booking", "confirm_booking_proposal", "create_booking"} and res.get("booking_id"):
                         booking_confirmed_in_turn = True
                         confirmed_booking_id = int(res["booking_id"])
                         if res.get("confirmation_sms_enqueued"):
@@ -893,6 +904,7 @@ async def run_ai_orchestration(
         )
         return _fail_closed("openai_completion_failed")
 
+    ai_reply = strip_internal_timestamp_prefixes(ai_reply or "")
     if not ai_reply:
         return True
 
@@ -1134,7 +1146,7 @@ def run_assistant_runtime_sms_turn(
         else:
             role = "assistant"
             source = "assistant"
-            content = f"[Sent: {ts_str}]\n{msg.body}" if ts_str else msg.body
+            content = msg.body
         context.add_turn(role=role, content=content, source=source)
 
     # Render timestamped active inbound burst + [Processing now: ...]

@@ -81,7 +81,7 @@ def _ensure_session(db: Session, tenant: Tenant) -> SimulationSession:
         .first()
     )
     if session is None:
-        vnow = compute_next_business_day_0900_utc(tenant.timezone)
+        vnow = compute_next_business_day_0900_utc(tenant.timezone, db=db, tenant_id=tenant.id)
         session = SimulationSession(
             tenant_id=tenant.id,
             status="stopped",

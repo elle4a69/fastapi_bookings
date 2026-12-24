@@ -61,21 +61,71 @@ def _resolve_tz(tz_name: Optional[str]) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
+def _parse_hhmm(raw: Optional[str]) -> Optional[dt_time]:
+    if not raw or not isinstance(raw, str):
+        return None
+    parts = raw.strip().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        return dt_time(hour=int(parts[0]), minute=int(parts[1]))
+    except (ValueError, TypeError):
+        return None
+
+
 def compute_next_business_day_0900_utc(
     tz_name: Optional[str] = "Australia/Sydney",
     *,
     reference_utc: Optional[datetime] = None,
+    db: Optional[Session] = None,
+    tenant_id: Optional[int] = None,
 ) -> datetime:
-    """Return 09:00 on the next weekday (Mon-Fri) in ``tz_name`` converted to UTC."""
+    """Return the next active workday start (>= 09:00 local) in ``tz_name`` converted to UTC.
+
+    When ``db`` and ``tenant_id`` are supplied, queries active ``ProviderWorkDay``
+    rows for ``tenant_id`` and advances to the next date whose weekday has an
+    active workday row (starting at that workday's earliest ``start_time`` in
+    ``tz_name``, or ``09:00`` local if earlier). Falls back to Mon–Fri ``09:00``
+    local only when no active ``ProviderWorkDay`` rows exist.
+    """
     ref = reference_utc or datetime.now(timezone.utc)
     if ref.tzinfo is None:
         ref = ref.replace(tzinfo=timezone.utc)
     tz = _resolve_tz(tz_name)
     local_ref = ref.astimezone(tz)
+    default_start = dt_time(hour=9, minute=0)
+
+    workday_starts: Dict[int, dt_time] = {}
+    if db is not None and tenant_id is not None:
+        rows = (
+            db.query(ProviderWorkDay)
+            .filter(
+                ProviderWorkDay.tenant_id == tenant_id,
+                ProviderWorkDay.is_working.is_(True),
+            )
+            .all()
+        )
+        for row in rows:
+            wd = int(row.weekday)
+            if not (0 <= wd <= 6):
+                continue
+            parsed_start = _parse_hhmm(row.start_time) or default_start
+            if wd not in workday_starts or parsed_start < workday_starts[wd]:
+                workday_starts[wd] = parsed_start
+
     candidate_date = local_ref.date() + timedelta(days=1)
-    while candidate_date.weekday() >= 5:  # Saturday=5, Sunday=6
-        candidate_date += timedelta(days=1)
-    local_dt = datetime.combine(candidate_date, dt_time(hour=9, minute=0), tzinfo=tz)
+    if workday_starts:
+        for _ in range(7):
+            if candidate_date.weekday() in workday_starts:
+                break
+            candidate_date += timedelta(days=1)
+        start_local_time = max(workday_starts[candidate_date.weekday()], default_start)
+    else:
+        while candidate_date.weekday() >= 5:  # Saturday=5, Sunday=6
+            candidate_date += timedelta(days=1)
+        start_local_time = default_start
+
+    local_dt = datetime.combine(candidate_date, start_local_time, tzinfo=tz)
     return local_dt.astimezone(timezone.utc)
 
 
@@ -689,7 +739,9 @@ def clone_tenant_to_sandbox(
     )
 
     # 17. Create or update initial SimulationSession
-    initial_vnow = start_time or compute_next_business_day_0900_utc(target.timezone)
+    initial_vnow = start_time or compute_next_business_day_0900_utc(
+        target.timezone, db=db, tenant_id=target.id
+    )
     if initial_vnow.tzinfo is None:
         initial_vnow = initial_vnow.replace(tzinfo=timezone.utc)
     else:

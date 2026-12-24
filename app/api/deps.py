@@ -446,6 +446,7 @@ async def get_current_admin(
 async def get_current_tenant_user(
     current_user: User = Depends(get_current_user),
     tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
 ) -> tuple[Tenant, User]:
     """Ensure tenant and user are authenticated and tenant-isolated."""
     span = trace.get_current_span()
