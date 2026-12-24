@@ -1,17 +1,48 @@
 """Explicit process entrypoint for background queue ownership."""
 
 import asyncio
+import json
 import logging
 import signal
 import sys
+import traceback
 from contextlib import suppress
 from typing import Awaitable, Callable
 
 from .core.config import settings
+from .services.curation.pii_scrubber import scrub_pii
 from .services.outbox_worker import start_outbox_worker, start_sms_outbox_worker, start_arrival_stream_outbox_worker
 
 
 logger = logging.getLogger(__name__)
+
+
+class _WorkerJSONFormatter(logging.Formatter):
+    """Emit each worker log record as a single PII-scrubbed JSON line."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        raw_msg = record.getMessage()
+        log_data = {
+            "timestamp": self.formatTime(record, self.datefmt),
+            "level": record.levelname,
+            "message": scrub_pii(raw_msg) if raw_msg else "",
+            "logger": record.name,
+        }
+        if record.exc_info:
+            raw_exc = "".join(traceback.format_exception(*record.exc_info))
+            log_data["exception"] = scrub_pii(raw_exc)
+        return json.dumps(log_data)
+
+
+def setup_worker_logging() -> None:
+    """Configure structured stdout logging at INFO level for background workers."""
+    root = logging.getLogger()
+    for existing in root.handlers[:]:
+        root.removeHandler(existing)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_WorkerJSONFormatter())
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
 
 
 async def _supervise_worker(
@@ -48,6 +79,9 @@ async def _supervise_worker(
 async def run(role: str) -> None:
     if role not in {"generic", "sms", "arrival-stream", "sms-usage"}:
         raise ValueError("worker role must be generic, sms, arrival-stream, or sms-usage")
+    if not logging.getLogger().handlers:
+        setup_worker_logging()
+    logger.info("worker_started role=%s", role)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -75,6 +109,7 @@ async def run(role: str) -> None:
 def main() -> None:
     if len(sys.argv) != 2 or sys.argv[1] not in {"generic", "sms", "arrival-stream", "sms-usage"}:
         raise SystemExit("usage: python -m app.worker {generic|sms|arrival-stream|sms-usage}")
+    setup_worker_logging()
     try:
         asyncio.run(run(sys.argv[1]))
     except KeyboardInterrupt:

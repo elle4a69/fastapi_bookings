@@ -714,3 +714,394 @@ def test_p2_3_release_simulation_lease_recovers_after_aborted_transaction(db_ses
     db_session.refresh(session)
     assert session.tick_locked_until is None
     assert session.tick_lease_token is None
+
+
+# ---------------------------------------------------------------------------
+# Soak Fix 1: Eliminate max_tool_turns Loop Causes (Strictly Fail-Closed)
+# ---------------------------------------------------------------------------
+
+
+def test_soak_fix1_confirm_uses_tenant_min_notice_and_widened_buffer_prefilter(db_session):
+    from app.models.operational_settings import TenantOperationalSettings
+    from app.services.booking.conversational_booking_service import (
+        _check_slot_conflicts,
+        confirm_sms_booking_proposal,
+        propose_sms_booking,
+    )
+
+    tenant, provider, service, account, _session = _make_sandbox_fixture(db_session)
+    service.buffer_before = 0
+    service.buffer_after = 45
+    db_session.add(
+        TenantOperationalSettings(
+            tenant_id=tenant.id,
+            min_booking_notice_minutes=15,
+        )
+    )
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570101",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    vnow = datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc)
+    # 20 minutes out: satisfies tenant min_notice=15 (previously failed hardcoded 30-min check)
+    start_20m = vnow + timedelta(minutes=20)
+    with virtual_clock_context(vnow, tenant.id):
+        prop_res = propose_sms_booking(
+            db=db_session,
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            conversation_id=conv.id,
+            service_id=service.id,
+            start_time_iso=start_20m.isoformat(),
+            created_turn_ref="turn-1",
+            sms_account_id=account.id,
+        )
+        assert prop_res["success"] is True
+
+        conf_res = confirm_sms_booking_proposal(
+            db=db_session,
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            conversation_id=conv.id,
+            proposal_id=prop_res["proposal_id"],
+            current_turn_ref="turn-1",
+            require_cross_turn=False,
+        )
+        assert conf_res["success"] is True
+
+        # Existing booking ends at start_20m + 60m, plus 45m buffer_after => blocked until +105m.
+        # A new booking starting 15m after existing end (with 0 buffer_before on new service)
+        # must be caught by the widened SQL pre-filter!
+        zero_buf_service = Service(
+            tenant_id=tenant.id,
+            name="Quick Consult",
+            duration=30,
+            buffer_before=0,
+            buffer_after=0,
+            price=80,
+            active=True,
+        )
+        db_session.add(zero_buf_service)
+        db_session.flush()
+        candidate_start = start_20m + timedelta(minutes=75)
+        candidate_end = candidate_start + timedelta(minutes=30)
+        conflict = _check_slot_conflicts(
+            db_session,
+            tenant_id=tenant.id,
+            provider_obj=provider,
+            service_obj=zero_buf_service,
+            start_time=candidate_start,
+            end_time=candidate_end,
+        )
+        assert conflict is not None
+        assert "overlaps" in conflict.lower()
+
+
+def test_soak_fix1_duplicate_failed_tool_injects_stop_retrying_and_exhaustion_attaches_metadata(
+    db_session,
+):
+    from app.models.sms_outbox import SmsConversationEvent
+    from app.services.sms.ai_orchestrator import run_ai_orchestration
+
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    account.ai_mode = "autopilot"
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570102",
+    )
+    db_session.add(conv)
+    db_session.flush()
+    db_session.add(
+        SmsMessage(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            sms_account_id=account.id,
+            conversation_id=conv.id,
+            body="Can I book something?",
+            direction="inbound",
+            author_type="customer",
+            status="received",
+            customer_turn_ref="turn-loop-1",
+        )
+    )
+    db_session.commit()
+
+    seen_tool_payloads = []
+    call_count = {"n": 0}
+
+    class _LoopingCompletions:
+        def create(self, **kwargs):
+            call_count["n"] += 1
+            for m in kwargs.get("messages", []):
+                if m.get("role") == "tool":
+                    seen_tool_payloads.append(m.get("content"))
+            tc = SimpleNamespace(
+                id=f"call_{call_count['n']}",
+                function=SimpleNamespace(
+                    name="check_availability",
+                    arguments='{"service_id": 99999, "start_date": "2026-12-28", "end_date": "2026-12-28"}',
+                ),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=_LoopingCompletions())
+
+    with (
+        patch("app.core.config.settings.OPENAI_API_KEY", "sk-test-loop"),
+        patch("app.services.assistant.runtime_service.is_openai_available", return_value=True),
+        patch("openai.OpenAI", _FakeOpenAI),
+    ):
+        ok = asyncio.run(
+            run_ai_orchestration(
+                db_session,
+                account,
+                conv,
+                "turn-loop-1",
+                use_tool_runtime=True,
+            )
+        )
+
+    assert ok is False
+    # max_tool_turns increased to 8
+    assert call_count["n"] == 8
+    # Second identical failure must have injected stop_retrying: True
+    assert any('"stop_retrying": true' in str(p) for p in seen_tool_payloads)
+
+    fail_ev = (
+        db_session.query(SmsConversationEvent)
+        .filter(
+            SmsConversationEvent.conversation_id == conv.id,
+            SmsConversationEvent.type == "ai_orchestration_failed",
+        )
+        .first()
+    )
+    assert fail_ev is not None
+    assert fail_ev.meta["turn_count"] == 8
+    assert len(fail_ev.meta["executed_tools"]) == 8
+    assert set(fail_ev.meta["executed_tools"][0].keys()) == {"name", "success", "status"}
+    assert fail_ev.meta["executed_tools"][0]["name"] == "check_availability"
+    assert fail_ev.meta["executed_tools"][0]["success"] is False
+
+
+# ---------------------------------------------------------------------------
+# Soak Fix 2: Wire ai_orchestration_failed Into Closed-Loop Incident Trigger
+# ---------------------------------------------------------------------------
+
+
+def test_soak_fix2_ai_orchestration_failed_triggers_closed_loop_incident_but_handoff_does_not(
+    db_session,
+):
+    from app.models.simulation import SimulationRepairIncident
+    from app.models.sms_outbox import SmsConversationEvent
+    from app.services.simulation.lifecycle_runner import run_single_simulation_tick
+
+    tenant, provider, _service, account, session = _make_sandbox_fixture(db_session)
+    session.autonomous_closed_loop = True
+    session.closed_loop_max_minutes = 60
+    session.closed_loop_max_cycles = 5
+    session.closed_loop_started_at = datetime.now(timezone.utc)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570103",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    # 1. Legitimate ai_handoff_required must NOT trigger a closed-loop incident
+    def _emit_handoff(db, **kwargs):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=tenant.id,
+                conversation_id=conv.id,
+                type="ai_handoff_required",
+                meta={"reason": "customer_requested_staff"},
+            )
+        )
+        db.commit()
+
+    outbound_called = {"n": 0}
+
+    def _spy_outbound(*args, **kwargs):
+        outbound_called["n"] += 1
+
+    with (
+        patch("app.services.simulation.lifecycle_runner._spawn_actor_if_due", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_ai_jobs", side_effect=_emit_handoff),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_outbound_jobs", side_effect=_spy_outbound),
+        patch("app.services.simulation.lifecycle_runner.process_due_booking_reminders", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_arrival_lifecycle_tick", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_repeated_arrival_alerts", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_appointment_workflow_tick", return_value=None),
+        patch("app.services.simulation.lifecycle_runner._progress_actors", return_value=False),
+        patch("app.services.simulation.checkpoint_service.maybe_create_auto_checkpoint", return_value=None),
+    ):
+        asyncio.run(run_single_simulation_tick(db_session, session))
+
+    assert outbound_called["n"] == 1
+    assert db_session.query(SimulationRepairIncident).filter_by(tenant_id=tenant.id).count() == 0
+    assert session.status == "running"
+
+    # 2. Newly created ai_orchestration_failed MUST create incident, pause session, and skip remaining stages
+    def _emit_orch_fail(db, **kwargs):
+        db.add(
+            SmsConversationEvent(
+                tenant_id=tenant.id,
+                conversation_id=conv.id,
+                type="ai_orchestration_failed",
+                meta={"reason": "openai_completion_failed"},
+            )
+        )
+        db.commit()
+
+    with (
+        patch("app.services.simulation.lifecycle_runner._spawn_actor_if_due", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_ai_jobs", side_effect=_emit_orch_fail),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_outbound_jobs", side_effect=_spy_outbound),
+        patch("app.services.simulation.lifecycle_runner.process_due_booking_reminders", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_arrival_lifecycle_tick", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_repeated_arrival_alerts", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_appointment_workflow_tick", return_value=None),
+        patch("app.services.simulation.lifecycle_runner._progress_actors", return_value=False),
+        patch("app.services.simulation.checkpoint_service.maybe_create_auto_checkpoint", return_value=None),
+    ):
+        asyncio.run(run_single_simulation_tick(db_session, session))
+
+    assert outbound_called["n"] == 1  # skipped remaining stages
+    db_session.refresh(session)
+    assert session.status == "paused"
+    inc = db_session.query(SimulationRepairIncident).filter_by(tenant_id=tenant.id).first()
+    assert inc is not None
+    assert inc.stage == "sms_ai_jobs"
+    assert "ai_orchestration_failed (openai_completion_failed)" in (inc.error_summary or "")
+
+
+# ---------------------------------------------------------------------------
+# Soak Fix 3: Stop False unbound_assistant_arrival on Running-Late / In-Transit
+# ---------------------------------------------------------------------------
+
+
+def test_soak_fix3_signal_customer_arrival_blocks_in_transit_but_allows_physical_presence(
+    db_session,
+):
+    from app.services.assistant.tools import signal_customer_arrival_tool
+
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570104",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    # Running late / stuck in traffic -> not_arrived (must NOT return needs_review)
+    for msg in (
+        "Sorry I'm running late, stuck in traffic!",
+        "On my way, be there in 10 mins",
+        "ETA 15 minutes late due to traffic",
+    ):
+        ctx = RuntimeContext(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            channel_type="sms",
+            channel_account_id=account.id,
+            conversation_id=conv.id,
+        )
+        ctx.add_turn(role="user", content=msg, source="client")
+        res = signal_customer_arrival_tool(ctx, db=db_session)
+        assert res["success"] is False
+        assert res["status"] == "not_arrived"
+
+    # Physical presence -> still returns needs_review
+    ctx_arrived = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        channel_type="sms",
+        channel_account_id=account.id,
+        conversation_id=conv.id,
+    )
+    ctx_arrived.add_turn(role="user", content="Traffic was awful but I'm here outside now!", source="client")
+    res_arrived = signal_customer_arrival_tool(ctx_arrived, db=db_session)
+    assert res_arrived["success"] is False
+    assert res_arrived["status"] == "needs_review"
+
+
+# ---------------------------------------------------------------------------
+# Soak Fix 4: Tighten _requires_verified_dynamic_data Against False Positives
+# ---------------------------------------------------------------------------
+
+
+def test_soak_fix4_requires_verified_dynamic_data_intent_accuracy():
+    from app.services.sms.ai_orchestrator import _requires_verified_dynamic_data
+
+    # True positives (live schedule / booking mutations)
+    for msg in (
+        "Are you available tomorrow at 3pm?",
+        "Are you free at 4pm today?",
+        "What times do you have open today?",
+        "Do you have any open slots tomorrow?",
+        "Can I book an appointment tomorrow?",
+        "Please cancel my booking",
+        "I need to reschedule my appointment",
+        "Can we move my booking to Friday?",
+        "I need to cancel today",
+    ):
+        assert _requires_verified_dynamic_data(msg) is True, f"Expected True for: {msg}"
+
+    # False-positive regressions that MUST be False
+    for msg in (
+        "What options available do you have?",
+        "What services are available?",
+        "What themes are available?",
+        "What is your typical availability?",
+        "I really appreciate your availability!",
+        "Can you work with me on that price for the 11:00 PM slot?",
+        "Is my privacy guaranteed for the 4:30 PM slot?",
+        "What is your cancellation policy?",
+        "What's your cancel policy?",
+        "What if I need to cancel?",
+        "What is your policy on cancel?",
+        "Do you offer herbal tea?",
+    ):
+        assert _requires_verified_dynamic_data(msg) is False, f"Expected False for: {msg}"
+
+
+# ---------------------------------------------------------------------------
+# Soak Fix 5: Greeting Name Resolution & Worker Stdout Logging
+# ---------------------------------------------------------------------------
+
+
+def test_soak_fix5_worker_logging_configures_stdout_and_logs_startup(capsys):
+    import logging
+    from app import worker
+
+    worker.setup_worker_logging()
+    root = logging.getLogger()
+    assert root.level == logging.INFO
+    assert len(root.handlers) == 1
+
+    async def _noop_worker(stop_event):
+        return None
+
+    with patch.dict(
+        "app.worker.__dict__",
+        {"start_sms_outbox_worker": _noop_worker},
+    ):
+        asyncio.run(worker.run("sms"))
+
+    captured = capsys.readouterr().out
+    assert "worker_started role=sms" in captured

@@ -12,6 +12,7 @@ import asyncio
 from datetime import date, datetime, timedelta, timezone
 import inspect
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -910,6 +911,24 @@ def check_exact_time_tool(
     }
 
 
+_IN_TRANSIT_ARRIVAL_RE = re.compile(
+    r"\b(?:running late|stuck in traffic|minutes late|mins late|on my way|be there in|eta|delayed|traffic)\b",
+    re.IGNORECASE,
+)
+_PHYSICAL_PRESENCE_ARRIVAL_RE = re.compile(
+    r"(?:i'm here|\bim here\b|\bhere now\b|\boutside\b|\bat the door\b|\bin the lobby\b|\barrived\b|\bbuzz me in\b)",
+    re.IGNORECASE,
+)
+
+
+def _latest_user_message_text(context: RuntimeContext) -> str:
+    """Return the latest customer/user message text from runtime_context.message_history."""
+    for turn in reversed(getattr(context, "message_history", None) or []):
+        if getattr(turn, "role", None) == "user" or getattr(turn, "source", None) == "client":
+            return str(getattr(turn, "content", "") or "")
+    return ""
+
+
 def signal_customer_arrival_tool(
     context: RuntimeContext, note: Optional[str] = None, db: Optional[Session] = None,
 ) -> Dict[str, Any]:
@@ -918,6 +937,20 @@ def signal_customer_arrival_tool(
         return {"error":"Database session required.","success":False}
     if context.get_flag("is_simulation", False) or context.channel_type != "sms" or context.conversation_id is None:
         return {"error":"Arrival signaling is only permitted for live SMS conversations.","success":False}
+    latest_user_text = _latest_user_message_text(context)
+    if (
+        latest_user_text
+        and _IN_TRANSIT_ARRIVAL_RE.search(latest_user_text)
+        and not _PHYSICAL_PRESENCE_ARRIVAL_RE.search(latest_user_text)
+    ):
+        return {
+            "success": False,
+            "status": "not_arrived",
+            "error": (
+                "Customer is running late / in transit, not yet physically arrived. "
+                "Reply warmly and normally without signaling arrival."
+            ),
+        }
     from ...models.sms_conversation import SmsConversation
     try:
         conv_id=int(context.conversation_id)
@@ -1676,7 +1709,11 @@ SIGNAL_CUSTOMER_ARRIVAL_TOOL_DEFINITION: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "signal_customer_arrival",
-        "description": "Request staff review when an SMS arrival cannot be bound to a specific appointment. Ordinary arrival phrases are handled by the guarded SMS intake path.",
+        "description": (
+            "Request staff review ONLY when the customer explicitly states they are physically present right now "
+            "(e.g., outside, at the door, in the lobby, or arrived) and the SMS cannot be bound to a specific appointment. "
+            "NEVER call this for customers who are running late, stuck in traffic, on their way, giving an ETA update, or rescheduling."
+        ),
         "parameters": {
             "type": "object",
             "properties": {

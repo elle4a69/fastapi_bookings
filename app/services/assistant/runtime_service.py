@@ -167,6 +167,17 @@ class AssistantRuntimeUnavailableError(RuntimeError):
 class AssistantRuntimeUpstreamError(RuntimeError):
     """Raised when an upstream LLM call fails during assistant turn execution."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        executed_tools: Optional[List[Dict[str, Any]]] = None,
+        turn_count: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.executed_tools: List[Dict[str, Any]] = list(executed_tools or [])
+        self.turn_count: Optional[int] = turn_count
+
 
 @dataclass
 class RuntimeTurnResult:
@@ -608,8 +619,9 @@ class AssistantRuntimeService:
         )
         executed_tools_audit: List[Dict[str, Any]] = []
         tool_outputs: List[Dict[str, Any]] = []
+        failed_tool_calls: set[tuple[str, str]] = set()
         turn_count = 0
-        max_tool_turns = 6
+        max_tool_turns = 8
         reply_text = ""
 
         # Determine whether OpenAI execution is available
@@ -695,12 +707,27 @@ class AssistantRuntimeService:
                         parsed_args = {}
 
                     # Server-enforced tool execution
+                    canonical_args_json = json.dumps(parsed_args, sort_keys=True, default=str)
+                    call_key = (func_name, canonical_args_json)
+                    already_failed = call_key in failed_tool_calls
+
                     tool_result = tool_engine.execute_tool(
                         tool_name=func_name,
                         arguments=parsed_args,
                         context=runtime_context,
                         db=db,
                     )
+
+                    if isinstance(tool_result, dict) and tool_result.get("success") is False:
+                        if already_failed:
+                            tool_result = dict(tool_result)
+                            tool_result["stop_retrying"] = True
+                            tool_result["retry_guidance"] = (
+                                "This exact tool call already failed with the same arguments. "
+                                "Do not call it again; choose a different valid option or reply to the customer."
+                            )
+                        else:
+                            failed_tool_calls.add(call_key)
 
                     call_id = getattr(tc, "id", f"call_{turn_count}_{func_name}")
                     res_json = json.dumps(tool_result)
@@ -745,8 +772,18 @@ class AssistantRuntimeService:
             raise
         except Exception as exc:
             logger.exception("AssistantRuntimeService model loop execution error")
+            sanitized_tools = [
+                {
+                    "name": str(t.get("name") or t.get("tool_name") or "unknown"),
+                    "success": bool(t.get("success", False)),
+                    "status": str(t.get("status") or ("success" if t.get("success") else "error")),
+                }
+                for t in executed_tools_audit
+            ]
             raise AssistantRuntimeUpstreamError(
-                f"Assistant LLM call failed: {exc}"
+                f"Assistant LLM call failed: {exc}",
+                executed_tools=sanitized_tools,
+                turn_count=turn_count,
             ) from exc
 
         if not reply_text:
@@ -771,8 +808,18 @@ class AssistantRuntimeService:
                 if flags.get("booking_confirmed") or flags.get("confirmation_sms_enqueued"):
                     booking_action_completed = True
             if not booking_action_completed:
+                sanitized_tools = [
+                    {
+                        "name": str(t.get("name") or t.get("tool_name") or "unknown"),
+                        "success": bool(t.get("success", False)),
+                        "status": str(t.get("status") or ("success" if t.get("success") else "error")),
+                    }
+                    for t in executed_tools_audit
+                ]
                 raise AssistantRuntimeUpstreamError(
-                    "Assistant LLM completed without producing a reply."
+                    "Assistant LLM completed without producing a reply.",
+                    executed_tools=sanitized_tools,
+                    turn_count=turn_count,
                 )
 
         # Serialize style examples used

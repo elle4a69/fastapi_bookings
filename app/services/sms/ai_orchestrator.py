@@ -793,17 +793,20 @@ async def run_ai_orchestration(
         db.commit()
         return True
 
-    def _fail_closed(reason: str) -> bool:
+    def _fail_closed(reason: str, extra_meta: Optional[Dict[str, Any]] = None) -> bool:
         conversation.state = "needs-review"
+        meta: Dict[str, Any] = {
+            "reason": reason,
+            "requires_review": True,
+            "ai_mode": effective_ai_mode,
+        }
+        if extra_meta:
+            meta.update(extra_meta)
         event = SmsConversationEvent(
             tenant_id=conversation.tenant_id,
             conversation_id=conversation.id,
             type="ai_orchestration_failed",
-            meta={
-                "reason": reason,
-                "requires_review": True,
-                "ai_mode": effective_ai_mode,
-            },
+            meta=meta,
         )
         db.add(event)
         db.commit()
@@ -897,12 +900,30 @@ async def run_ai_orchestration(
             verified_via_tools = bool(turn_result.executed_tools)
         else:
             ai_reply = await call_openai_chat_completions(db, account, conversation, combined_body, turn_ref, burst_messages=burst_msgs)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "OpenAI completion failed for SMS conversation %s; failing closed to staff review.",
             conversation.id,
         )
-        return _fail_closed("openai_completion_failed")
+        extra_meta: Dict[str, Any] = {}
+        from ..assistant.runtime_service import AssistantRuntimeUpstreamError
+
+        if isinstance(exc, AssistantRuntimeUpstreamError):
+            raw_tools = getattr(exc, "executed_tools", None)
+            if isinstance(raw_tools, list):
+                extra_meta["executed_tools"] = [
+                    {
+                        "name": str(t.get("name") or t.get("tool_name") or "unknown"),
+                        "success": bool(t.get("success", False)),
+                        "status": str(t.get("status") or ("success" if t.get("success") else "error")),
+                    }
+                    for t in raw_tools
+                    if isinstance(t, dict)
+                ]
+            exc_turn_count = getattr(exc, "turn_count", None)
+            if exc_turn_count is not None:
+                extra_meta["turn_count"] = int(exc_turn_count)
+        return _fail_closed("openai_completion_failed", extra_meta=extra_meta or None)
 
     ai_reply = strip_internal_timestamp_prefixes(ai_reply or "")
     if not ai_reply:
@@ -1341,19 +1362,64 @@ async def call_openai_chat_completions(
         raise
 
 
+_DYNAMIC_POLICY_EXCLUSION_RE = re.compile(
+    r"\b(?:"
+    r"cancellation\s+policy"
+    r"|cancel(?:ling|lation)?\s+policy"
+    r"|reschedul(?:e|ing)\s+policy"
+    r"|policy\s+(?:on|for|around|about)\s+(?:cancel(?:ling|lation)?|reschedul(?:e|ing))"
+    r"|what\s+if\s+i\s+(?:need|have)\s+to\s+(?:cancel|reschedule)"
+    r"|if\s+i\s+(?:need|have)\s+to\s+(?:cancel|reschedule)\b[^.?]*\?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DYNAMIC_NON_SCHEDULE_AVAILABILITY_RE = re.compile(
+    r"\b(?:"
+    r"(?:options|services|themes|packages|treatments|addons|add-ons|styles|extras|modes)\s+(?:are\s+)?available"
+    r"|typical\s+availability"
+    r"|usual\s+availability"
+    r"|general\s+availability"
+    r"|appreciate\b[^.?!]{0,40}\bavailability"
+    r"|thanks?\s+for\b[^.?!]{0,40}\bavailability"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DYNAMIC_SCHEDULE_INTENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:are\s+you|you)\s+(?:free|available)\b"
+    r"|\b(?:free|available)\s+(?:at\s+\d|today|tonight|tomorrow|this\s+(?:morning|afternoon|evening|week|weekend)|next\s+\w+|on\s+(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b"
+    r"|\b(?:is|would)\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|today|tonight|tomorrow|this\s+\w+|next\s+\w+|(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b[^.?!]{0,30}\b(?:available|free|open)\b"
+    r"|\b(?:any|what|do\s+you\s+have(?:\s+any)?|got\s+any|have\s+any)\s+(?:open\s+)?(?:times?|slots?|openings?|availability)\b"
+    r"|\bwhat(?:'s|\s+is)\s+your\s+availability\b"
+    r"|\b(?:open|free|available)\s+slots?\b"
+    r"|\bslots?\s+(?:are\s+)?(?:open|free|available)\b"
+    r"|\b(?:have|got)\s+a\s+slot\b"
+    r"|\bbook\s+(?:an?\s+)?(?:appointment|session|booking|time|slot)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DYNAMIC_BOOKING_MUTATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:cancel|reschedule|move|change)\s+(?:my|our|the|this|today'?s|tomorrow'?s)\s+(?:booking|appointment|session|time|slot|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b"
+    r"|\b(?:need|have|want|would\s+like|like)\s+to\s+(?:cancel|reschedule)\b"
+    r"|\bcan\s+i\s+(?:cancel|reschedule)\b"
+    r"|\bplease\s+(?:cancel|reschedule)\b"
+    r"|\breschedule\s+(?:to|for)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _requires_verified_dynamic_data(message_body: str) -> bool:
-    normalized = message_body.lower()
-    dynamic_terms = (
-        "available",
-        "availability",
-        "slot",
-        "free at",
-        "any openings",
-        "what times",
-        "book an appointment",
-        "cancel",
-        "reschedule",
-        "move my booking",
-        "change my booking",
-    )
-    return any(term in normalized for term in dynamic_terms)
+    if not message_body:
+        return False
+    schedule_text = _DYNAMIC_NON_SCHEDULE_AVAILABILITY_RE.sub(" ", message_body)
+    if _DYNAMIC_SCHEDULE_INTENT_RE.search(schedule_text):
+        return True
+    mutation_text = _DYNAMIC_POLICY_EXCLUSION_RE.sub(" ", message_body)
+    if _DYNAMIC_BOOKING_MUTATION_RE.search(mutation_text):
+        return True
+    return False

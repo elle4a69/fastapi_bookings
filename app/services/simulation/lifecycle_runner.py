@@ -19,7 +19,7 @@ import random
 import secrets
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
@@ -37,6 +37,7 @@ from ...models import (
     SmsAccount,
     SmsArrivalSession,
     SmsConversation,
+    SmsConversationEvent,
     SmsMessage,
     Tenant,
 )
@@ -1148,6 +1149,17 @@ async def run_single_simulation_tick(
                 ),
             ),
         ):
+            prev_max_fail_event_id: Optional[int] = None
+            if stage_name == "sms_ai_jobs":
+                prev_max_fail_event_id = (
+                    db.query(func.max(SmsConversationEvent.id))
+                    .filter(
+                        SmsConversationEvent.tenant_id == tid,
+                        SmsConversationEvent.type == "ai_orchestration_failed",
+                    )
+                    .scalar()
+                    or 0
+                )
             try:
                 res = runner()
                 if asyncio.iscoroutine(res):
@@ -1156,6 +1168,30 @@ async def run_single_simulation_tick(
             except Exception as exc:
                 if _handle_tick_stage_error(db, session, stage_name=stage_name, exc=exc):
                     return
+                continue
+
+            if stage_name == "sms_ai_jobs":
+                new_fail_events = (
+                    db.query(SmsConversationEvent)
+                    .filter(
+                        SmsConversationEvent.tenant_id == tid,
+                        SmsConversationEvent.type == "ai_orchestration_failed",
+                        SmsConversationEvent.id > (prev_max_fail_event_id or 0),
+                    )
+                    .order_by(SmsConversationEvent.id.asc())
+                    .all()
+                )
+                if new_fail_events:
+                    reasons = sorted(
+                        {
+                            str((ev.meta or {}).get("reason") or "unknown").strip().lower()
+                            for ev in new_fail_events
+                        }
+                    )
+                    reason_str = ",".join(reasons) or "unknown"
+                    fail_exc = RuntimeError(f"ai_orchestration_failed ({reason_str})")
+                    if _handle_tick_stage_error(db, session, stage_name="sms_ai_jobs", exc=fail_exc):
+                        return
 
         # 3. Synthetic client reactions & lifecycle progression
         aborted_for_incident = await _progress_actors(db, session, account, vnow)

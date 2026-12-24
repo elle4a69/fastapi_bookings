@@ -27,9 +27,15 @@ def test_booking_name_used_across_arrival_workflow_and_notifications(db_session,
     assert names() == ('Appointment Name',) * 3
     assert workflow._display_context(db_session, booking)[2] == 'Appointment'
     booking.client_name = None
-    assert names() == ('name not recorded',) * 3
+    assert names() == ('name not recorded', 'name not recorded', 'Profile Alias')
     assert workflow._display_context(db_session, booking)[2] is None
     assert client.name == 'Profile Alias'
+    client.name = 'name not recorded'
+    assert _build_template_variables(db_session, booking=booking, client=client,
+        tenant=env['tenant_a'], arrival_link=None, now_utc=env['now'])['name'] == 'there'
+    client.name = None
+    assert _build_template_variables(db_session, booking=booking, client=client,
+        tenant=env['tenant_a'], arrival_link=None, now_utc=env['now'])['name'] == 'there'
 
 
 def test_staff_facing_booking_names_scrub_numbers(db_session, wf_env):

@@ -382,6 +382,18 @@ def _resolve_rule_template(
     return None, default_body
 
 
+def _resolve_greeting_name(booking: Booking, client: Optional[Client]) -> str:
+    """Resolve a customer greeting name without leaking internal sentinels."""
+    for raw in (
+        getattr(booking, "client_name", None),
+        getattr(client, "name", None) if client is not None else None,
+    ):
+        candidate = (raw or "").strip()
+        if candidate and candidate.lower() != "name not recorded":
+            return candidate
+    return "there"
+
+
 def _build_template_variables(
     db: Session,
     *,
@@ -411,7 +423,7 @@ def _build_template_variables(
         now_utc=now_utc,
     )
     return {
-        "name": (booking.client_name or "").strip() or "name not recorded",
+        "name": _resolve_greeting_name(booking, client),
         "service": (service_obj.name if service_obj else "your appointment"),
         "provider": (provider_obj.name if provider_obj else "our team"),
         **time_tokens,

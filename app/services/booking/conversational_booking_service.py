@@ -198,13 +198,14 @@ def _check_slot_conflicts(
     padded_start = start_time - timedelta(minutes=buf_before)
     padded_end = end_time + timedelta(minutes=buf_after)
 
+    buffer_prefilter_margin = timedelta(minutes=120)
     active_bookings = (
         db.query(Booking)
         .filter(
             Booking.provider_id == provider_obj.id,
             Booking.status != BookingStatus.CANCELLED,
-            Booking.start_time < padded_end,
-            Booking.end_time > padded_start,
+            Booking.start_time < padded_end + buffer_prefilter_margin,
+            Booking.end_time > padded_start - buffer_prefilter_margin,
         )
         .all()
     )
@@ -686,14 +687,17 @@ def confirm_sms_booking_proposal(
     start_time_utc = _ensure_utc(proposal.start_time)
     end_time_utc = _ensure_utc(proposal.end_time)
 
-    if start_time_utc < now_utc + timedelta(minutes=30):
+    from ..sms.operational_settings_service import get_min_booking_notice_minutes
+
+    min_notice = get_min_booking_notice_minutes(db, tenant_id)
+    if min_notice > 0 and start_time_utc < now_utc + timedelta(minutes=min_notice):
         proposal.status = "expired"
         proposal.updated_at = now_utc
         db.commit()
         return {
             "success": False,
             "status": "expired",
-            "error": "Booking start time no longer satisfies the 30-minute minimum lead time.",
+            "error": f"Booking start time no longer satisfies the {min_notice}-minute minimum lead time.",
         }
 
     try:
