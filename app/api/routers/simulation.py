@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Optional
+import hmac
+import inspect
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
-from ...api.deps import get_current_admin, get_current_tenant
+from ...api.deps import get_current_admin, get_current_tenant, get_current_user
 from ...core.clock import set_cached_sandbox_clock
+from ...core.config import settings
 from ...db.database import get_db
 from ...models.simulation import (
     DEFAULT_BEHAVIOR_WEIGHTS,
     SimulationActor,
     SimulationEvent,
+    SimulationRepairIncident,
     SimulationSession,
 )
 from ...models.tenant import Tenant
@@ -28,12 +32,20 @@ from ...schemas.simulation import (
     SimulationCheckpointResponse,
     SimulationConfigPatchRequest,
     SimulationEventResponse,
+    SimulationIncidentClaimRequest,
+    SimulationIncidentClaimResponse,
+    SimulationIncidentPatchRequest,
+    SimulationRepairIncidentListResponse,
+    SimulationRepairIncidentResponse,
     SimulationResetRequest,
+    SimulationRewindAndResumeRequest,
     SimulationRewindRequest,
     SimulationSessionResponse,
     SimulationStartRequest,
     SimulationStateResponse,
     SimulationStepRequest,
+    SimulationWatcherHeartbeatRequest,
+    SimulationWatcherHeartbeatResponse,
 )
 from ...services.simulation.checkpoint_service import (
     CheckpointConflictError,
@@ -51,6 +63,16 @@ from ...services.simulation.lifecycle_runner import (
     record_simulation_event,
     step_simulation,
 )
+from ...services.simulation.repair_service import (
+    RepairConflictError,
+    RepairNotFoundError,
+    claim_next_pending_incident,
+    compute_closed_loop_status,
+    list_repair_incidents,
+    record_watcher_heartbeat,
+    rewind_and_resume_after_fix,
+    update_repair_incident,
+)
 from ...services.simulation.sandbox_cloner import compute_next_business_day_0900_utc
 from ...services.simulation.sandbox_reset import (
     SandboxResetConflictError,
@@ -66,6 +88,88 @@ def _require_sandbox_tenant(tenant: Tenant) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Simulation Harness mutations are only permitted on sandbox tenants.",
         )
+
+
+async def get_simulation_admin_or_watcher(
+    request: Request,
+    x_simulation_watcher_token: Optional[str] = Header(
+        default=None, alias="X-Simulation-Watcher-Token"
+    ),
+    x_token: Optional[str] = Header(default=None, alias="X-Token"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Authenticate either the sandbox-only local repair watcher or an admin user.
+
+    Deliberately does NOT declare ``Depends(get_current_admin)`` in its signature so
+    watcher requests carrying ``X-Simulation-Watcher-Token`` are evaluated without
+    requiring a JWT access token.
+    """
+    if x_simulation_watcher_token is not None:
+        expected = (settings.SIMULATION_WATCHER_TOKEN or "").strip()
+        if not expected:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Simulation watcher token is not configured.",
+            )
+        if not x_simulation_watcher_token.strip() or not hmac.compare_digest(
+            x_simulation_watcher_token, expected
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid simulation watcher token.",
+            )
+        if not getattr(tenant, "is_sandbox", False):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Simulation watcher access is restricted to sandbox tenants.",
+            )
+        return {"mode": "watcher", "user": None}
+
+    override = request.app.dependency_overrides.get(get_current_admin)
+    if override is not None:
+        resolved = override()
+        if inspect.isawaitable(resolved):
+            resolved = await resolved
+        return {"mode": "admin", "user": resolved}
+
+    user = await get_current_user(
+        request=request,
+        x_token=x_token,
+        authorization=authorization,
+        tenant=tenant,
+        db=db,
+    )
+    admin_user = await get_current_admin(current_user=user)
+    return {"mode": "admin", "user": admin_user}
+
+
+def _serialize_incident(incident: SimulationRepairIncident) -> SimulationRepairIncidentResponse:
+    raw_files = incident.changed_files_json
+    changed_files = [str(f) for f in raw_files] if isinstance(raw_files, list) else []
+    return SimulationRepairIncidentResponse(
+        id=incident.id,
+        status=incident.status,
+        stage=incident.stage,
+        error_fingerprint=incident.error_fingerprint,
+        error_summary=incident.error_summary,
+        checkpoint_id=incident.checkpoint_id,
+        trigger_event_id=incident.trigger_event_id,
+        cycle_number=int(getattr(incident, "cycle_number", 1) or 1),
+        watcher_id=incident.watcher_id,
+        root_cause_summary=incident.root_cause_summary,
+        fix_summary=incident.fix_summary,
+        commit_hash=incident.commit_hash,
+        changed_files=changed_files,
+        test_summary=incident.test_summary,
+        audit_verdict=incident.audit_verdict,
+        verification_status=incident.verification_status,
+        failure_reason=incident.failure_reason,
+        created_at=_as_utc(incident.created_at),
+        claimed_at=_as_utc(incident.claimed_at) if incident.claimed_at else None,
+        completed_at=_as_utc(incident.completed_at) if incident.completed_at else None,
+    )
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -114,12 +218,17 @@ def _merge_behavior_weights(
     return merged
 
 
-def _serialize_session(session: SimulationSession) -> SimulationSessionResponse:
+def _serialize_session(
+    session: SimulationSession,
+    *,
+    closed_loop: Optional[dict[str, Any]] = None,
+) -> SimulationSessionResponse:
     raw_weights = dict(DEFAULT_BEHAVIOR_WEIGHTS)
     if isinstance(session.behavior_weights_json, dict):
         for k in raw_weights:
             if k in session.behavior_weights_json and session.behavior_weights_json[k] is not None:
                 raw_weights[k] = int(session.behavior_weights_json[k])
+    cl = closed_loop or {}
     return SimulationSessionResponse(
         id=session.id,
         tenant_id=session.tenant_id,
@@ -151,6 +260,28 @@ def _serialize_session(session: SimulationSession) -> SimulationSessionResponse:
             if getattr(session, "last_checkpoint_virtual_at", None)
             else None
         ),
+        autonomous_closed_loop=bool(
+            cl.get("autonomous_closed_loop", getattr(session, "autonomous_closed_loop", False))
+        ),
+        closed_loop_max_minutes=int(
+            cl.get("closed_loop_max_minutes", getattr(session, "closed_loop_max_minutes", 60) or 60)
+        ),
+        closed_loop_max_cycles=int(
+            cl.get("closed_loop_max_cycles", getattr(session, "closed_loop_max_cycles", 5) or 5)
+        ),
+        closed_loop_started_at=cl.get("closed_loop_started_at"),
+        closed_loop_cycles_used=int(
+            cl.get("closed_loop_cycles_used", getattr(session, "closed_loop_cycles_used", 0) or 0)
+        ),
+        closed_loop_stop_reason=cl.get(
+            "closed_loop_stop_reason", getattr(session, "closed_loop_stop_reason", None)
+        ),
+        closed_loop_expires_at=cl.get("closed_loop_expires_at"),
+        closed_loop_remaining_seconds=cl.get("closed_loop_remaining_seconds"),
+        last_watcher_heartbeat_at=cl.get("last_watcher_heartbeat_at"),
+        watcher_online=bool(cl.get("watcher_online", False)),
+        pending_incidents_count=int(cl.get("pending_incidents_count", 0)),
+        fixed_incidents_count=int(cl.get("fixed_incidents_count", 0)),
         created_at=_as_utc(session.created_at) if session.created_at else None,
         updated_at=_as_utc(session.updated_at) if session.updated_at else None,
     )
@@ -178,13 +309,15 @@ def _build_state_response(
     if category:
         ev_query = ev_query.filter(SimulationEvent.category == category)
     events = ev_query.order_by(SimulationEvent.id.desc()).limit(limit).all()
+    cl = compute_closed_loop_status(db, session)
 
     return SimulationStateResponse(
         is_sandbox=True,
         tenant_timezone=tenant.timezone or "Australia/Sydney",
-        session=_serialize_session(session),
+        session=_serialize_session(session, closed_loop=cl),
         actors=[SimulationActorResponse.model_validate(a) for a in actors],
         events=[SimulationEventResponse.model_validate(e) for e in events],
+        **cl,
     )
 
 
@@ -351,6 +484,20 @@ def patch_simulation_config(
         )
     if payload.max_checkpoints is not None:
         session.max_checkpoints = int(payload.max_checkpoints)
+    if payload.closed_loop_max_minutes is not None:
+        session.closed_loop_max_minutes = int(payload.closed_loop_max_minutes)
+    if payload.closed_loop_max_cycles is not None:
+        session.closed_loop_max_cycles = int(payload.closed_loop_max_cycles)
+    if payload.autonomous_closed_loop is not None:
+        prev_enabled = bool(getattr(session, "autonomous_closed_loop", False))
+        new_enabled = bool(payload.autonomous_closed_loop)
+        session.autonomous_closed_loop = new_enabled
+        if not prev_enabled and new_enabled:
+            session.closed_loop_started_at = datetime.now(timezone.utc)
+            session.closed_loop_cycles_used = 0
+            session.closed_loop_stop_reason = None
+        elif prev_enabled and not new_enabled:
+            session.closed_loop_stop_reason = "manual_disable"
 
     record_simulation_event(
         db,
@@ -364,6 +511,9 @@ def patch_simulation_config(
             "replay_recorded_turns": session.replay_recorded_turns,
             "auto_checkpoint_interval_sim_minutes": session.auto_checkpoint_interval_sim_minutes,
             "max_checkpoints": session.max_checkpoints,
+            "autonomous_closed_loop": session.autonomous_closed_loop,
+            "closed_loop_max_minutes": session.closed_loop_max_minutes,
+            "closed_loop_max_cycles": session.closed_loop_max_cycles,
         },
     )
     db.commit()
@@ -494,4 +644,150 @@ def reset_simulation_endpoint(
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
+    return _build_state_response(db, tenant, session)
+
+
+@router.post("/watcher/heartbeat", response_model=SimulationWatcherHeartbeatResponse)
+def watcher_heartbeat_endpoint(
+    payload: Optional[SimulationWatcherHeartbeatRequest] = None,
+    auth: dict[str, Any] = Depends(get_simulation_admin_or_watcher),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationWatcherHeartbeatResponse:
+    """Record a local repair watcher heartbeat and optionally extend an active incident lease."""
+    _require_sandbox_tenant(tenant)
+    session = _ensure_session(db, tenant)
+    result = record_watcher_heartbeat(
+        db,
+        session,
+        watcher_id=payload.watcher_id if payload else None,
+        active_incident_id=payload.active_incident_id if payload else None,
+        claim_token=payload.claim_token if payload else None,
+    )
+    return SimulationWatcherHeartbeatResponse(**result)
+
+
+@router.get("/incidents", response_model=SimulationRepairIncidentListResponse)
+def list_simulation_incidents_endpoint(
+    limit: int = Query(default=100, ge=1, le=200),
+    auth: dict[str, Any] = Depends(get_simulation_admin_or_watcher),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationRepairIncidentListResponse:
+    """List persistent closed-loop repair incidents; returns empty list for admin on live tenants."""
+    if not getattr(tenant, "is_sandbox", False):
+        return SimulationRepairIncidentListResponse(incidents=[], total=0)
+    _ensure_session(db, tenant)
+    items, total = list_repair_incidents(db, tenant.id, limit=limit)
+    return SimulationRepairIncidentListResponse(
+        incidents=[_serialize_incident(item) for item in items],
+        total=total,
+    )
+
+
+@router.post(
+    "/incidents/claim-next",
+    response_model=SimulationIncidentClaimResponse,
+    responses={204: {"description": "No pending or lease-expired repair incidents"}},
+)
+def claim_next_simulation_incident_endpoint(
+    payload: SimulationIncidentClaimRequest,
+    auth: dict[str, Any] = Depends(get_simulation_admin_or_watcher),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Atomically claim the oldest pending or expired-lease repair incident."""
+    _require_sandbox_tenant(tenant)
+    session = _ensure_session(db, tenant)
+    incident = claim_next_pending_incident(
+        db,
+        tenant.id,
+        watcher_id=payload.watcher_id,
+        lease_minutes=payload.lease_minutes,
+    )
+    if incident is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    recent_events = (
+        db.query(SimulationEvent)
+        .filter(SimulationEvent.session_id == session.id)
+        .order_by(SimulationEvent.id.desc())
+        .limit(25)
+        .all()
+    )
+    return SimulationIncidentClaimResponse(
+        incident=_serialize_incident(incident),
+        claim_token=incident.claim_token or "",
+        lease_expires_at=_as_utc(incident.lease_expires_at)
+        if incident.lease_expires_at
+        else datetime.now(timezone.utc),
+        error_type=incident.error_type,
+        error_details_json=incident.error_details_json,
+        recent_events=[SimulationEventResponse.model_validate(e) for e in recent_events],
+    )
+
+
+@router.patch("/incidents/{incident_id}", response_model=SimulationRepairIncidentResponse)
+def patch_simulation_incident_endpoint(
+    incident_id: int,
+    payload: SimulationIncidentPatchRequest,
+    auth: dict[str, Any] = Depends(get_simulation_admin_or_watcher),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationRepairIncidentResponse:
+    """Update a repair incident's diagnosis, fix summary, verdicts, or terminal status."""
+    _require_sandbox_tenant(tenant)
+    _ensure_session(db, tenant)
+    try:
+        incident = update_repair_incident(
+            db,
+            tenant.id,
+            incident_id,
+            is_watcher=(auth.get("mode") == "watcher"),
+            claim_token=payload.claim_token,
+            status=payload.status,
+            root_cause_summary=payload.root_cause_summary,
+            fix_summary=payload.fix_summary,
+            commit_hash=payload.commit_hash,
+            changed_files=payload.changed_files,
+            test_summary=payload.test_summary,
+            test_verdict=payload.test_verdict,
+            audit_verdict=payload.audit_verdict,
+            verification_status=payload.verification_status,
+            failure_reason=payload.failure_reason,
+        )
+    except RepairNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except RepairConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return _serialize_incident(incident)
+
+
+@router.post("/incidents/{incident_id}/rewind-and-resume", response_model=SimulationStateResponse)
+def rewind_and_resume_incident_endpoint(
+    incident_id: int,
+    payload: Optional[SimulationRewindAndResumeRequest] = None,
+    auth: dict[str, Any] = Depends(get_simulation_admin_or_watcher),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: Session = Depends(get_db),
+) -> SimulationStateResponse:
+    """Rewind to pre_error checkpoint with turn replay and resume after verified fix."""
+    _require_sandbox_tenant(tenant)
+    _ensure_session(db, tenant)
+    try:
+        session = rewind_and_resume_after_fix(db, tenant.id, incident_id)
+    except RepairNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (RepairConflictError, CheckpointConflictError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CheckpointNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CheckpointCorruptError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     return _build_state_response(db, tenant, session)

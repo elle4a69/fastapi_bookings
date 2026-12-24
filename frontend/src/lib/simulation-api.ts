@@ -35,6 +35,13 @@ export type SimulationEventCategory =
 
 export type SimulationCheckpointKind = "auto" | "manual" | "pre_error"
 
+export type SimulationRepairIncidentStatus =
+  | "pending"
+  | "in_progress"
+  | "fixed"
+  | "failed"
+  | "skipped"
+
 export interface BehaviorWeights {
   on_time: number
   late: number
@@ -76,8 +83,48 @@ export interface SimulationSession {
   auto_checkpoint_interval_sim_minutes: number
   max_checkpoints: number
   last_checkpoint_virtual_at: string | null
+  autonomous_closed_loop?: boolean
+  closed_loop_max_minutes?: number
+  closed_loop_max_cycles?: number
+  closed_loop_started_at?: string | null
+  closed_loop_cycles_used?: number
+  closed_loop_stop_reason?: string | null
+  closed_loop_expires_at?: string | null
+  closed_loop_remaining_seconds?: number | null
+  last_watcher_heartbeat_at?: string | null
+  watcher_online?: boolean
+  pending_incidents_count?: number
+  fixed_incidents_count?: number
   created_at?: string | null
   updated_at?: string | null
+}
+
+export interface SimulationRepairIncident {
+  id: number
+  status: SimulationRepairIncidentStatus | string
+  stage: string
+  error_fingerprint: string
+  error_summary: string
+  checkpoint_id: number | null
+  trigger_event_id: number | null
+  cycle_number: number
+  watcher_id: string | null
+  root_cause_summary: string | null
+  fix_summary: string | null
+  commit_hash: string | null
+  changed_files: string[]
+  test_summary: string | null
+  audit_verdict: string | null
+  verification_status: string | null
+  failure_reason: string | null
+  created_at: string
+  claimed_at: string | null
+  completed_at: string | null
+}
+
+export interface SimulationIncidentsResponse {
+  incidents: SimulationRepairIncident[]
+  total: number
 }
 
 export interface SimulationCheckpoint {
@@ -176,6 +223,9 @@ export interface SimulationConfigPatchRequest {
   replay_recorded_turns?: boolean
   auto_checkpoint_interval_sim_minutes?: number
   max_checkpoints?: number
+  autonomous_closed_loop?: boolean
+  closed_loop_max_minutes?: number
+  closed_loop_max_cycles?: number
 }
 
 export interface SimulationResetRequest {
@@ -276,6 +326,50 @@ export async function rewindSimulationCheckpoint(
 
 export async function deleteSimulationCheckpoint(checkpointId: number): Promise<void> {
   await apiClient.delete<void>(`/api/admin/simulation/checkpoints/${checkpointId}`)
+}
+
+export async function listSimulationIncidents(
+  limit = 50,
+): Promise<SimulationIncidentsResponse> {
+  const params = new URLSearchParams()
+  if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+    params.set("limit", String(Math.floor(limit)))
+  }
+  const qs = params.toString()
+  return apiClient.get<SimulationIncidentsResponse>(
+    `/api/admin/simulation/incidents${qs ? `?${qs}` : ""}`,
+  )
+}
+
+export function formatRemainingSeconds(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds)) return "—"
+  if (seconds <= 0) return "0m"
+  if (seconds < 60) return "<1m"
+  const totalMinutes = Math.ceil(seconds / 60)
+  if (totalMinutes >= 60 && totalMinutes % 60 !== 0) {
+    const hours = Math.floor(totalMinutes / 60)
+    const mins = totalMinutes % 60
+    return `${hours}h ${mins}m`
+  }
+  return `${totalMinutes}m`
+}
+
+export function formatClosedLoopStopReason(reason: string | null | undefined): string {
+  if (!reason) return ""
+  switch (reason) {
+    case "time_limit_reached":
+      return "Time limit reached"
+    case "cycle_limit_reached":
+      return "Cycle limit reached"
+    case "incident_failed":
+      return "Repair incident failed"
+    case "manual_disable":
+      return "Manually disabled"
+    default:
+      return reason
+        .replace(/_/g, " ")
+        .replace(/^\w/, (c) => c.toUpperCase())
+  }
 }
 
 export function formatCheckpointSize(bytes: number): string {

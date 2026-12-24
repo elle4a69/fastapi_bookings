@@ -57,6 +57,18 @@ class SimulationSessionResponse(BaseModel):
     auto_checkpoint_interval_sim_minutes: int = 30
     max_checkpoints: int = 20
     last_checkpoint_virtual_at: Optional[datetime] = None
+    autonomous_closed_loop: bool = False
+    closed_loop_max_minutes: int = 60
+    closed_loop_max_cycles: int = 5
+    closed_loop_started_at: Optional[datetime] = None
+    closed_loop_cycles_used: int = 0
+    closed_loop_stop_reason: Optional[str] = None
+    closed_loop_expires_at: Optional[datetime] = None
+    closed_loop_remaining_seconds: Optional[int] = None
+    last_watcher_heartbeat_at: Optional[datetime] = None
+    watcher_online: bool = False
+    pending_incidents_count: int = 0
+    fixed_incidents_count: int = 0
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -111,6 +123,18 @@ class SimulationStateResponse(BaseModel):
     session: Optional[SimulationSessionResponse] = None
     actors: List[SimulationActorResponse] = Field(default_factory=list)
     events: List[SimulationEventResponse] = Field(default_factory=list)
+    autonomous_closed_loop: bool = False
+    closed_loop_max_minutes: int = 60
+    closed_loop_max_cycles: int = 5
+    closed_loop_started_at: Optional[datetime] = None
+    closed_loop_cycles_used: int = 0
+    closed_loop_stop_reason: Optional[str] = None
+    closed_loop_expires_at: Optional[datetime] = None
+    closed_loop_remaining_seconds: Optional[int] = None
+    last_watcher_heartbeat_at: Optional[datetime] = None
+    watcher_online: bool = False
+    pending_incidents_count: int = 0
+    fixed_incidents_count: int = 0
 
 
 class SimulationStartRequest(BaseModel):
@@ -139,6 +163,9 @@ class SimulationConfigPatchRequest(BaseModel):
     replay_recorded_turns: Optional[bool] = None
     auto_checkpoint_interval_sim_minutes: Optional[int] = Field(default=None, ge=0, le=240)
     max_checkpoints: Optional[int] = Field(default=None, ge=1, le=100)
+    autonomous_closed_loop: Optional[bool] = None
+    closed_loop_max_minutes: Optional[int] = Field(default=None, ge=5, le=240)
+    closed_loop_max_cycles: Optional[int] = Field(default=None, ge=1, le=20)
 
     @field_validator("behavior_weights")
     @classmethod
@@ -190,3 +217,97 @@ class SimulationRewindRequest(BaseModel):
     """Request body for POST /api/admin/simulation/checkpoints/{id}/rewind."""
 
     replay_recorded_turns: bool = False
+
+
+class SimulationRepairIncidentResponse(BaseModel):
+    """Serialized repair incident for the persistent Autonomous Fix Log."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    status: str
+    stage: str
+    error_fingerprint: str
+    error_summary: str
+    checkpoint_id: Optional[int] = None
+    trigger_event_id: Optional[int] = None
+    cycle_number: int = 1
+    watcher_id: Optional[str] = None
+    root_cause_summary: Optional[str] = None
+    fix_summary: Optional[str] = None
+    commit_hash: Optional[str] = None
+    changed_files: List[str] = Field(default_factory=list)
+    test_summary: Optional[str] = None
+    audit_verdict: Optional[str] = None
+    verification_status: Optional[str] = None
+    failure_reason: Optional[str] = None
+    created_at: datetime
+    claimed_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+
+
+class SimulationRepairIncidentListResponse(BaseModel):
+    """List wrapper for GET /api/admin/simulation/incidents."""
+
+    incidents: List[SimulationRepairIncidentResponse] = Field(default_factory=list)
+    total: int = 0
+
+
+class SimulationWatcherHeartbeatRequest(BaseModel):
+    """Optional payload for POST /api/admin/simulation/watcher/heartbeat."""
+
+    watcher_id: Optional[str] = Field(default=None, max_length=64)
+    active_incident_id: Optional[int] = Field(default=None, ge=1)
+    claim_token: Optional[str] = Field(default=None, max_length=64)
+
+
+class SimulationWatcherHeartbeatResponse(BaseModel):
+    """Response for POST /api/admin/simulation/watcher/heartbeat."""
+
+    ok: bool = True
+    server_time: datetime
+    session_status: str
+    autonomous_closed_loop: bool
+    pending_incidents_count: int = 0
+    fixed_incidents_count: int = 0
+    lease_extended: bool = False
+
+
+class SimulationIncidentClaimRequest(BaseModel):
+    """Request body for POST /api/admin/simulation/incidents/claim-next."""
+
+    watcher_id: str = Field(..., min_length=1, max_length=64)
+    lease_minutes: int = Field(default=20, ge=5, le=120)
+
+
+class SimulationIncidentClaimResponse(BaseModel):
+    """Claimed incident payload returned to the local repair watcher."""
+
+    incident: SimulationRepairIncidentResponse
+    claim_token: str
+    lease_expires_at: datetime
+    error_type: str
+    error_details_json: Optional[Dict[str, Any]] = None
+    recent_events: List[SimulationEventResponse] = Field(default_factory=list)
+
+
+class SimulationIncidentPatchRequest(BaseModel):
+    """Update payload for PATCH /api/admin/simulation/incidents/{incident_id}."""
+
+    claim_token: Optional[str] = Field(default=None, max_length=64)
+    status: Optional[str] = Field(default=None, max_length=24)
+    root_cause_summary: Optional[str] = None
+    fix_summary: Optional[str] = None
+    commit_hash: Optional[str] = Field(default=None, max_length=64)
+    changed_files: Optional[List[str]] = None
+    test_summary: Optional[str] = None
+    test_verdict: Optional[str] = Field(default=None, max_length=32)
+    audit_verdict: Optional[str] = Field(default=None, max_length=32)
+    verification_status: Optional[str] = Field(default=None, max_length=32)
+    failure_reason: Optional[str] = None
+
+
+class SimulationRewindAndResumeRequest(BaseModel):
+    """Optional payload for POST /api/admin/simulation/incidents/{incident_id}/rewind-and-resume."""
+
+    claim_token: Optional[str] = Field(default=None, max_length=64)

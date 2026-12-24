@@ -17,6 +17,7 @@ import { Link, useLocation } from "react-router-dom"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -33,7 +34,11 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { useSimulation } from "@/context/simulation-context"
-import { formatVirtualDateTime } from "@/lib/simulation-api"
+import {
+  formatClosedLoopStopReason,
+  formatRemainingSeconds,
+  formatVirtualDateTime,
+} from "@/lib/simulation-api"
 
 const SPEED_OPTIONS = [1, 5, 15, 30, 60, 120] as const
 
@@ -108,6 +113,17 @@ export function SimulationControlBar() {
 
   const currentSpeedValue = String(Math.round(session.speed_multiplier))
   const hasPresetSpeed = SPEED_OPTIONS.some((v) => String(v) === currentSpeedValue)
+  const closedLoopEnabled = Boolean(session.autonomous_closed_loop)
+  const watcherOnline = Boolean(session.watcher_online)
+  const cyclesUsed = session.closed_loop_cycles_used ?? 0
+  const maxCycles = session.closed_loop_max_cycles ?? 5
+  const remainingLabel =
+    session.closed_loop_remaining_seconds != null
+      ? formatRemainingSeconds(session.closed_loop_remaining_seconds)
+      : `${session.closed_loop_max_minutes ?? 60}m`
+  const stopReason = session.closed_loop_stop_reason
+  const showStopReasonBadge =
+    !closedLoopEnabled && Boolean(stopReason) && stopReason !== "manual_disable"
 
   return (
     <div
@@ -237,6 +253,67 @@ export function SimulationControlBar() {
           <History className="h-3 w-3 text-amber-600 dark:text-amber-400" />
           <span className="hidden md:inline">Rewind Last</span>
         </Button>
+
+        {/* Inline Autonomous Closed-Loop Toggle & Status Pill */}
+        <div className="inline-flex items-center gap-1.5 rounded-md border border-border/60 bg-background/80 px-2 py-0.5">
+          <Checkbox
+            id="sim-bar-auto-fix-loop"
+            checked={closedLoopEnabled}
+            disabled={isMutating}
+            onCheckedChange={(checked) => {
+              void updateConfig({ autonomous_closed_loop: checked === true })
+            }}
+          />
+          <label
+            htmlFor="sim-bar-auto-fix-loop"
+            className="cursor-pointer select-none font-medium text-foreground"
+            title="Pause on error, capture pre_error checkpoint, and allow local repair watcher to fix, verify, and rewind automatically"
+          >
+            Auto-Fix Loop
+          </label>
+        </div>
+
+        {closedLoopEnabled && (
+          <Badge
+            variant="outline"
+            className={`gap-1.5 px-2 py-0.5 text-[11px] font-medium ${
+              watcherOnline
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+            }`}
+            title={
+              watcherOnline
+                ? "Local Windows repair watcher heartbeat is active"
+                : "Watcher offline — run scripts\\start_closed_loop_watcher.ps1 on your PC"
+            }
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                watcherOnline ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+              }`}
+            />
+            <span>{watcherOnline ? "Watcher Online" : "Watcher Offline"}</span>
+            <span className="opacity-60">·</span>
+            <span className="font-mono">
+              {remainingLabel} left · {cyclesUsed}/{maxCycles} cycles
+            </span>
+          </Badge>
+        )}
+
+        {showStopReasonBadge && (
+          <Badge
+            variant="outline"
+            className={`gap-1 px-2 py-0.5 text-[11px] font-medium ${
+              stopReason === "incident_failed"
+                ? "border-destructive/40 bg-destructive/10 text-destructive"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+            }`}
+            title={`Auto-Fix Loop stopped: ${formatClosedLoopStopReason(stopReason)}`}
+          >
+            <AlertTriangle className="h-3 w-3" />
+            <span>Loop Stopped: {formatClosedLoopStopReason(stopReason)}</span>
+          </Badge>
+        )}
       </div>
 
       {/* Right: Live Counters & Dashboard Link */}

@@ -3,13 +3,18 @@ import {
   Activity,
   AlertTriangle,
   BookmarkPlus,
+  Bot,
   CalendarCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   FastForward,
+  FileCode2,
   FlaskConical,
+  GitCommitHorizontal,
   History,
+  Loader2,
   MessageSquareText,
   Pause,
   Play,
@@ -18,9 +23,12 @@ import {
   Save,
   ShieldAlert,
   Square,
+  Terminal,
   Trash2,
   UserCheck,
   Users,
+  Wrench,
+  XCircle,
 } from "lucide-react"
 import { Link } from "react-router-dom"
 
@@ -33,6 +41,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -58,11 +67,14 @@ import { useSimulation } from "@/context/simulation-context"
 import {
   DEFAULT_BEHAVIOR_WEIGHTS,
   formatCheckpointSize,
+  formatClosedLoopStopReason,
+  formatRemainingSeconds,
   formatVirtualDateTime,
   formatVirtualTime,
   type BehaviorWeights,
   type SimulationCheckpoint,
   type SimulationEvent,
+  type SimulationRepairIncident,
 } from "@/lib/simulation-api"
 
 type EventFilterTab = "all" | "errors" | "bookings" | "arrivals" | "late_monitor" | "sms"
@@ -152,6 +164,51 @@ function checkpointMarkerDotClass(cp: SimulationCheckpoint): string {
   return "bg-indigo-500 border-indigo-200 dark:border-indigo-900"
 }
 
+function incidentStatusBadgeClass(status: string): string {
+  switch (status) {
+    case "fixed":
+      return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+    case "in_progress":
+      return "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
+    case "pending":
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+    case "failed":
+      return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+    default:
+      return "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30"
+  }
+}
+
+function incidentStatusLabel(status: string): string {
+  switch (status) {
+    case "fixed":
+      return "Fixed"
+    case "in_progress":
+      return "In Progress"
+    case "pending":
+      return "Pending"
+    case "failed":
+      return "Failed"
+    case "skipped":
+      return "Skipped"
+    default:
+      return status
+  }
+}
+
+function verificationBadgeClass(status: string | null | undefined): string {
+  switch (status) {
+    case "verified":
+      return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+    case "failed":
+      return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+    case "pending":
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+    default:
+      return "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30"
+  }
+}
+
 function matchesEventFilter(event: SimulationEvent, tab: EventFilterTab): boolean {
   switch (tab) {
     case "errors":
@@ -181,8 +238,10 @@ export default function SimulationHarnessPage() {
     actors,
     events,
     checkpoints,
+    incidents,
     activeActorCount,
     refresh,
+    refreshIncidents,
     start,
     pause,
     stop,
@@ -216,6 +275,12 @@ export default function SimulationHarnessPage() {
   const [eventTab, setEventTab] = useState<EventFilterTab>("all")
   const [expandedEventIds, setExpandedEventIds] = useState<Set<number>>(new Set())
 
+  // Phase 3: Autonomous Closed-Loop repair state
+  const [closedLoopMaxMinutes, setClosedLoopMaxMinutes] = useState<number>(60)
+  const [closedLoopMaxCycles, setClosedLoopMaxCycles] = useState<number>(5)
+  const [closedLoopConfigDirty, setClosedLoopConfigDirty] = useState<boolean>(false)
+  const [expandedIncidentIds, setExpandedIncidentIds] = useState<Set<number>>(new Set())
+
   useEffect(() => {
     if (!session) return
     if (!configDirty) {
@@ -226,6 +291,10 @@ export default function SimulationHarnessPage() {
     if (!checkpointConfigDirty) {
       setAutoCheckpointInterval(session.auto_checkpoint_interval_sim_minutes ?? 30)
       setMaxCheckpoints(session.max_checkpoints ?? 20)
+    }
+    if (!closedLoopConfigDirty) {
+      setClosedLoopMaxMinutes(session.closed_loop_max_minutes ?? 60)
+      setClosedLoopMaxCycles(session.closed_loop_max_cycles ?? 5)
     }
     setReplayRecordedTurns(Boolean(session.replay_recorded_turns))
     if (!weightsDirty && session.behavior_weights) {
@@ -239,7 +308,7 @@ export default function SimulationHarnessPage() {
           session.behavior_weights.inquiry_only ?? DEFAULT_BEHAVIOR_WEIGHTS.inquiry_only,
       })
     }
-  }, [session, configDirty, checkpointConfigDirty, weightsDirty])
+  }, [session, configDirty, checkpointConfigDirty, closedLoopConfigDirty, weightsDirty])
 
   const totalWeight = useMemo(
     () =>
@@ -295,6 +364,36 @@ export default function SimulationHarnessPage() {
       }
       return next
     })
+  }
+
+  const toggleIncidentDetails = (incidentId: number) => {
+    setExpandedIncidentIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(incidentId)) {
+        next.delete(incidentId)
+      } else {
+        next.add(incidentId)
+      }
+      return next
+    })
+  }
+
+  const handleToggleClosedLoop = async (checked: boolean) => {
+    await updateConfig({
+      autonomous_closed_loop: checked,
+      closed_loop_max_minutes: Math.min(240, Math.max(5, closedLoopMaxMinutes)),
+      closed_loop_max_cycles: Math.min(20, Math.max(1, closedLoopMaxCycles)),
+    })
+  }
+
+  const handleSaveClosedLoopConfig = async () => {
+    const ok = await updateConfig({
+      closed_loop_max_minutes: Math.min(240, Math.max(5, closedLoopMaxMinutes)),
+      closed_loop_max_cycles: Math.min(20, Math.max(1, closedLoopMaxCycles)),
+    })
+    if (ok) {
+      setClosedLoopConfigDirty(false)
+    }
   }
 
   const handleSavePlaybackConfig = async () => {
@@ -355,6 +454,7 @@ export default function SimulationHarnessPage() {
       setConfigDirty(false)
       setWeightsDirty(false)
       setCheckpointConfigDirty(false)
+      setClosedLoopConfigDirty(false)
       setSelectedCheckpointId(null)
       setPendingRewindCheckpoint(null)
       setExpandedEventIds(new Set())
@@ -429,6 +529,23 @@ export default function SimulationHarnessPage() {
   const isRunning = session.status === "running"
   const isPaused = session.status === "paused"
   const canStep = !isRunning && !isMutating
+  const closedLoopEnabled = Boolean(session.autonomous_closed_loop)
+  const watcherOnline = Boolean(session.watcher_online)
+  const cyclesUsed = session.closed_loop_cycles_used ?? 0
+  const maxCycles = session.closed_loop_max_cycles ?? 5
+  const remainingLabel =
+    session.closed_loop_remaining_seconds != null
+      ? formatRemainingSeconds(session.closed_loop_remaining_seconds)
+      : closedLoopEnabled
+        ? `${session.closed_loop_max_minutes ?? 60}m`
+        : "—"
+  const stopReason = session.closed_loop_stop_reason
+  const pendingIncidentsCount =
+    session.pending_incidents_count ??
+    incidents.filter((inc) => inc.status === "pending" || inc.status === "in_progress").length
+  const fixedIncidentsCount =
+    session.fixed_incidents_count ??
+    incidents.filter((inc) => inc.status === "fixed").length
 
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 pb-8">
@@ -786,6 +903,386 @@ export default function SimulationHarnessPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Autonomous Closed Loop Control Card */}
+      <Card className={closedLoopEnabled ? "border-indigo-500/40" : ""}>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Bot className="h-4 w-4 text-indigo-500" />
+                Autonomous Closed Loop
+              </CardTitle>
+              <CardDescription>
+                Automatically pause on errors, capture a{" "}
+                <code className="rounded bg-muted px-1 py-0.5 text-[11px]">pre_error</code>{" "}
+                checkpoint, dispatch the local repair watcher to fix, test, audit, deploy,
+                and rewind with replay enabled.
+              </CardDescription>
+            </div>
+            <Badge
+              variant="outline"
+              className={`gap-1.5 px-2.5 py-1 text-xs font-medium ${
+                watcherOnline
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  watcherOnline ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+                }`}
+              />
+              {watcherOnline ? "Watcher Online" : "Watcher Offline"}
+            </Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {/* Primary Toggle + Limits Grid */}
+          <div className="grid gap-3 lg:grid-cols-12">
+            <div className="flex items-start gap-3 rounded-lg border bg-muted/30 px-3.5 py-3 lg:col-span-5">
+              <Checkbox
+                id="sim-autonomous-closed-loop"
+                className="mt-0.5"
+                checked={closedLoopEnabled}
+                disabled={isMutating}
+                onCheckedChange={(checked) => {
+                  void handleToggleClosedLoop(checked === true)
+                }}
+              />
+              <div className="space-y-0.5">
+                <Label
+                  htmlFor="sim-autonomous-closed-loop"
+                  className="cursor-pointer text-sm font-semibold"
+                >
+                  Autonomous Closed Loop
+                </Label>
+                <p className="text-xs text-muted-foreground leading-snug">
+                  Enables fail-closed error interception and bounded self-repair cycles for
+                  this sandbox tenant.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-2.5 lg:col-span-7">
+              <div className="w-36 space-y-1">
+                <Label htmlFor="sim-closed-loop-minutes" className="text-xs">
+                  Time Limit (minutes)
+                </Label>
+                <Input
+                  id="sim-closed-loop-minutes"
+                  type="number"
+                  min={5}
+                  max={240}
+                  value={closedLoopMaxMinutes}
+                  onChange={(e) => {
+                    setClosedLoopMaxMinutes(
+                      Math.max(5, Math.min(240, Number(e.target.value) || 5)),
+                    )
+                    setClosedLoopConfigDirty(true)
+                  }}
+                />
+              </div>
+
+              <div className="w-32 space-y-1">
+                <Label htmlFor="sim-closed-loop-cycles" className="text-xs">
+                  Cycle Limit
+                </Label>
+                <Input
+                  id="sim-closed-loop-cycles"
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={closedLoopMaxCycles}
+                  onChange={(e) => {
+                    setClosedLoopMaxCycles(
+                      Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                    )
+                    setClosedLoopConfigDirty(true)
+                  }}
+                />
+              </div>
+
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                disabled={isMutating || !closedLoopConfigDirty}
+                onClick={() => void handleSaveClosedLoopConfig()}
+              >
+                <Save className="mr-1.5 h-3.5 w-3.5" />
+                Save Limits
+              </Button>
+            </div>
+          </div>
+
+          {/* Watcher Offline Instruction Banner */}
+          {!watcherOnline && (
+            <div
+              className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs ${
+                closedLoopEnabled
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                  : "border-border bg-muted/30 text-muted-foreground"
+              }`}
+            >
+              <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                Watcher is offline. Run{" "}
+                <code className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-foreground">
+                  scripts\start_closed_loop_watcher.ps1
+                </code>{" "}
+                on your PC to claim and repair incidents automatically.
+              </span>
+            </div>
+          )}
+
+          {/* Auto-Stopped Reason Banner */}
+          {!closedLoopEnabled && stopReason && (
+            <div
+              className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs ${
+                stopReason === "incident_failed"
+                  ? "border-destructive/40 bg-destructive/10 text-destructive"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+              }`}
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                Autonomous Closed Loop stopped:{" "}
+                <strong className="font-semibold">
+                  {formatClosedLoopStopReason(stopReason)}
+                </strong>
+                . Re-enable the checkbox above to start a fresh bounded run.
+              </span>
+            </div>
+          )}
+
+          {/* Live Budget Readout */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-lg border bg-muted/20 px-3 py-2">
+              <p className="text-[11px] text-muted-foreground">Remaining Time</p>
+              <p className="mt-0.5 font-mono text-sm font-semibold text-foreground">
+                {remainingLabel}
+              </p>
+            </div>
+            <div className="rounded-lg border bg-muted/20 px-3 py-2">
+              <p className="text-[11px] text-muted-foreground">Cycles Used</p>
+              <p className="mt-0.5 font-mono text-sm font-semibold text-foreground">
+                {cyclesUsed} / {maxCycles}
+              </p>
+            </div>
+            <div className="rounded-lg border bg-muted/20 px-3 py-2">
+              <p className="text-[11px] text-muted-foreground">Pending / Active</p>
+              <p className="mt-0.5 font-mono text-sm font-semibold text-foreground">
+                {pendingIncidentsCount}
+              </p>
+            </div>
+            <div className="rounded-lg border bg-muted/20 px-3 py-2">
+              <p className="text-[11px] text-muted-foreground">Fixed Incidents</p>
+              <p className="mt-0.5 font-mono text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+                {fixedIncidentsCount}
+              </p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Persistent Autonomous Fix Log Card */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Wrench className="h-4 w-4 text-indigo-500" />
+                Autonomous Fix Log
+              </CardTitle>
+              <CardDescription>
+                Persistent audit trail of detected simulation errors, automated repairs,
+                commits, test/audit verdicts, and post-deploy verification (preserved across
+                rewinds and resets).
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              <Badge variant="outline">{incidents.length} total</Badge>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                disabled={isLoading}
+                onClick={() => void refreshIncidents()}
+              >
+                <RefreshCw className={`mr-1 h-3 w-3 ${isLoading ? "animate-spin" : ""}`} />
+                Refresh
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {incidents.length === 0 ? (
+            <div className="rounded-lg border border-dashed py-8 text-center text-sm text-muted-foreground">
+              No autonomous repair incidents recorded yet. When Autonomous Closed Loop is
+              enabled and a simulation error occurs, each repair cycle will be logged here.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Cycle</TableHead>
+                    <TableHead>Detected</TableHead>
+                    <TableHead>Stage &amp; Error</TableHead>
+                    <TableHead>Root Cause &amp; Fix</TableHead>
+                    <TableHead>Commit &amp; Files</TableHead>
+                    <TableHead>Tests / Audit</TableHead>
+                    <TableHead>Verification</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {incidents.map((inc: SimulationRepairIncident) => {
+                    const isExpanded = expandedIncidentIds.has(inc.id)
+                    const files = Array.isArray(inc.changed_files) ? inc.changed_files : []
+                    const shortCommit = inc.commit_hash ? inc.commit_hash.slice(0, 8) : null
+                    return (
+                      <TableRow key={inc.id} className="align-top">
+                        <TableCell>
+                          <Badge
+                            variant="outline"
+                            className={`gap-1 text-[11px] font-semibold ${incidentStatusBadgeClass(inc.status)}`}
+                          >
+                            {inc.status === "in_progress" && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                            {inc.status === "fixed" && (
+                              <CheckCircle2 className="h-3 w-3" />
+                            )}
+                            {inc.status === "failed" && <XCircle className="h-3 w-3" />}
+                            {incidentStatusLabel(inc.status)}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs whitespace-nowrap">
+                          <div className="font-semibold">#{inc.cycle_number}</div>
+                          <div className="text-[10px] text-muted-foreground">ID {inc.id}</div>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap">
+                          {formatVirtualTime(inc.created_at, tenantTimezone)}
+                        </TableCell>
+                        <TableCell className="max-w-[240px]">
+                          <div className="space-y-1">
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              {inc.stage}
+                            </Badge>
+                            <p className="text-xs text-foreground break-words">
+                              {inc.error_summary}
+                            </p>
+                          </div>
+                        </TableCell>
+                        <TableCell className="max-w-[280px]">
+                          <div className="space-y-1 text-xs">
+                            {inc.root_cause_summary && (
+                              <p className="text-muted-foreground break-words">
+                                <span className="font-semibold text-foreground">Cause:</span>{" "}
+                                {inc.root_cause_summary}
+                              </p>
+                            )}
+                            {inc.fix_summary && (
+                              <p className="text-muted-foreground break-words">
+                                <span className="font-semibold text-foreground">Fix:</span>{" "}
+                                {inc.fix_summary}
+                              </p>
+                            )}
+                            {inc.failure_reason && (
+                              <p className="text-destructive break-words">
+                                <span className="font-semibold">Failure:</span>{" "}
+                                {inc.failure_reason}
+                              </p>
+                            )}
+                            {!inc.root_cause_summary &&
+                              !inc.fix_summary &&
+                              !inc.failure_reason && (
+                                <span className="text-muted-foreground">—</span>
+                              )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="max-w-[200px]">
+                          <div className="space-y-1 text-xs">
+                            {shortCommit ? (
+                              <span
+                                className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-semibold"
+                                title={inc.commit_hash ?? undefined}
+                              >
+                                <GitCommitHorizontal className="h-3 w-3 text-indigo-500" />
+                                {shortCommit}
+                              </span>
+                            ) : (
+                              <span className="text-muted-foreground">—</span>
+                            )}
+                            {files.length > 0 && (
+                              <div>
+                                <button
+                                  type="button"
+                                  className="inline-flex items-center gap-1 text-[11px] text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                                  onClick={() => toggleIncidentDetails(inc.id)}
+                                >
+                                  <FileCode2 className="h-3 w-3" />
+                                  {files.length} {files.length === 1 ? "file" : "files"}
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3 w-3" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3" />
+                                  )}
+                                </button>
+                                {isExpanded && (
+                                  <ul className="mt-1 space-y-0.5 rounded border bg-muted/40 p-1.5 font-mono text-[10px] text-muted-foreground">
+                                    {files.map((file) => (
+                                      <li key={file} className="break-all">
+                                        {file}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="max-w-[180px]">
+                          <div className="space-y-1 text-xs">
+                            {inc.test_summary && (
+                              <p className="text-muted-foreground break-words">
+                                <span className="font-semibold text-foreground">Tests:</span>{" "}
+                                {inc.test_summary}
+                              </p>
+                            )}
+                            {inc.audit_verdict && (
+                              <Badge variant="outline" className="font-mono text-[10px]">
+                                Audit: {inc.audit_verdict}
+                              </Badge>
+                            )}
+                            {!inc.test_summary && !inc.audit_verdict && (
+                              <span className="text-muted-foreground">—</span>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          {inc.verification_status ? (
+                            <Badge
+                              variant="outline"
+                              className={`text-[11px] capitalize ${verificationBadgeClass(inc.verification_status)}`}
+                            >
+                              {inc.verification_status}
+                            </Badge>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Checkpoints & Time-Travel Rewind Card */}
       <Card>

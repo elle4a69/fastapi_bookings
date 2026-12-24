@@ -193,13 +193,13 @@ def _record_error(
     stage_name: str,
     exc: Exception,
     actor_id: Optional[int] = None,
-) -> None:
+) -> SimulationEvent:
     """Surface a real runtime error into ``simulation_events`` and session counters."""
     err_msg = f"{stage_name}: {type(exc).__name__}: {exc}"
     logger.warning("Simulation error on tenant_id=%s: %s", session.tenant_id, err_msg)
     session.total_errors = int(session.total_errors or 0) + 1
     session.last_error = err_msg[:2000]
-    record_simulation_event(
+    return record_simulation_event(
         db,
         session,
         level="error",
@@ -208,6 +208,39 @@ def _record_error(
         actor_id=actor_id,
         details={"stage": stage_name, "error_type": type(exc).__name__, "message": str(exc)},
     )
+
+
+def _handle_tick_stage_error(
+    db: Session,
+    session: SimulationSession,
+    *,
+    stage_name: str,
+    exc: Exception,
+    actor_id: Optional[int] = None,
+) -> bool:
+    """Rollback a failed tick stage, record the error, and handle closed-loop incident creation.
+
+    Returns ``True`` when autonomous closed-loop mode handled the failure and
+    the current tick must abort immediately (skipping downstream stages and
+    auto-checkpointing).
+    """
+    db.rollback()
+    if bool(getattr(session, "autonomous_closed_loop", False)):
+        from .repair_service import handle_closed_loop_tick_error
+
+        handle_closed_loop_tick_error(
+            db,
+            session,
+            stage_name=stage_name,
+            exc=exc,
+            record_error_fn=_record_error,
+            actor_id=actor_id,
+        )
+        return True
+
+    _record_error(db, session, stage_name=stage_name, exc=exc, actor_id=actor_id)
+    db.commit()
+    return False
 
 
 def _build_synthetic_webhook_request(
@@ -857,7 +890,7 @@ async def _progress_actors(
     session: SimulationSession,
     account: SmsAccount,
     vnow: datetime,
-) -> None:
+) -> bool:
     actors = (
         db.query(SimulationActor)
         .filter(
@@ -1038,9 +1071,16 @@ async def _progress_actors(
                     )
                     db.commit()
         except Exception as exc:
-            db.rollback()
-            _record_error(db, session, stage_name="actor_progression", exc=exc, actor_id=actor.id)
-            db.commit()
+            if _handle_tick_stage_error(
+                db,
+                session,
+                stage_name="actor_progression",
+                exc=exc,
+                actor_id=actor.id,
+            ):
+                return True
+
+    return False
 
 
 async def run_single_simulation_tick(
@@ -1068,9 +1108,8 @@ async def run_single_simulation_tick(
         try:
             await _spawn_actor_if_due(db, session, account, vnow)
         except Exception as exc:
-            db.rollback()
-            _record_error(db, session, stage_name="spawn_actor", exc=exc)
-            db.commit()
+            if _handle_tick_stage_error(db, session, stage_name="spawn_actor", exc=exc):
+                return
 
         # 2. Drive real backend lifecycle ticks scoped strictly to sandbox tenant
         for stage_name, runner in (
@@ -1115,12 +1154,13 @@ async def run_single_simulation_tick(
                     await res
                 db.commit()
             except Exception as exc:
-                db.rollback()
-                _record_error(db, session, stage_name=stage_name, exc=exc)
-                db.commit()
+                if _handle_tick_stage_error(db, session, stage_name=stage_name, exc=exc):
+                    return
 
         # 3. Synthetic client reactions & lifecycle progression
-        await _progress_actors(db, session, account, vnow)
+        aborted_for_incident = await _progress_actors(db, session, account, vnow)
+        if aborted_for_incident:
+            return
 
         # 4. Automatic point-in-time checkpoint (runs inside already-held tick lease)
         try:
@@ -1215,6 +1255,10 @@ async def _poll_running_sessions_once() -> None:
                 continue
 
             now_wall = datetime.now(timezone.utc)
+            from .repair_service import enforce_closed_loop_limits
+
+            if enforce_closed_loop_limits(tick_db, session, now_wall=now_wall) is not None:
+                continue
             if session.last_tick_at is not None:
                 wall_delta = max(
                     0.0, (now_wall - _as_utc(session.last_tick_at)).total_seconds()

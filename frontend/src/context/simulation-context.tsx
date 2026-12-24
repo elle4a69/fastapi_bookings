@@ -16,6 +16,7 @@ import {
   deleteSimulationCheckpoint,
   getSimulationState,
   listSimulationCheckpoints,
+  listSimulationIncidents,
   pauseSimulation,
   resetSimulation,
   rewindSimulationCheckpoint,
@@ -28,6 +29,7 @@ import {
   type SimulationCheckpoint,
   type SimulationConfigPatchRequest,
   type SimulationEvent,
+  type SimulationRepairIncident,
   type SimulationResetRequest,
   type SimulationSession,
   type SimulationStartRequest,
@@ -46,8 +48,10 @@ export interface SimulationContextValue {
   actors: SimulationActor[]
   events: SimulationEvent[]
   checkpoints: SimulationCheckpoint[]
+  incidents: SimulationRepairIncident[]
   activeActorCount: number
   refresh: (query?: SimulationStateQuery) => Promise<void>
+  refreshIncidents: (limit?: number) => Promise<void>
   start: (payload?: SimulationStartRequest) => Promise<boolean>
   pause: () => Promise<boolean>
   stop: () => Promise<boolean>
@@ -70,8 +74,10 @@ const DEFAULT_CONTEXT_VALUE: SimulationContextValue = {
   actors: [],
   events: [],
   checkpoints: [],
+  incidents: [],
   activeActorCount: 0,
   refresh: async () => {},
+  refreshIncidents: async () => {},
   start: async () => false,
   pause: async () => false,
   stop: async () => false,
@@ -121,6 +127,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
   const [actors, setActors] = useState<SimulationActor[]>([])
   const [events, setEvents] = useState<SimulationEvent[]>([])
   const [checkpoints, setCheckpoints] = useState<SimulationCheckpoint[]>([])
+  const [incidents, setIncidents] = useState<SimulationRepairIncident[]>([])
 
   const inFlightRef = useRef<boolean>(false)
   const mountedRef = useRef<boolean>(true)
@@ -142,6 +149,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     setEvents(sandboxFlag && Array.isArray(data.events) ? data.events : [])
     if (!sandboxFlag) {
       setCheckpoints([])
+      setIncidents([])
     }
     setError(null)
     setIsLoaded(true)
@@ -153,6 +161,26 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
     setCheckpoints(Array.isArray(res?.checkpoints) ? res.checkpoints : [])
   }, [])
 
+  const hydrateIncidents = useCallback(async (limit = 50) => {
+    const res = await listSimulationIncidents(limit)
+    if (!mountedRef.current) return
+    setIncidents(Array.isArray(res?.incidents) ? res.incidents : [])
+  }, [])
+
+  const refreshIncidents = useCallback(
+    async (limit = 50) => {
+      if (!isSandbox || !getAdminAccessToken()) return
+      try {
+        await hydrateIncidents(limit)
+      } catch (err) {
+        if (!mountedRef.current) return
+        const msg = extractErrorMessage(err, "Failed to load repair incidents")
+        setError(msg)
+      }
+    },
+    [isSandbox, hydrateIncidents],
+  )
+
   const refresh = useCallback(
     async (query?: SimulationStateQuery) => {
       if (inFlightRef.current) return
@@ -160,6 +188,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       if (!token) {
         setIsSandbox(false)
         setCheckpoints([])
+        setIncidents([])
         setIsLoaded(true)
         return
       }
@@ -168,9 +197,9 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         setIsLoading(true)
         const data = await getSimulationState(query)
         applyState(data)
-        // Strictly zero checkpoint API calls on non-sandbox tenants
+        // Strictly zero checkpoint/incident API calls on non-sandbox tenants
         if (Boolean(data?.is_sandbox)) {
-          await hydrateCheckpoints()
+          await Promise.all([hydrateCheckpoints(), hydrateIncidents()])
         }
       } catch (err) {
         if (!mountedRef.current) return
@@ -184,7 +213,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         }
       }
     },
-    [applyState, hydrateCheckpoints],
+    [applyState, hydrateCheckpoints, hydrateIncidents],
   )
 
   // Initial probe once authenticated admin session is ready
@@ -196,6 +225,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       setActors([])
       setEvents([])
       setCheckpoints([])
+      setIncidents([])
       setIsLoaded(true)
       return
     }
@@ -227,7 +257,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         const data = await action()
         applyState(data)
         if (refreshCheckpointsAfter && Boolean(data?.is_sandbox)) {
-          await hydrateCheckpoints()
+          await Promise.all([hydrateCheckpoints(), hydrateIncidents()])
         }
         if (successMessage) {
           toast.success(successMessage)
@@ -244,7 +274,7 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
         }
       }
     },
-    [applyState, hydrateCheckpoints],
+    [applyState, hydrateCheckpoints, hydrateIncidents],
   )
 
   const start = useCallback(
@@ -386,8 +416,10 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       actors,
       events,
       checkpoints,
+      incidents,
       activeActorCount,
       refresh,
+      refreshIncidents,
       start,
       pause,
       stop,
@@ -409,8 +441,10 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
       actors,
       events,
       checkpoints,
+      incidents,
       activeActorCount,
       refresh,
+      refreshIncidents,
       start,
       pause,
       stop,

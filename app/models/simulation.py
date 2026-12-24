@@ -98,6 +98,35 @@ class SimulationSession(Base):
     )
     last_checkpoint_virtual_at = Column(DateTime(timezone=True), nullable=True)
 
+    # Phase 3 autonomous closed-loop repair controls & watcher heartbeat
+    autonomous_closed_loop = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=sa.false(),
+    )
+    closed_loop_max_minutes = Column(
+        Integer,
+        nullable=False,
+        default=60,
+        server_default="60",
+    )
+    closed_loop_max_cycles = Column(
+        Integer,
+        nullable=False,
+        default=5,
+        server_default="5",
+    )
+    closed_loop_started_at = Column(DateTime(timezone=True), nullable=True)
+    closed_loop_cycles_used = Column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    closed_loop_stop_reason = Column(String(120), nullable=True)
+    last_watcher_heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
 
@@ -114,6 +143,11 @@ class SimulationSession(Base):
     )
     checkpoints = relationship(
         "SimulationCheckpoint",
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+    repair_incidents = relationship(
+        "SimulationRepairIncident",
         back_populates="session",
         cascade="all, delete-orphan",
     )
@@ -274,4 +308,77 @@ class SimulationCheckpoint(Base):
         return (
             f"<SimulationCheckpoint id={self.id} tenant_id={self.tenant_id} "
             f"kind={self.kind} virtual_now={self.virtual_now}>"
+        )
+
+
+class SimulationRepairIncident(Base):
+    """Persistent audit & state-machine record for autonomous closed-loop repairs.
+
+    Preserved across both ``rewind_to_checkpoint()`` and ``reset_sandbox_tenant()``
+    so the Autonomous Fix Log remains durable across rewinds and epochs.
+    """
+
+    __tablename__ = "simulation_repair_incidents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer,
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("simulation_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    checkpoint_id = Column(
+        Integer,
+        ForeignKey("simulation_checkpoints.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    trigger_event_id = Column(
+        Integer,
+        ForeignKey("simulation_events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    error_fingerprint = Column(String(64), nullable=False, index=True)
+    stage = Column(String(64), nullable=False)
+    error_type = Column(String(120), nullable=False)
+    error_summary = Column(String(500), nullable=False)
+    error_details_json = Column(JSON, nullable=True)
+    cycle_number = Column(Integer, nullable=False, default=1, server_default="1")
+    status = Column(
+        String(24),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+        index=True,
+    )
+    watcher_id = Column(String(64), nullable=True)
+    claim_token = Column(String(64), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    claimed_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    root_cause_summary = Column(Text, nullable=True)
+    fix_summary = Column(Text, nullable=True)
+    commit_hash = Column(String(64), nullable=True)
+    changed_files_json = Column(JSON, nullable=True)
+    test_summary = Column(Text, nullable=True)
+    test_verdict = Column(String(32), nullable=True)
+    audit_verdict = Column(String(32), nullable=True)
+    verification_status = Column(String(32), nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    detected_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    session = relationship("SimulationSession", back_populates="repair_incidents")
+
+    def __repr__(self) -> str:
+        return (
+            f"<SimulationRepairIncident id={self.id} tenant_id={self.tenant_id} "
+            f"stage={self.stage} status={self.status}>"
         )

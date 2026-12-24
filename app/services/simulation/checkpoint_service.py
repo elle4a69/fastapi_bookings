@@ -72,7 +72,7 @@ from ...models import (
     WaitlistEntry,
     WebhookDelivery,
 )
-from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS
+from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS, SimulationRepairIncident
 from ..sms.transports.fake import FakeTransportAdapter
 from .lifecycle_runner import is_tick_lease_active, record_simulation_event
 from .sandbox_reset import clear_mutable_sandbox_tables
@@ -495,7 +495,20 @@ def _prune_checkpoints(db: Session, session: SimulationSession, keep_checkpoint_
     if excess <= 0:
         return
 
-    candidates = [cp for cp in existing if cp.id != keep_checkpoint_id]
+    protected_ids = {
+        row[0]
+        for row in db.query(SimulationRepairIncident.checkpoint_id)
+        .filter(
+            SimulationRepairIncident.session_id == session.id,
+            SimulationRepairIncident.status.in_(["pending", "in_progress"]),
+            SimulationRepairIncident.checkpoint_id.isnot(None),
+        )
+        .all()
+        if row and row[0] is not None
+    }
+    protected_ids.add(keep_checkpoint_id)
+
+    candidates = [cp for cp in existing if cp.id not in protected_ids]
     auto_candidates = [cp for cp in candidates if cp.kind == "auto"]
     other_candidates = [cp for cp in candidates if cp.kind != "auto"]
     to_delete = (auto_candidates + other_candidates)[:excess]
@@ -691,6 +704,7 @@ def rewind_to_checkpoint(
     checkpoint_id: int,
     *,
     replay_recorded_turns: bool = False,
+    check_lease: bool = True,
     commit: bool = True,
 ) -> Tuple[SimulationSession, SimulationCheckpoint]:
     """Transactionally restore a sandbox tenant's mutable state to ``checkpoint_id``."""
@@ -721,7 +735,7 @@ def rewind_to_checkpoint(
             f"Checkpoint {checkpoint_id} not found for sandbox tenant {tenant_id}."
         )
 
-    if is_tick_lease_active(session):
+    if check_lease and is_tick_lease_active(session):
         raise CheckpointConflictError(
             "Cannot rewind sandbox while a simulation tick is actively running."
         )
@@ -812,10 +826,13 @@ def rewind_to_checkpoint(
 
     _sync_postgres_sequences(db)
 
-    # Restore ALL snapshotted session_state fields while forcing paused & clearing tick lease
+    # Restore ALL snapshotted session_state fields while forcing paused.
+    # Preserve live closed-loop control columns (not in snapshot) and only clear
+    # tick lease when caller is not holding an active lease (check_lease=True).
     session.status = "paused"
-    session.tick_locked_until = None
-    session.tick_lease_token = None
+    if check_lease:
+        session.tick_locked_until = None
+        session.tick_lease_token = None
     session.virtual_now = restored_vnow
     session.next_spawn_at = restored_next_spawn
     if "speed_multiplier" in session_state and session_state["speed_multiplier"] is not None:

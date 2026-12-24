@@ -355,6 +355,10 @@ class Settings(BaseSettings):
         le=900,
         description="Maximum simulated seconds advanced per runner tick (default 5 simulated minutes)",
     )
+    SIMULATION_WATCHER_TOKEN: str = Field(
+        "",
+        description="Shared secret token for the local closed-loop simulation repair watcher (sandbox-only, fail-closed if empty)",
+    )
 
     # Autonomous Appointment Monitoring Workflow Worker Settings
     APPOINTMENT_WORKFLOW_WORKER_ENABLED: bool = Field(

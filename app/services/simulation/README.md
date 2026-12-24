@@ -6,8 +6,9 @@ The `app/services/simulation/` package implements the backend engine for the **L
 
 ### What this module owns:
 - **Idempotent Sandbox Cloning (`sandbox_cloner.py`)**: Clones static operational configuration (`TenantOperationalSettings`, `Location`, `Category`, `Provider`, `ProviderWorkDay`, `ProviderSpecialDay`, `Service`, `ServiceProvider`, `LocationService`, `AddOn`, `ServiceAddOn`, `SmsPromptProfile`, `CuratedMemory` including vector embeddings, `SmsKnowledgeEntry`, `MessageStyleExample`, `AiPhotoAsset`, `NotificationTemplate`, `ReminderRule`, and admin `User`), provisions a simulator-only `SmsAccount(transport_type="simulator")`, seeds unlimited sandbox `PlatformEntitlementGrant` overrides (`sms.enabled=true`, `sms.monthly_outbound_messages=1000000`), and initializes `SimulationSession`.
-- **FK-Safe Sandbox Reset (`sandbox_reset.py`)**: Exposes shared `clear_mutable_sandbox_tables(db, tenant_id)` deleting all 43 mutable lifecycle tables (including `InvoiceLine`, `Tip`, and `WebhookDelivery`) in strict child-to-parent foreign-key order (compatible with PostgreSQL and SQLite `PRAGMA foreign_keys=ON`), preserving `simulation_checkpoints`, admin `DeviceToken` rows (`client_id IS NULL`), and cloned static fixtures. `reset_sandbox_tenant()` also resets Phase 2 session replay fields (`replay_recorded_turns`, `replay_script_json`, `last_checkpoint_virtual_at`).
-- **Checkpoints, Transactional Rewind & Replay Harvesting (`checkpoint_service.py`)**: Captures `zlib+b64:` compressed snapshots (capped at `MAX_SNAPSHOT_COMPRESSED_BYTES = 16 MiB`) across all 43 mutable tables in verified 6-tier `RESTORE_ORDER` plus full `SimulationSession` state, enforces rolling retention (`max_checkpoints`, pruning `auto` first), restores all 43 tables atomically (with 2-pass `sms_messages.parent_message_id` relinking and PostgreSQL `setval` sequence synchronization), and harvests recorded customer turns keyed by ACMA phone before rewind.
+- **FK-Safe Sandbox Reset (`sandbox_reset.py`)**: Exposes shared `clear_mutable_sandbox_tables(db, tenant_id)` deleting all 43 mutable lifecycle tables (including `InvoiceLine`, `Tip`, and `WebhookDelivery`) in strict child-to-parent foreign-key order (compatible with PostgreSQL and SQLite `PRAGMA foreign_keys=ON`), while nulling `simulation_repair_incidents.trigger_event_id` before deleting `simulation_events` so `simulation_repair_incidents`, `simulation_checkpoints`, admin `DeviceToken` rows (`client_id IS NULL`), and cloned static fixtures are preserved. `reset_sandbox_tenant()` also resets Phase 2 session replay fields (`replay_recorded_turns`, `replay_script_json`, `last_checkpoint_virtual_at`) and Phase 3 closed-loop run state (`autonomous_closed_loop`, `closed_loop_started_at`, `closed_loop_cycles_used`, `closed_loop_stop_reason`) while preserving `last_watcher_heartbeat_at` and all `simulation_repair_incidents` rows.
+- **Checkpoints, Transactional Rewind & Replay Harvesting (`checkpoint_service.py`)**: Captures `zlib+b64:` compressed snapshots (capped at `MAX_SNAPSHOT_COMPRESSED_BYTES = 16 MiB`) across all 43 mutable tables in verified 6-tier `RESTORE_ORDER` plus full `SimulationSession` state (excluding live closed-loop control columns so rewind never resets budgets or watcher heartbeat), enforces rolling retention (`max_checkpoints`, pruning `auto` first while protecting checkpoints referenced by `pending`/`in_progress` `SimulationRepairIncident` rows), restores all 43 tables atomically (supporting `check_lease=False` when invoked under an already-held lease by `rewind_and_resume_after_fix`), and harvests recorded customer turns keyed by ACMA phone before rewind.
+- **Autonomous Closed-Loop Repair (`repair_service.py`)**: Enforces hard wall-clock (`closed_loop_max_minutes`, `5..240`) and cycle (`closed_loop_max_cycles`, `1..20`) caps at tick start, before incident creation, and before resume; computes normalized SHA-256 error fingerprints with deduplication/10-minute failed cooldown; captures `kind="pre_error"` checkpoints cleanly *before* recording the error event so rewinds land pre-failure; manages atomic conditional `claim_next_pending_incident` leases (`rowcount == 1`), heartbeat lease extension, `claim_token` enforcement on watcher PATCHes, and fail-closed `rewind_and_resume_after_fix` (requiring `status="fixed"` + `verification_status="verified"` under `acquire_simulation_lease`).
 - **Continuous LLM Lifecycle Runner (`lifecycle_runner.py`)**: Advances `SimulationSession.virtual_now` under an atomic conditional DB tick lease (`tick_locked_until`, `tick_lease_token`, with rollback-safe release in `release_simulation_lease`), spawns ACMA fictional-range AU mobile personas (`+61491570001`–`+61491570999`) via `generate_bootcamp_persona_reply` (pre-fetching active service names on the main thread so `db` is never passed across `asyncio.to_thread`, passing `scenario["initial_prompt"]` on spawn and `seed=None` + `{"role": "persona"|"tori", "text": ...}` history on conversational/reschedule turns), transitions `inquiring` actors whose linked `SmsConversation.state == "needs-review"` to `abandoned` with a `SimulationEvent(level="warn", category="inbound_sms", ...)` so escalated threads free concurrency slots, tracks reschedule booking transitions (`prev_booking_id` / `prev_start_time`) so rescheduled actors advance cleanly to arrival, always records synthetic customer turns into `actor.metadata_json["recorded_turns"]`, deterministically replays recorded turns when `replay_recorded_turns=True`, drives all real backend lifecycle workers scoped to the sandbox tenant inside `virtual_clock_context`, and invokes `maybe_create_auto_checkpoint()` under isolated error handling.
 - **Workday-Aware Sandbox Start Clock (`compute_next_business_day_0900_utc`)**: Queries active `ProviderWorkDay` rows for the sandbox tenant and starts at the next active workday's earliest `start_time` in `tenant.timezone` (clamped to `>= 09:00` local, converted to UTC), falling back to Mon–Fri `09:00` local only when no active `ProviderWorkDay` rows exist.
 
@@ -26,16 +27,18 @@ app/services/simulation/
 ├── sandbox_cloner.py      # clone_tenant_to_sandbox() & compute_next_business_day_0900_utc()
 ├── sandbox_reset.py       # clear_mutable_sandbox_tables(), reset_sandbox_tenant(), SandboxResetConflictError
 ├── checkpoint_service.py  # create_checkpoint(), maybe_create_auto_checkpoint(), rewind_to_checkpoint(), list/delete_checkpoint()
+├── repair_service.py      # Closed-loop limits, fingerprinting, pre_error incident creation, atomic claim lease, rewind-and-resume
 ├── lifecycle_runner.py    # Atomic DB lease, turn recording/replay, run_single_simulation_tick(), step_simulation(), runner loop
 └── README.md              # Authoritative module documentation (Rule 10)
 ```
 
 Related integration surfaces:
 - `app/core/clock.py`: Tenant-scoped `tenant_now()`, `virtual_clock_context()`, `bind_request_sandbox_clock()`, and `reset_request_sandbox_clock()`.
-- `app/models/simulation.py`: `SimulationSession`, `SimulationActor`, `SimulationEvent`, and `SimulationCheckpoint` ORM models (migrations `o0e1f2a3b420` & `p1f2a3b4c521`).
+- `app/models/simulation.py`: `SimulationSession`, `SimulationActor`, `SimulationEvent`, `SimulationCheckpoint`, and `SimulationRepairIncident` ORM models (migrations `o0e1f2a3b420`, `p1f2a3b4c521`, & `q2a3b4c5d622`).
 - `app/schemas/simulation.py`: Pydantic v2 request/response schemas aligned 1:1 with `frontend/src/lib/simulation-api.ts`.
-- `app/api/routers/simulation.py`: 11 admin endpoints under `/api/admin/simulation/*` (7 Phase 1 + 4 Phase 2 checkpoint/rewind endpoints).
+- `app/api/routers/simulation.py`: 16 endpoints under `/api/admin/simulation/*` (7 Phase 1 + 4 Phase 2 checkpoint/rewind + 5 Phase 3 watcher/incident endpoints).
 - `scripts/clone_sandbox_tenant.py`: CLI wrapper around `clone_tenant_to_sandbox`.
+- `scripts/closed_loop_watcher.py` & `scripts/start_closed_loop_watcher.ps1`: Local Windows fail-closed repair watcher using isolated ephemeral git worktrees and `codex exec` + `codex exec review`.
 
 ---
 
@@ -45,8 +48,9 @@ Configured in `app/core/config.py` and `.env.example`:
 - `SIMULATION_RUNNER_ENABLED` (default `true`): Enables the background `start_simulation_runner_loop` in `app/main.py::app_lifespan` (always skipped under `PYTEST_CURRENT_TEST`).
 - `SIMULATION_RUNNER_POLL_SECONDS` (default `2.0`, range `0.5`–`30.0`): Wall-clock polling interval for active `running` sandbox sessions.
 - `SIMULATION_MAX_STEP_SIM_SECONDS` (default `300`, range `30`–`900`): Maximum simulated seconds advanced per background tick (caps virtual jump at 5 simulated minutes by default).
+- `SIMULATION_WATCHER_TOKEN` (default `""`, fail-closed if empty): Shared secret header (`X-Simulation-Watcher-Token`) authenticating the local Windows repair watcher exclusively on sandbox tenants and strictly limited to the 5 watcher/incident endpoints (`/watcher/heartbeat`, `GET /incidents`, `POST /incidents/claim-next`, `PATCH /incidents/{id}`, `POST /incidents/{id}/rewind-and-resume`).
 - `OPENAI_API_KEY`: Required at runtime for real LLM persona replies and SMS AI orchestration; missing keys fail closed and surface in `simulation_events`.
-- Per-session Phase 2 settings (`SimulationSession`): `auto_checkpoint_interval_sim_minutes` (default `30`, `0` disables), `max_checkpoints` (default `20`), `replay_recorded_turns` (default `False`).
+- Per-session Phase 2 & 3 settings (`SimulationSession`): `auto_checkpoint_interval_sim_minutes` (default `30`, `0` disables), `max_checkpoints` (default `20`), `replay_recorded_turns` (default `False`), `autonomous_closed_loop` (default `False`), `closed_loop_max_minutes` (`5..240`, default `60`), `closed_loop_max_cycles` (`1..20`, default `5`).
 
 CLI usage to provision a sandbox tenant from a live tenant:
 ```powershell
@@ -69,12 +73,16 @@ CLI usage to provision a sandbox tenant from a live tenant:
    - Rewind validates the entire snapshot before mutating DB state, harvests recorded turns if `replay_recorded_turns=True`, clears all 43 mutable tables via `clear_mutable_sandbox_tables`, re-inserts rows with 2-pass `sms_messages.parent_message_id` relinking, synchronizes PostgreSQL sequences via `setval`, restores all snapshotted `session_state` fields while forcing `status="paused"`, and clears `FakeTransportAdapter.sent_messages`.
 5. **Deterministic Client-Turn Replay**:
    - `_spawn_actor_if_due`, `_handle_conversational_reply`, and reschedule turns always append `{turn, intent, text}` to `actor.metadata_json["recorded_turns"]`. When `session.replay_recorded_turns` is `True`, matching recorded turns for an actor's ACMA phone are replayed verbatim without invoking OpenAI and logged with `details_json["replayed"] = True`.
+6. **Autonomous Closed-Loop Repair Lifecycle**:
+   - `_poll_running_sessions_once()` checks `enforce_closed_loop_limits()` *before* advancing `virtual_now`.
+   - On any tick stage error while `autonomous_closed_loop=True`: rolls back the failed stage, checks hard limits and fingerprint cooldown, captures `kind="pre_error"` checkpoint *before* calling `_record_error()`, flushes `trigger_event.id`, inserts `SimulationRepairIncident(status="pending")`, pauses the session, increments `closed_loop_cycles_used`, commits once, and immediately aborts the tick (skipping remaining stages and `maybe_create_auto_checkpoint`).
+   - Local watcher (`scripts/closed_loop_watcher.py`) sends heartbeats every 20s (extending active incident leases), claims incidents atomically via `POST /incidents/claim-next`, runs `codex exec` + `pytest` + `verify_living_docs.py` + `codex exec review --uncommitted` inside an isolated ephemeral git worktree (`git worktree add --detach`), enforces a strict backend-only path allowlist, commits & pushes `HEAD:refs/heads/main`, deploys backend containers without `alembic upgrade head`, verifies both `GET /ready` (200) and `POST /watcher/heartbeat` (200), marks the incident `fixed` + `verified`, and calls `POST /incidents/{id}/rewind-and-resume`.
 
 ---
 
 ## 5. Data Safety & Isolation
 
-- **Strict Sandbox Guard**: `reset_sandbox_tenant`, `create_checkpoint`, `rewind_to_checkpoint`, and `delete_checkpoint` raise `PermissionError` and all mutating `/api/admin/simulation/*` endpoints return `403 Forbidden` if `tenant.is_sandbox` is `False`. `GET /api/admin/simulation/state` returns `200 {"is_sandbox": false, ...}` and `GET /api/admin/simulation/checkpoints` returns `200 {"checkpoints": []}` on live tenants so browser polling produces zero 403 console errors.
+- **Strict Sandbox Guard**: `reset_sandbox_tenant`, `create_checkpoint`, `rewind_to_checkpoint`, `delete_checkpoint`, and `rewind_and_resume_after_fix` raise `PermissionError` and all mutating `/api/admin/simulation/*` endpoints return `403 Forbidden` if `tenant.is_sandbox` is `False`. Watcher token auth (`X-Simulation-Watcher-Token`) is restricted strictly to the 5 watcher/incident endpoints, fails closed with `401` if `SIMULATION_WATCHER_TOKEN` is empty or mismatched, and returns `403` on non-sandbox tenants (including `GET /incidents`). Admin JWT requests to `GET /api/admin/simulation/state`, `GET /checkpoints`, and `GET /incidents` return empty/safe `200` payloads on live tenants so browser polling produces zero 403 console errors.
 - **Snapshot Payload Redaction**: `GET /api/admin/simulation/checkpoints` and `POST /api/admin/simulation/checkpoints` return metadata only (`SimulationCheckpointResponse`) and never serialize `snapshot_json`.
 - **Zero Production Worker Collision**: Global real-time background workers (`outbox_worker.py`, `ai_orchestrator.py`, `booking_notification_service.py`, `arrival_service.py`, `appointment_workflow_service.py`) support `exclude_sandbox=True` so production loops never race with sandbox virtual clocks.
 - **Zero Live-Clock Contamination**: `app/core/clock.py` caches non-sandbox tenants for 30s with zero DB overhead and resets request ContextVars on every HTTP middleware teardown in `app/main.py`.
@@ -87,18 +95,20 @@ CLI usage to provision a sandbox tenant from a live tenant:
 - **ACMA Pool Cap**: Each simulation run epoch supports up to 999 unique synthetic phone numbers (`+61491570001`–`+61491570999`); resetting the sandbox clears prior actors and starts a fresh epoch while preserving saved checkpoints.
 - **Snapshot Size Cap**: Compressed snapshots exceeding `16 MiB` (`MAX_SNAPSHOT_COMPRESSED_BYTES`) fail closed (`413` on manual checkpoint; `auto_checkpoint` error event on auto-checkpoint) rather than bloating database rows.
 - **Live OpenAI Dependency**: Non-replayed simulation turns require a valid `OPENAI_API_KEY`; without one, persona spawning and AI replies fail closed and log `level="error"` events.
+- **Autonomous Watcher Scope**: `scripts/closed_loop_watcher.py` intentionally restricts autonomous edits to backend code (`app/**`, `tests/**`, touched module `README.md`) and omits `alembic upgrade head` from autonomous deploys; frontend defects and schema migrations remain human-approved and human-deployed.
 
 ---
 
 ## 7. Verification & Testing Commands
 
 ```powershell
-# 1. Verify single Alembic head including Phase 2 simulation_checkpoints
+# 1. Verify single Alembic head including Phase 3 simulation_repair_incidents
 .\.venv\Scripts\python.exe -m alembic heads
 
-# 2. Run Phase 1 + Phase 2 Lifecycle Simulation Harness and soak bugfix regression test suites
-.\.venv\Scripts\python.exe -m pytest tests/test_soak_lifecycle_bugfixes.py tests/test_simulation_checkpoints_phase2.py tests/test_simulation_harness_phase1.py -v
+# 2. Run Phase 1 + Phase 2 + Phase 3 Lifecycle Simulation Harness and soak bugfix regression test suites
+.\.venv\Scripts\python.exe -m pytest tests/test_simulation_closed_loop.py tests/test_simulation_checkpoints_phase2.py tests/test_simulation_harness_phase1.py tests/test_soak_lifecycle_bugfixes.py -v
 
-# 3. Verify Rule 10 living documentation compliance
+# 3. Verify Rule 10 living documentation compliance and watcher syntax
 .\.venv\Scripts\python.exe scripts/verify_living_docs.py --path app/services/simulation/README.md
+.\.venv\Scripts\python.exe -m py_compile scripts/closed_loop_watcher.py
 ```

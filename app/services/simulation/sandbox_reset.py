@@ -66,7 +66,7 @@ from ...models import (
     WaitlistEntry,
     WebhookDelivery,
 )
-from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS
+from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS, SimulationRepairIncident
 from ..sms.transports.fake import FakeTransportAdapter
 from .sandbox_cloner import compute_next_business_day_0900_utc
 
@@ -125,7 +125,15 @@ def clear_mutable_sandbox_tables(db: Session, tenant_id: int) -> None:
         )
     arrival_ids = sorted(set(arrival_ids))
 
-    # 1. Simulation telemetry & actors (child -> parent; preserves simulation_checkpoints)
+    # 1. Simulation telemetry & actors (child -> parent; preserves simulation_checkpoints
+    # and simulation_repair_incidents by nulling trigger_event_id before deleting events)
+    db.query(SimulationRepairIncident).filter(
+        SimulationRepairIncident.tenant_id == tenant_id,
+        SimulationRepairIncident.trigger_event_id.isnot(None),
+    ).update(
+        {SimulationRepairIncident.trigger_event_id: None},
+        synchronize_session=False,
+    )
     db.query(SimulationEvent).filter(SimulationEvent.tenant_id == tenant_id).delete(
         synchronize_session=False
     )
@@ -393,6 +401,11 @@ def reset_sandbox_tenant(
         session.replay_recorded_turns = False
         session.replay_script_json = None
         session.last_checkpoint_virtual_at = None
+        # Reset closed-loop run state while preserving last_watcher_heartbeat_at & incidents
+        session.autonomous_closed_loop = False
+        session.closed_loop_started_at = None
+        session.closed_loop_cycles_used = 0
+        session.closed_loop_stop_reason = None
 
     if commit:
         db.commit()
