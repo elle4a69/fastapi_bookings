@@ -537,6 +537,7 @@ def _harvest_replay_script(
                     "persona_key": entry.get("persona_key"),
                     "display_name": entry.get("display_name"),
                     "behavior_profile": entry.get("behavior_profile"),
+                    "target_service": entry.get("target_service"),
                     "recorded_turns": list(entry.get("recorded_turns") or []),
                 }
 
@@ -559,6 +560,7 @@ def _harvest_replay_script(
                 "persona_key": actor.persona_key,
                 "display_name": actor.display_name,
                 "behavior_profile": actor.behavior_profile,
+                "target_service": meta.get("target_service"),
                 "recorded_turns": list(turns),
             }
     return merged

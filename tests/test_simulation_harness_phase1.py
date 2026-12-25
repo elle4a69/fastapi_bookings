@@ -764,3 +764,273 @@ def test_simulation_admin_api_endpoints_and_step_slicing(client, db_session):
     finally:
         fastapi_app.dependency_overrides.pop(get_current_tenant, None)
         fastapi_app.dependency_overrides.pop(get_current_admin, None)
+
+
+def test_simulation_service_diversity_mixes_all_active_services_and_persists_across_turns(db_session):
+    """Verify synthetic actors cycle across ALL active services, inject assigned target service
+    into initial & follow-up prompts, stay deterministic when seeded, and handle edge cases.
+    """
+    from app.services.simulation.lifecycle_runner import (
+        _handle_conversational_reply,
+        _select_target_service_assignment,
+        _spawn_actor_if_due,
+    )
+    from app.services.sms.bootcamp_service import generate_bootcamp_persona_reply
+
+    source = _seed_source_tenant(db_session)
+    prov = db_session.query(Provider).filter(Provider.tenant_id == source.id).first()
+
+    # Add 5 more active services (6 total active) + 1 inactive service + active add-ons
+    extra_services = [
+        ("30-minute GFE", 30, 300.0, True, False, None),
+        ("45-minute GFE", 45, 400.0, True, True, 450.0),
+        ("60-minute PSE", 60, 550.0, True, True, 650.0),
+        ("90-minute Dinner Date", 90, 800.0, False, True, 850.0),
+        ("120-minute Overnight", 120, 1200.0, True, True, 1400.0),
+    ]
+    for name, dur, price, allow_in, allow_out, out_price in extra_services:
+        svc = Service(
+            tenant_id=source.id,
+            name=name,
+            duration=dur,
+            price=price,
+            active=True,
+            allow_in_call=allow_in,
+            allow_out_call=allow_out,
+            outcall_price=out_price,
+        )
+        db_session.add(svc)
+        db_session.flush()
+        db_session.add(ServiceProvider(tenant_id=source.id, service_id=svc.id, provider_id=prov.id))
+
+    inactive_svc = Service(
+        tenant_id=source.id,
+        name="Archived Secret Service",
+        duration=60,
+        price=999.0,
+        active=False,
+    )
+    db_session.add(inactive_svc)
+    db_session.commit()
+
+    sandbox = clone_tenant_to_sandbox(
+        db_session,
+        source_subdomain=source.subdomain,
+        target_subdomain="tori-sim-diversity",
+        target_name="Tori Diversity Sandbox",
+    )
+    sim_session = (
+        db_session.query(SimulationSession)
+        .filter(SimulationSession.tenant_id == sandbox.id)
+        .first()
+    )
+    sim_account = (
+        db_session.query(SmsAccount)
+        .filter(SmsAccount.tenant_id == sandbox.id, SmsAccount.transport_type == "simulator")
+        .first()
+    )
+    assert sim_session is not None and sim_account is not None
+
+    sim_session.seed_value = 4242
+    sim_session.max_concurrent_clients = 10
+    sim_session.spawn_interval_sim_minutes = 5
+    db_session.commit()
+
+    expected_active_names = {
+        s.name
+        for s in db_session.query(Service)
+        .filter(Service.tenant_id == sandbox.id, Service.active.is_(True))
+        .all()
+    }
+    assert len(expected_active_names) == 6
+    assert "Archived Secret Service" not in expected_active_names
+
+    spawn_calls = []
+
+    def _capture_persona_reply(persona, history, seed=None, scenario=None, **kwargs):
+        spawn_calls.append(
+            {
+                "persona": persona,
+                "history": list(history),
+                "seed": seed,
+                "scenario": dict(scenario or {}),
+                "service_names": list(kwargs.get("service_names") or []),
+            }
+        )
+        ts = (scenario or {}).get("target_service") or {}
+        return f"Hi, I'd like to book {ts.get('name', 'a session')} today please."
+
+    base_vnow = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    with patch(
+        "app.services.simulation.lifecycle_runner.generate_bootcamp_persona_reply",
+        side_effect=_capture_persona_reply,
+    ):
+        for i in range(6):
+            sim_session.next_spawn_at = base_vnow + timedelta(minutes=i * 10)
+            db_session.commit()
+            asyncio.run(
+                _spawn_actor_if_due(
+                    db_session,
+                    sim_session,
+                    sim_account,
+                    base_vnow + timedelta(minutes=i * 10),
+                )
+            )
+
+    actors = (
+        db_session.query(SimulationActor)
+        .filter(SimulationActor.session_id == sim_session.id)
+        .order_by(SimulationActor.id.asc())
+        .all()
+    )
+    assert len(actors) == 6
+    assert len(spawn_calls) == 6
+
+    assigned_names = []
+    for actor, call in zip(actors, spawn_calls):
+        meta = actor.metadata_json or {}
+        ts = meta.get("target_service")
+        assert isinstance(ts, dict) and ts.get("name") in expected_active_names
+        assigned_names.append(ts["name"])
+
+        # Prompt & seed receive the actor's exact assigned service (not fixed services[0])
+        assert call["scenario"].get("target_service") == ts
+        assert ts["name"] in str(call["seed"] or "")
+        assert ts["name"] in str(call["scenario"].get("objective") or "")
+        assert call["service_names"][0] == ts["name"]
+        assert "Archived Secret Service" not in call["service_names"]
+
+        # Mode respects service constraints (90-minute Dinner Date is outcall-only)
+        if ts["name"] == "90-minute Dinner Date":
+            assert ts["service_mode"] == "outcall"
+        if ts["name"] == "30-minute GFE":
+            assert ts["service_mode"] == "incall"
+
+    # Full balanced coverage across ALL 6 active services in one cycle
+    assert set(assigned_names) == expected_active_names
+    assert len(assigned_names) == len(set(assigned_names))
+
+    # --- Verify follow-up turn preserves the exact same target_service ---
+    target_actor = actors[2]
+    expected_ts = target_actor.metadata_json["target_service"]
+    outbound_msg = SmsMessage(
+        tenant_id=sandbox.id,
+        provider_id=sim_account.provider_id,
+        conversation_id=target_actor.conversation_id,
+        sms_account_id=sim_account.id,
+        direction="outbound",
+        author_type="ai",
+        body="Sure, what time works best for you today?",
+        status="sent",
+    )
+    db_session.add(outbound_msg)
+    db_session.commit()
+
+    followup_calls = []
+
+    def _capture_followup(persona, history, seed=None, scenario=None, **kwargs):
+        followup_calls.append(
+            {
+                "seed": seed,
+                "scenario": dict(scenario or {}),
+                "service_names": list(kwargs.get("service_names") or []),
+            }
+        )
+        return "2pm works great for me!"
+
+    reply_vnow = base_vnow + timedelta(hours=2)
+    with patch(
+        "app.services.simulation.lifecycle_runner.generate_bootcamp_persona_reply",
+        side_effect=_capture_followup,
+    ):
+        # First call schedules pending_reply_at
+        asyncio.run(
+            _handle_conversational_reply(db_session, sim_session, sim_account, target_actor, reply_vnow)
+        )
+        # Second call after delay sends the follow-up reply
+        asyncio.run(
+            _handle_conversational_reply(
+                db_session,
+                sim_session,
+                sim_account,
+                target_actor,
+                reply_vnow + timedelta(minutes=10),
+            )
+        )
+
+    assert len(followup_calls) == 1
+    assert followup_calls[0]["seed"] is None
+    assert followup_calls[0]["scenario"].get("target_service") == expected_ts
+    assert expected_ts["name"] in str(followup_calls[0]["scenario"].get("objective") or "")
+    assert followup_calls[0]["service_names"][0] == expected_ts["name"]
+
+    # --- Verify generate_bootcamp_persona_reply renders Assigned Target Service in system prompt ---
+    captured_openai_messages = []
+
+    class _FakeChoice:
+        def __init__(self, text):
+            self.message = type("M", (), {"content": text})()
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_openai_messages.append(kwargs["messages"])
+            return type("Resp", (), {"choices": [_FakeChoice("Hi, can I book 60-minute PSE with Hot Stones?")]})()
+
+    class _FakeOpenAI:
+        def __init__(self, api_key=None):
+            self.chat = type("Chat", (), {"completions": _FakeCompletions()})()
+
+    sample_target = {
+        "service_id": 99,
+        "name": "60-minute PSE",
+        "duration": 60,
+        "price": 650.0,
+        "service_mode": "outcall",
+        "addon": {"add_on_id": 7, "name": "Hot Stones", "duration": 15, "price": 30.0},
+    }
+    with (
+        patch("app.services.sms.bootcamp_service._is_openai_available", return_value=True),
+        patch("openai.OpenAI", _FakeOpenAI),
+    ):
+        reply = generate_bootcamp_persona_reply(
+            {"id": "happy-harry", "name": "Happy Harry", "prompt": "Be upbeat."},
+            [],
+            seed="Hi! Are you free today for 60-minute PSE (out-call) with Hot Stones?",
+            scenario={
+                "title": "Book an Appointment Today",
+                "objective": "Book 60-minute PSE.",
+                "target_service": sample_target,
+            },
+            service_names=["60-minute PSE", "30-minute GFE"],
+        )
+    assert "60-minute PSE" in reply
+    system_prompt = captured_openai_messages[0][0]["content"]
+    assert "Assigned Target Service" in system_prompt
+    assert "60-minute PSE (60 mins, $650, out-call)" in system_prompt
+    assert "Requested Add-on: Hot Stones (+15 mins, $30)" in system_prompt
+
+    # --- Verify deterministic reproducibility + single-service / zero-addon / empty edge cases ---
+    catalog = [
+        {"service_id": 1, "name": "Svc A", "duration": 30, "price": 100.0, "allow_in_call": True, "allow_out_call": False, "outcall_price": None, "addons": []},
+        {"service_id": 2, "name": "Svc B", "duration": 60, "price": 200.0, "allow_in_call": True, "allow_out_call": True, "outcall_price": 250.0, "addons": []},
+        {"service_id": 3, "name": "Svc C", "duration": 90, "price": 300.0, "allow_in_call": False, "allow_out_call": True, "outcall_price": 320.0, "addons": []},
+    ]
+    run1 = [
+        _select_target_service_assignment(catalog, seed_value=777, run_epoch=1, actor_index=i)
+        for i in range(6)
+    ]
+    run2 = [
+        _select_target_service_assignment(catalog, seed_value=777, run_epoch=1, actor_index=i)
+        for i in range(6)
+    ]
+    assert run1 == run2
+    assert {r["name"] for r in run1[:3]} == {"Svc A", "Svc B", "Svc C"}
+    assert {r["name"] for r in run1[3:6]} == {"Svc A", "Svc B", "Svc C"}
+
+    single_only = [catalog[0]]
+    single_pick = _select_target_service_assignment(single_only, seed_value=1, run_epoch=1, actor_index=0)
+    assert single_pick["name"] == "Svc A"
+    assert single_pick["service_mode"] == "incall"
+    assert single_pick["addon"] is None
+
+    assert _select_target_service_assignment([], seed_value=1, run_epoch=1, actor_index=0) is None

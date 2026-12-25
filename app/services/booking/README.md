@@ -33,7 +33,7 @@ app/services/booking/
 ```
 
 ### Key Modules & Symbols:
-- [`recalculate_provider_itinerary`](file:///f:/Projects/fastapi_bookings/app/services/booking/itinerary_service.py): Core entry point for daily provider itinerary recomputation. Rebuilds chronological legs, evaluates feasibility against provider shift hours and turnaround buffers, atomically expands/synchronizes slot slices, and flags conflicts.
+- [`recalculate_provider_itinerary`](file:///f:/Projects/fastapi_bookings/app/services/booking/itinerary_service.py): Core entry point for daily provider itinerary recomputation. Resolves the tenant's IANA timezone (`resolve_tenant_timezone`), parses provider shift hours and day query windows in tenant-local time (converted to UTC), resolves in-call/out-call buffers via `resolve_effective_buffers` (preserving `0`-minute buffers), formats conflict reasons in tenant-local time, atomically expands/synchronizes slot slices, and flags conflicts.
 - [`get_provider_itinerary_conflicts`](file:///f:/Projects/fastapi_bookings/app/services/booking/itinerary_service.py): Retrieves active flagged itinerary conflicts across provider schedules.
 - [`OperationalWindow`](file:///f:/Projects/fastapi_bookings/app/services/booking/operational_window.py): Dataclass encapsulating the 5 chronological segments, operational boundaries, and JSON serialization.
 - [`OperationalWindowCalculator`](file:///f:/Projects/fastapi_bookings/app/services/booking/operational_window.py): Domain service calculating transit durations, buffer intervals, and canonical ownership.
@@ -45,7 +45,7 @@ app/services/booking/
 - [`process_appointment_workflow_tick`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Async 15s-throttled monitoring tick over confirmed bookings in `[grace_minutes, no_show_threshold + 5]` past start time with per-tenant opt-in, 45s atomic SQL lease, pre-outreach ETA scan, Arrival v2 cross-suppression, no-show escalation (`resolved_no_show`, never auto-cancels), and fail-closed OpenAI SMS drafting.
 - [`handle_client_workflow_reply`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Async fail-closed OpenAI structured JSON reply classifier (`running_late | accept_alternative | cancel | arrived | unclear`), autonomous reschedule with `/a/{code}` confirmation SMS, `_find_alternative_slots` conflict negotiation, and 1-tap operator escalations.
 - [`has_active_appointment_workflow_case`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Hard-stop guard queried by SMS inbound and AI orchestration pipelines to suppress autonomous AI replies while an active appointment workflow case is open.
-- [`confirm_sms_booking_proposal`](file:///f:/Projects/fastapi_bookings/app/services/booking/conversational_booking_service.py): Atomically confirms an `SmsBookingProposal` into a `Booking` + `OutboxEvent("booking.created")` (supports `require_cross_turn=False` for single-step live autopilot booking after live availability tool verification), enforces tenant-configured `min_booking_notice_minutes` via `get_min_booking_notice_minutes` (matching `propose_sms_booking`), widens `_check_slot_conflicts` SQL pre-filtering by ±120 minutes before exact `buffer_before`/`buffer_after` overlap checks, invokes `enqueue_booking_confirmation_sms(db, booking)`, triggers non-blocking outbound Google Calendar sync (`safe_sync_booking_to_google_calendar`), and returns `confirmation_sms_enqueued` so `ai_orchestrator.py` short-circuits duplicate LLM replies only when a confirmation SMS was actually enqueued.
+- [`confirm_sms_booking_proposal`](file:///f:/Projects/fastapi_bookings/app/services/booking/conversational_booking_service.py): Atomically confirms an `SmsBookingProposal` into a `Booking` + `OutboxEvent("booking.created")` (supports `require_cross_turn=False` for single-step live autopilot booking after live availability tool verification), enforces tenant-configured `min_booking_notice_minutes` via `get_min_booking_notice_minutes` (matching `propose_sms_booking`), widens `_check_slot_conflicts` SQL pre-filtering by ±120 minutes and checks symmetric padded buffer overlap (`b_blocked_start < padded_end and b_blocked_end > padded_start`), converts `booking.start_time` to the tenant-local calendar date when calling `recalculate_provider_itinerary`, invokes `enqueue_booking_confirmation_sms(db, booking)`, triggers non-blocking outbound Google Calendar sync (`safe_sync_booking_to_google_calendar`), and returns `confirmation_sms_enqueued` so `ai_orchestrator.py` short-circuits duplicate LLM replies only when a confirmation SMS was actually enqueued.
 
 ---
 
@@ -144,7 +144,7 @@ To evaluate candidate start $T_{start}$:
 
 Run Phase 4 dynamic itinerary and conflict sentinel test suite:
 ```bash
-py -3.11 -m pytest tests/test_dynamic_itinerary_phase4.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_dynamic_itinerary_phase4.py tests/test_itinerary_incall_conflicts.py -v
 ```
 
 Run full operational window, Batch B1 availability/calendar, and routing regression suite:

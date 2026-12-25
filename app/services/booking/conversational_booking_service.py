@@ -46,7 +46,7 @@ from ...models import (
     Tenant,
 )
 from .. import scheduling_service, slot_allocation_service
-from ..scheduling_utils import resolve_effective_buffers
+from ..scheduling_utils import resolve_effective_buffers, resolve_tenant_timezone
 from ..outbox_service import create_outbox_event
 from ..sms.arrival_event_broker import arrival_event_broker
 from ..sms.transports.base import normalize_sms_destination
@@ -219,7 +219,7 @@ def _check_slot_conflicts(
         )
         b_blocked_start = b_start - timedelta(minutes=b_buf_before)
         b_blocked_end = b_end + timedelta(minutes=b_buf_after)
-        if b_blocked_start < end_time and b_blocked_end > start_time:
+        if b_blocked_start < padded_end and b_blocked_end > padded_start:
             return "The requested time slot overlaps an existing booking."
 
     blocked_time = (
@@ -847,10 +847,12 @@ def confirm_sms_booking_proposal(
         create_outbox_event(db, "booking.created", outbox_payload, tenant_id=tenant_id)
 
         if booking.start_time:
+            tenant_tz = resolve_tenant_timezone(tenant)
+            booking_local_date = _ensure_utc(booking.start_time).astimezone(tenant_tz).date()
             recalculate_provider_itinerary(
                 db,
                 provider_id=booking.provider_id,
-                target_date=booking.start_time.date(),
+                target_date=booking_local_date,
             )
 
         proposal.status = "confirmed"

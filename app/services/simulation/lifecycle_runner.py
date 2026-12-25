@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import random
@@ -28,9 +29,13 @@ from ...core.config import settings
 from ...core.state_machine import BookingStatus
 from ...db.database import SessionLocal
 from ...models import (
+    AddOn,
     Booking,
     BookingEvent,
     BookingEventType,
+    Service,
+    ServiceAddOn,
+    ServiceProvider,
     SimulationActor,
     SimulationEvent,
     SimulationSession,
@@ -55,10 +60,7 @@ from ..sms.arrival_service import (
 )
 from ..sms.booking_notification_service import process_due_booking_reminders
 from ..sms.bootcamp import PERSONAS
-from ..sms.bootcamp_service import (
-    _get_tenant_active_service_names,
-    generate_bootcamp_persona_reply,
-)
+from ..sms.bootcamp_service import generate_bootcamp_persona_reply
 from ..sms.inbound_service import process_inbound_webhook
 from ..sms.outbox_worker import process_pending_sms_outbound_jobs
 
@@ -339,27 +341,310 @@ def _persona_by_key(persona_key: str) -> Dict[str, str]:
     return PERSONAS[0]
 
 
-def _scenario_for_behavior(behavior_profile: str, *, intent: str = "booking") -> Dict[str, Any]:
+def _deterministic_rng(seed_material: str) -> random.Random:
+    """Build a cross-process deterministic PRNG from ``seed_material``."""
+    digest = hashlib.sha256(seed_material.encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def _format_price(price: Optional[float]) -> Optional[str]:
+    if price is None:
+        return None
+    val = float(price)
+    return f"${int(val)}" if val.is_integer() else f"${val:.2f}"
+
+
+def _format_target_service_summary(target_service: Dict[str, Any]) -> str:
+    name = str(target_service.get("name") or "").strip()
+    details: List[str] = []
+    duration = target_service.get("duration")
+    if duration:
+        details.append(f"{int(duration)} mins")
+    price_str = _format_price(target_service.get("price"))
+    if price_str:
+        details.append(price_str)
+    mode = str(target_service.get("service_mode") or "").strip().lower()
+    if mode == "outcall":
+        details.append("out-call")
+    elif mode == "incall":
+        details.append("in-call")
+    base = f"{name} ({', '.join(details)})" if details else name
+    addon = target_service.get("addon")
+    if isinstance(addon, dict) and addon.get("name"):
+        addon_bits: List[str] = []
+        if addon.get("duration"):
+            addon_bits.append(f"+{int(addon['duration'])} mins")
+        addon_price = _format_price(addon.get("price"))
+        if addon_price:
+            addon_bits.append(addon_price)
+        addon_desc = (
+            f"{addon['name']} ({', '.join(addon_bits)})"
+            if addon_bits
+            else str(addon["name"])
+        )
+        return f"{base} with add-on {addon_desc}"
+    return base
+
+
+def _get_tenant_active_services_with_addons(
+    db: Session,
+    tenant_id: int,
+    provider_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Return ALL active services (ordered deterministically by ``Service.id``) and their active add-ons."""
+    services: List[Service] = []
+    if provider_id is not None:
+        services = (
+            db.query(Service)
+            .join(ServiceProvider, ServiceProvider.service_id == Service.id)
+            .filter(
+                Service.tenant_id == tenant_id,
+                Service.active.is_(True),
+                Service.deleted_at.is_(None),
+                ServiceProvider.provider_id == provider_id,
+                ServiceProvider.tenant_id == tenant_id,
+            )
+            .order_by(Service.id.asc())
+            .all()
+        )
+    if not services:
+        services = (
+            db.query(Service)
+            .filter(
+                Service.tenant_id == tenant_id,
+                Service.active.is_(True),
+                Service.deleted_at.is_(None),
+            )
+            .order_by(Service.id.asc())
+            .all()
+        )
+    if not services:
+        return []
+
+    service_ids = [svc.id for svc in services]
+    addon_rows = (
+        db.query(ServiceAddOn.service_id, AddOn)
+        .join(AddOn, AddOn.id == ServiceAddOn.add_on_id)
+        .filter(
+            ServiceAddOn.tenant_id == tenant_id,
+            ServiceAddOn.service_id.in_(service_ids),
+            AddOn.tenant_id == tenant_id,
+            AddOn.active.is_(True),
+        )
+        .order_by(AddOn.id.asc())
+        .all()
+    )
+    addons_by_service: Dict[int, List[Dict[str, Any]]] = {}
+    for svc_id, addon in addon_rows:
+        addon_name = str(addon.name or "").strip()
+        if not addon_name:
+            continue
+        addons_by_service.setdefault(int(svc_id), []).append(
+            {
+                "add_on_id": int(addon.id),
+                "name": addon_name,
+                "duration": int(addon.duration or 0),
+                "price": float(addon.price) if addon.price is not None else None,
+            }
+        )
+
+    catalog: List[Dict[str, Any]] = []
+    for svc in services:
+        svc_name = str(svc.name or "").strip()
+        if not svc_name:
+            continue
+        catalog.append(
+            {
+                "service_id": int(svc.id),
+                "name": svc_name,
+                "duration": int(svc.duration or 0),
+                "price": float(svc.price) if svc.price is not None else None,
+                "allow_in_call": bool(svc.allow_in_call),
+                "allow_out_call": bool(svc.allow_out_call),
+                "outcall_price": (
+                    float(svc.effective_outcall_price)
+                    if svc.effective_outcall_price is not None
+                    else None
+                ),
+                "addons": addons_by_service.get(int(svc.id), []),
+            }
+        )
+    return catalog
+
+
+def _select_target_service_assignment(
+    services: List[Dict[str, Any]],
+    *,
+    seed_value: Optional[int],
+    run_epoch: int,
+    actor_index: int,
+    session_id: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """Deterministically assign a balanced target service (plus mode & optional add-on).
+
+    Uses shuffled full-cycle rotation over ``services`` (ordered by ``Service.id``)
+    seeded by ``seed_value`` + ``run_epoch`` + cycle index so every ``N`` consecutive
+    spawned actors cover all ``N`` active services instead of repeatedly hitting ``services[0]``.
+    """
+    if not services:
+        return None
+
+    base_seed = int(seed_value) if seed_value is not None else int(session_id or 0)
+    epoch = int(run_epoch or 1)
+    idx = max(0, int(actor_index))
+    count = len(services)
+    cycle = idx // count
+    offset = idx % count
+
+    cycle_order = list(services)
+    cycle_rng = _deterministic_rng(f"sim-service-cycle:{base_seed}:{epoch}:{cycle}")
+    cycle_rng.shuffle(cycle_order)
+    chosen = cycle_order[offset]
+
+    opt_rng = _deterministic_rng(
+        f"sim-service-options:{base_seed}:{epoch}:{idx}:{chosen['service_id']}"
+    )
+    allow_in = bool(chosen.get("allow_in_call", True))
+    allow_out = bool(chosen.get("allow_out_call", False))
+    if allow_in and allow_out:
+        service_mode = "outcall" if opt_rng.random() < 0.30 else "incall"
+    elif allow_out and not allow_in:
+        service_mode = "outcall"
+    else:
+        service_mode = "incall"
+
+    effective_price = (
+        chosen.get("outcall_price")
+        if service_mode == "outcall" and chosen.get("outcall_price") is not None
+        else chosen.get("price")
+    )
+
+    addons = list(chosen.get("addons") or [])
+    chosen_addon: Optional[Dict[str, Any]] = None
+    if addons and opt_rng.random() < 0.35:
+        picked = opt_rng.choice(addons)
+        chosen_addon = {
+            "add_on_id": int(picked["add_on_id"]),
+            "name": str(picked["name"]),
+            "duration": int(picked.get("duration") or 0),
+            "price": picked.get("price"),
+        }
+
+    return {
+        "service_id": int(chosen["service_id"]),
+        "name": str(chosen["name"]),
+        "duration": int(chosen.get("duration") or 0),
+        "price": effective_price,
+        "service_mode": service_mode,
+        "addon": chosen_addon,
+    }
+
+
+def _service_names_with_target_first(
+    services: List[Dict[str, Any]],
+    target_service: Optional[Dict[str, Any]],
+) -> List[str]:
+    names = [str(s["name"]) for s in services if s.get("name")]
+    target_name = (
+        str(target_service.get("name") or "").strip()
+        if isinstance(target_service, dict)
+        else ""
+    )
+    if target_name:
+        names = [target_name] + [n for n in names if n != target_name]
+    return names
+
+
+def _scenario_for_behavior(
+    behavior_profile: str,
+    *,
+    intent: str = "booking",
+    target_service: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    has_target = isinstance(target_service, dict) and bool(target_service.get("name"))
     if intent == "reschedule":
-        return {
+        svc_phrase = (
+            f"your upcoming {target_service['name']} appointment"
+            if has_target
+            else "your upcoming appointment"
+        )
+        scenario: Dict[str, Any] = {
             "id": "sim_reschedule",
             "title": "Reschedule Existing Appointment",
-            "objective": "Politely ask to reschedule your upcoming appointment to a slightly later time today.",
+            "objective": f"Politely ask to reschedule {svc_phrase} to a slightly later time today.",
             "initial_prompt": "Hi, sorry to be a pain — could I move my appointment a bit later today?",
         }
+        if has_target:
+            scenario["target_service"] = target_service
+        return scenario
     if intent == "late_reply":
-        return {
+        scenario = {
             "id": "sim_running_late",
             "title": "Running Late Update",
             "objective": "Acknowledge the late check-in message and let the provider know you are stuck in traffic and about 10-15 minutes away.",
             "initial_prompt": "So sorry, stuck in traffic! About 10 mins away.",
         }
+        if has_target:
+            scenario["target_service"] = target_service
+        return scenario
     if behavior_profile == "inquiry_only":
+        if has_target:
+            summary = _format_target_service_summary(target_service)
+            mode_label = (
+                "out-call"
+                if str(target_service.get("service_mode") or "").lower() == "outcall"
+                else "in-call"
+            )
+            addon = target_service.get("addon")
+            addon_clause = (
+                f" with {addon['name']}"
+                if isinstance(addon, dict) and addon.get("name")
+                else ""
+            )
+            return {
+                "id": "sim_inquiry_only",
+                "title": "Specific Service & Rates Inquiry",
+                "objective": (
+                    f"Ask specifically about {summary} — its rates, inclusions, and availability today — "
+                    "without committing to a booking. Stay focused on this exact service."
+                ),
+                "initial_prompt": (
+                    f"Hi, could you tell me about {target_service['name']} ({mode_label}){addon_clause} "
+                    "and your availability today?"
+                ),
+                "target_service": target_service,
+            }
         return {
             "id": "sim_inquiry_only",
             "title": "General Service & Rates Inquiry",
             "objective": "Ask about services, rates, and general availability without committing to a booking.",
             "initial_prompt": "Hi, what are your rates and availability today?",
+        }
+    if has_target:
+        summary = _format_target_service_summary(target_service)
+        mode_label = (
+            "out-call"
+            if str(target_service.get("service_mode") or "").lower() == "outcall"
+            else "in-call"
+        )
+        addon = target_service.get("addon")
+        addon_clause = (
+            f" with {addon['name']}"
+            if isinstance(addon, dict) and addon.get("name")
+            else ""
+        )
+        return {
+            "id": f"sim_booking_{behavior_profile}",
+            "title": "Book an Appointment Today",
+            "objective": (
+                f"Enquire about booking {summary} today. Specifically request {target_service['name']} "
+                f"({mode_label}){addon_clause}, agree on a specific time, and confirm clearly with 'yes' "
+                "when a booking proposal is offered. Stay consistent with this assigned service throughout the conversation."
+            ),
+            "initial_prompt": (
+                f"Hi! Are you free today for {target_service['name']} ({mode_label}){addon_clause}?"
+            ),
+            "target_service": target_service,
         }
     return {
         "id": f"sim_booking_{behavior_profile}",
@@ -473,6 +758,7 @@ async def _spawn_actor_if_due(
 
     phone = _allocate_acma_phone(db, session.id)
     replayed = False
+    target_service: Optional[Dict[str, Any]] = None
     replayed_hit = _lookup_replayed_turn(session, phone, turn=1, intent="spawn")
     if replayed_hit is not None:
         script_entry, turn_entry = replayed_hit
@@ -481,17 +767,28 @@ async def _spawn_actor_if_due(
             script_entry.get("behavior_profile")
             or _pick_behavior_profile(session.behavior_weights_json)
         )
+        raw_target = script_entry.get("target_service")
+        if isinstance(raw_target, dict) and raw_target.get("name"):
+            target_service = raw_target
         opening_text = str(turn_entry["text"])
         replayed = True
     else:
         persona = random.choice(PERSONAS)
         behavior = _pick_behavior_profile(session.behavior_weights_json)
-        scenario = _scenario_for_behavior(behavior)
 
-        # Pre-fetch active service names on the main thread so `db` is never shared across threads
-        service_names = _get_tenant_active_service_names(
+        # Pre-fetch ALL active services & add-ons on the main thread so `db` is never shared across threads
+        active_services = _get_tenant_active_services_with_addons(
             db, session.tenant_id, account.provider_id
         )
+        target_service = _select_target_service_assignment(
+            active_services,
+            seed_value=session.seed_value,
+            run_epoch=int(session.run_epoch or 1),
+            actor_index=int(session.total_clients_spawned or 0),
+            session_id=int(session.id or 0),
+        )
+        scenario = _scenario_for_behavior(behavior, target_service=target_service)
+        service_names = _service_names_with_target_first(active_services, target_service)
 
         # Generate opening SMS via real OpenAI persona generator (fail-closed!)
         opening_text = await asyncio.to_thread(
@@ -530,6 +827,10 @@ async def _spawn_actor_if_due(
         )
         conv_id = conv.id if conv else None
 
+    actor_base_meta: Dict[str, Any] = {"spawned_at": vnow.isoformat()}
+    if target_service is not None:
+        actor_base_meta["target_service"] = target_service
+
     actor = SimulationActor(
         tenant_id=session.tenant_id,
         session_id=session.id,
@@ -543,7 +844,7 @@ async def _spawn_actor_if_due(
         turn_count=1,
         max_turns=10,
         metadata_json=_append_recorded_turn(
-            {"spawned_at": vnow.isoformat()},
+            actor_base_meta,
             turn=1,
             intent="spawn",
             text=opening_text,
@@ -556,17 +857,20 @@ async def _spawn_actor_if_due(
     session.next_spawn_at = vnow + timedelta(
         minutes=int(session.spawn_interval_sim_minutes or 45)
     )
+    event_details: Dict[str, Any] = {
+        "persona_key": actor.persona_key,
+        "behavior_profile": behavior,
+        "replayed": replayed,
+    }
+    if target_service is not None:
+        event_details["target_service"] = target_service
     record_simulation_event(
         db,
         session,
         category="inbound_sms",
         summary=f"Spawned {actor.display_name} ({behavior}) via {phone}",
         actor_id=actor.id,
-        details={
-            "persona_key": actor.persona_key,
-            "behavior_profile": behavior,
-            "replayed": replayed,
-        },
+        details=event_details,
         virtual_at=vnow,
     )
     db.commit()
@@ -714,10 +1018,20 @@ async def _handle_conversational_reply(
     else:
         persona = _persona_by_key(actor.persona_key)
         history = _load_conversation_history(db, actor.conversation_id)
-        scenario = _scenario_for_behavior(actor.behavior_profile, intent=intent)
-        service_names = _get_tenant_active_service_names(
+        target_service = (
+            meta.get("target_service")
+            if isinstance(meta.get("target_service"), dict)
+            else None
+        )
+        scenario = _scenario_for_behavior(
+            actor.behavior_profile,
+            intent=intent,
+            target_service=target_service,
+        )
+        active_services = _get_tenant_active_services_with_addons(
             db, session.tenant_id, account.provider_id
         )
+        service_names = _service_names_with_target_first(active_services, target_service)
 
         reply_text = await asyncio.to_thread(
             generate_bootcamp_persona_reply,
@@ -987,9 +1301,26 @@ async def _progress_actors(
                                 if actor.conversation_id
                                 else []
                             )
-                            scenario = _scenario_for_behavior("reschedule", intent="reschedule")
-                            service_names = _get_tenant_active_service_names(
+                            actor_meta = (
+                                actor.metadata_json
+                                if isinstance(actor.metadata_json, dict)
+                                else {}
+                            )
+                            target_service = (
+                                actor_meta.get("target_service")
+                                if isinstance(actor_meta.get("target_service"), dict)
+                                else None
+                            )
+                            scenario = _scenario_for_behavior(
+                                "reschedule",
+                                intent="reschedule",
+                                target_service=target_service,
+                            )
+                            active_services = _get_tenant_active_services_with_addons(
                                 db, session.tenant_id, account.provider_id
+                            )
+                            service_names = _service_names_with_target_first(
+                                active_services, target_service
                             )
                             resched_msg = await asyncio.to_thread(
                                 generate_bootcamp_persona_reply,

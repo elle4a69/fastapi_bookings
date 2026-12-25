@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, time, timezone
 import logging
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -21,6 +22,7 @@ from ...models.booking import Booking
 from ...models.booking_slot_allocation import BookingSlotAllocation
 from ...models.provider import Provider
 from ...models.schedule import ProviderWorkDay, ProviderSpecialDay
+from ...models.tenant import Tenant
 from ...core.state_machine import BookingStatus
 from ...schemas.itinerary import (
     ItineraryConflict,
@@ -36,15 +38,28 @@ from .slot_allocation_service import (
     generate_operational_slot_timestamps,
     is_slot_allocation_conflict,
 )
-from ..scheduling_utils import parse_working_hours
+from ..scheduling_utils import (
+    parse_working_hours,
+    resolve_effective_buffers,
+    resolve_tenant_timezone,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_provider_timezone(db: Session, provider: Provider) -> timezone | ZoneInfo:
+    """Resolve the IANA timezone for a provider's tenant (defaulting to UTC)."""
+    tenant = getattr(provider, "tenant", None)
+    if tenant is None and getattr(provider, "tenant_id", None) is not None:
+        tenant = db.query(Tenant).filter(Tenant.id == provider.tenant_id).first()
+    return resolve_tenant_timezone(tenant)
 
 
 def resolve_provider_shift(
     db: Session,
     provider: Provider,
     target_date: date,
+    tenant_tz: Optional[timezone | ZoneInfo] = None,
 ) -> Tuple[bool, Optional[datetime], Optional[datetime]]:
     """Determine whether the provider is scheduled to work on target_date and return shift start and end (UTC).
 
@@ -53,8 +68,10 @@ def resolve_provider_shift(
     2. ProviderSpecialDay company override (if not provider.ignore_company_hours).
     3. ProviderWorkDay recurring rule specific to provider.
     4. ProviderWorkDay company template (if not provider.ignore_company_hours).
-    5. Fallback: If no schedule records exist at all, provider is considered available all day (00:00 - 23:59:59).
+    5. Fallback: If no schedule records exist at all, provider is considered available all day (00:00 - 23:59:59 local).
     """
+    tz = tenant_tz if tenant_tz is not None else _resolve_provider_timezone(db, provider)
+
     # 1 & 2: Special day check
     special_day = (
         db.query(ProviderSpecialDay)
@@ -78,7 +95,9 @@ def resolve_provider_shift(
 
     if special_day:
         if special_day.is_working:
-            s_start, s_end = parse_working_hours(target_date, special_day.start_time, special_day.end_time)
+            s_start, s_end = parse_working_hours(
+                target_date, special_day.start_time, special_day.end_time, tz=tz
+            )
             return True, s_start, s_end
         return False, None, None
 
@@ -106,7 +125,9 @@ def resolve_provider_shift(
 
     if work_day:
         if work_day.is_working:
-            s_start, s_end = parse_working_hours(target_date, work_day.start_time, work_day.end_time)
+            s_start, s_end = parse_working_hours(
+                target_date, work_day.start_time, work_day.end_time, tz=tz
+            )
             return True, s_start, s_end
         return False, None, None
 
@@ -124,9 +145,9 @@ def resolve_provider_shift(
         # Provider has defined workdays, but none matched this weekday -> day off
         return False, None, None
 
-    # No schedule records configured -> default open 24 hours
-    day_start = datetime.combine(target_date, time.min).replace(tzinfo=timezone.utc)
-    day_end = datetime.combine(target_date, time.max).replace(tzinfo=timezone.utc)
+    # No schedule records configured -> default open 24 hours in tenant local time
+    day_start = datetime.combine(target_date, time.min, tzinfo=tz).astimezone(timezone.utc)
+    day_end = datetime.combine(target_date, time.max, tzinfo=tz).astimezone(timezone.utc)
     return True, day_start, day_end
 
 
@@ -185,36 +206,39 @@ def recalculate_provider_itinerary(
 
     Preserves Billing Snapshot Invariant: booking.chargeable_travel_fee is NEVER modified.
     """
-    if isinstance(target_date, datetime):
-        d_date = target_date.date()
-    else:
-        d_date = target_date
-
-    d_date_str = d_date.isoformat()
-
     provider = (
         db.query(Provider)
         .filter(Provider.id == provider_id, Provider.deleted_at.is_(None))
         .first()
     )
     if not provider:
+        fallback_date = target_date.date() if isinstance(target_date, datetime) else target_date
         logger.warning("Provider %s not found for itinerary recalculation", provider_id)
         return ItineraryRecalculationResult(
             provider_id=provider_id,
-            target_date=d_date_str,
+            target_date=fallback_date.isoformat(),
             bookings_evaluated=0,
             has_conflicts=False,
             success=False,
         )
 
+    tenant_tz = _resolve_provider_timezone(db, provider)
+    if isinstance(target_date, datetime):
+        d_date = normalize_to_utc(target_date).astimezone(tenant_tz).date()
+    else:
+        d_date = target_date
+    d_date_str = d_date.isoformat()
+
     t_calc = travel_calc or get_operational_window_calculator().travel_calc
 
-    # 1. Resolve Provider Working Hours for target date
-    is_working_day, shift_start, shift_end = resolve_provider_shift(db, provider, d_date)
+    # 1. Resolve Provider Working Hours for target date (parsed in tenant local timezone -> UTC)
+    is_working_day, shift_start, shift_end = resolve_provider_shift(
+        db, provider, d_date, tenant_tz=tenant_tz
+    )
 
-    # 2. Query all non-cancelled, active bookings on this calendar day, sorted by start_time
-    day_start = datetime.combine(d_date, time.min).replace(tzinfo=timezone.utc)
-    day_end = datetime.combine(d_date, time.max).replace(tzinfo=timezone.utc)
+    # 2. Query all non-cancelled, active bookings on this tenant-local calendar day, sorted by start_time
+    day_start = datetime.combine(d_date, time.min, tzinfo=tenant_tz).astimezone(timezone.utc)
+    day_end = datetime.combine(d_date, time.max, tzinfo=tenant_tz).astimezone(timezone.utc)
 
     active_bookings = (
         db.query(Booking)
@@ -276,8 +300,7 @@ def recalculate_provider_itinerary(
 
         if is_outcall:
             dest_waypoint = booking.service_address or booking.client_suburb or str(base_loc)
-            pre_buf = getattr(booking.service, "outcall_buffer_before", 0) if booking.service else 0
-            post_buf = getattr(booking.service, "outcall_buffer_after", 0) if booking.service else 0
+            pre_buf, post_buf = resolve_effective_buffers(booking.service, "out_call")
 
             # Next booking check (Canonical Ownership Rule)
             next_b: Optional[Booking] = active_bookings[idx + 1] if idx + 1 < len(active_bookings) else None
@@ -312,20 +335,20 @@ def recalculate_provider_itinerary(
                 available_start = None
             elif shift_start is not None and operational_window_start < shift_start:
                 conflict_reason = (
-                    f"Itinerary conflict: requires departure at {operational_window_start.strftime('%H:%M')}, "
-                    f"but provider shift starts at {shift_start.strftime('%H:%M')}"
+                    f"Itinerary conflict: requires departure at {operational_window_start.astimezone(tenant_tz).strftime('%H:%M')}, "
+                    f"but provider shift starts at {shift_start.astimezone(tenant_tz).strftime('%H:%M')}"
                 )
                 available_start = shift_start
             elif shift_end is not None and operational_window_end > shift_end:
                 conflict_reason = (
-                    f"Itinerary conflict: operational return window ends at {operational_window_end.strftime('%H:%M')}, "
-                    f"but provider shift ends at {shift_end.strftime('%H:%M')}"
+                    f"Itinerary conflict: operational return window ends at {operational_window_end.astimezone(tenant_tz).strftime('%H:%M')}, "
+                    f"but provider shift ends at {shift_end.astimezone(tenant_tz).strftime('%H:%M')}"
                 )
                 available_start = None
             elif idx > 0 and operational_window_start < prev_free_time:
                 conflict_reason = (
-                    f"Itinerary conflict: requires departure at {operational_window_start.strftime('%H:%M')}, "
-                    f"but prior booking is occupied until {prev_free_time.strftime('%H:%M')}"
+                    f"Itinerary conflict: requires departure at {operational_window_start.astimezone(tenant_tz).strftime('%H:%M')}, "
+                    f"but prior booking is occupied until {prev_free_time.astimezone(tenant_tz).strftime('%H:%M')}"
                 )
                 available_start = prev_free_time
 
@@ -454,24 +477,33 @@ def recalculate_provider_itinerary(
         else:
             # In-Call Appointment (100% backward-compatible)
             in_call_loc = getattr(provider, "in_call_address", None) or str(base_loc)
-            pre_buf = booking.service.buffer_before if (booking.service and booking.service.buffer_before) else 15
-            post_buf = booking.service.buffer_after if (booking.service and booking.service.buffer_after) else 15
+            pre_buf, post_buf = resolve_effective_buffers(booking.service, "in_call")
             operational_window_start = b_start_utc - timedelta(minutes=pre_buf)
             operational_window_end = b_end_utc + timedelta(minutes=post_buf)
 
             conflict_reason = None
+            available_start = prev_free_time
             if not is_working_day:
                 conflict_reason = f"Itinerary conflict: provider is not scheduled to work on {d_date_str}"
+                available_start = None
             elif shift_start is not None and operational_window_start < shift_start:
                 conflict_reason = (
-                    f"Itinerary conflict: requires preparation at {operational_window_start.strftime('%H:%M')}, "
-                    f"but provider shift starts at {shift_start.strftime('%H:%M')}"
+                    f"Itinerary conflict: requires preparation at {operational_window_start.astimezone(tenant_tz).strftime('%H:%M')}, "
+                    f"but provider shift starts at {shift_start.astimezone(tenant_tz).strftime('%H:%M')}"
                 )
+                available_start = shift_start
+            elif shift_end is not None and operational_window_end > shift_end:
+                conflict_reason = (
+                    f"Itinerary conflict: operational window ends at {operational_window_end.astimezone(tenant_tz).strftime('%H:%M')}, "
+                    f"but provider shift ends at {shift_end.astimezone(tenant_tz).strftime('%H:%M')}"
+                )
+                available_start = None
             elif idx > 0 and operational_window_start < prev_free_time:
                 conflict_reason = (
-                    f"Itinerary conflict: booking buffer starts at {operational_window_start.strftime('%H:%M')}, "
-                    f"but prior booking is occupied until {prev_free_time.strftime('%H:%M')}"
+                    f"Itinerary conflict: booking buffer starts at {operational_window_start.astimezone(tenant_tz).strftime('%H:%M')}, "
+                    f"but prior booking is occupied until {prev_free_time.astimezone(tenant_tz).strftime('%H:%M')}"
                 )
+                available_start = prev_free_time
 
             if conflict_reason:
                 booking.has_itinerary_conflict = True
@@ -484,7 +516,7 @@ def recalculate_provider_itinerary(
                         conflict_type="ITINERARY_CONFLICT",
                         reason=conflict_reason,
                         required_start=operational_window_start,
-                        available_start=prev_free_time,
+                        available_start=available_start,
                     )
                 )
             else:

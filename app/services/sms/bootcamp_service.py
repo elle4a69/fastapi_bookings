@@ -860,6 +860,52 @@ def generate_bootcamp_persona_reply(
             "Ground your enquiry naturally in these actual business services rather than unrelated generic examples."
         )
 
+    target_service = (
+        scenario.get("target_service")
+        if isinstance(scenario, dict) and isinstance(scenario.get("target_service"), dict)
+        else None
+    )
+    target_service_instructions = ""
+    if target_service and target_service.get("name"):
+        ts_bits: List[str] = []
+        if target_service.get("duration"):
+            ts_bits.append(f"{int(target_service['duration'])} mins")
+        if target_service.get("price") is not None:
+            price_val = float(target_service["price"])
+            ts_bits.append(f"${int(price_val)}" if price_val.is_integer() else f"${price_val:.2f}")
+        mode = str(target_service.get("service_mode") or "").strip().lower()
+        if mode == "outcall":
+            ts_bits.append("out-call")
+        elif mode == "incall":
+            ts_bits.append("in-call")
+        ts_line = (
+            f"{target_service['name']} ({', '.join(ts_bits)})"
+            if ts_bits
+            else str(target_service["name"])
+        )
+        addon = target_service.get("addon")
+        addon_line = ""
+        if isinstance(addon, dict) and addon.get("name"):
+            addon_bits: List[str] = []
+            if addon.get("duration"):
+                addon_bits.append(f"+{int(addon['duration'])} mins")
+            if addon.get("price") is not None:
+                ap_val = float(addon["price"])
+                addon_bits.append(f"${int(ap_val)}" if ap_val.is_integer() else f"${ap_val:.2f}")
+            addon_desc = (
+                f"{addon['name']} ({', '.join(addon_bits)})"
+                if addon_bits
+                else str(addon["name"])
+            )
+            addon_line = f"\n- Requested Add-on: {addon_desc}"
+        target_service_instructions = (
+            "\n\nAssigned Target Service (MUST request this exact service):\n"
+            f"- Service: {ts_line}"
+            f"{addon_line}\n"
+            "Specifically ask for and stick to this assigned service throughout the entire conversation. "
+            "Do not switch to a different service from the catalog unless the assistant explicitly says it is unavailable."
+        )
+
     scenario_instructions = ""
     if scenario:
         scenario_instructions = (
@@ -875,6 +921,7 @@ def generate_bootcamp_persona_reply(
         f"You are {persona['name']}, a simulated prospective client. "
         f"{persona.get('prompt', '')}"
         f"{domain_context}"
+        f"{target_service_instructions}"
         f"{scenario_instructions}\n\n"
         "Keep each SMS to one or two natural sentences. "
         "Stay in character, respond directly, and never mention testing, prompts, or AI."
