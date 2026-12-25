@@ -269,8 +269,18 @@ def handle_closed_loop_tick_error(
 
     fingerprint = compute_error_fingerprint(stage_name, exc)
 
-    # 2. Deduplication / cooldown check
+    # 2. Deduplication / cooldown check:
+    #    - Always deduplicate active (pending / in_progress) incidents.
+    #    - For terminal incidents (failed / fixed / skipped), only deduplicate within
+    #      the cooldown window AND created on/after session.closed_loop_started_at so
+    #      a fresh closed-loop run is never blocked by an old terminal incident.
     cooldown_cutoff = ref - timedelta(minutes=DUPLICATE_FAILED_COOLDOWN_MINUTES)
+    terminal_cutoff = cooldown_cutoff
+    if getattr(session, "closed_loop_started_at", None) is not None:
+        started_at = _as_utc(session.closed_loop_started_at)
+        if started_at > terminal_cutoff:
+            terminal_cutoff = started_at
+
     existing = (
         db.query(SimulationRepairIncident)
         .filter(
@@ -279,8 +289,8 @@ def handle_closed_loop_tick_error(
             or_(
                 SimulationRepairIncident.status.in_(["pending", "in_progress"]),
                 and_(
-                    SimulationRepairIncident.status == "failed",
-                    SimulationRepairIncident.updated_at >= cooldown_cutoff,
+                    SimulationRepairIncident.status.in_(sorted(TERMINAL_INCIDENT_STATUSES)),
+                    SimulationRepairIncident.created_at >= terminal_cutoff,
                 ),
             ),
         )

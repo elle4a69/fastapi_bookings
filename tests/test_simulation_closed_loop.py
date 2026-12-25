@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -34,12 +35,16 @@ from app.services.simulation.repair_service import (
     claim_next_pending_incident,
     compute_error_fingerprint,
     enforce_closed_loop_limits,
+    handle_closed_loop_tick_error,
     rewind_and_resume_after_fix,
 )
 from app.services.simulation.sandbox_cloner import clone_tenant_to_sandbox
 from app.services.simulation.sandbox_reset import reset_sandbox_tenant
 from scripts.closed_loop_watcher import (
+    DEFAULT_WORKTREE_TIMEOUT_SECONDS,
+    build_worktree_add_command,
     parse_audit_verdict,
+    truncate_failure_reason,
     validate_deploy_command,
     validate_watcher_changed_files,
 )
@@ -645,3 +650,131 @@ def test_progress_actors_aborts_immediately_on_closed_loop_incident(db_session):
     db_session.refresh(session)
     assert session.status == "paused"
     assert db_session.query(SimulationRepairIncident).filter_by(tenant_id=sandbox.id).count() == 1
+
+
+def test_dedup_allows_new_incident_after_fresh_closed_loop_start_and_blocks_active(db_session):
+    _, sandbox, session = _make_sandbox(db_session, "dedupreset")
+    now_wall = datetime(2026, 12, 25, 9, 0, 0, tzinfo=timezone.utc)
+    prior_run_time = now_wall - timedelta(minutes=3)
+    fresh_start_time = now_wall - timedelta(minutes=1)
+
+    session.status = "running"
+    session.autonomous_closed_loop = True
+    session.closed_loop_max_minutes = 60
+    session.closed_loop_max_cycles = 5
+    session.closed_loop_started_at = fresh_start_time
+    session.closed_loop_cycles_used = 0
+    db_session.commit()
+
+    exc = RuntimeError("Orchestration loop failed on conv #1766")
+    fp = compute_error_fingerprint("sms_ai_jobs", exc)
+
+    # Seed a recent 'failed' incident from BEFORE fresh_start_time (within 10m cooldown)
+    old_failed = SimulationRepairIncident(
+        tenant_id=sandbox.id,
+        session_id=session.id,
+        error_fingerprint=fp,
+        stage="sms_ai_jobs",
+        error_type="RuntimeError",
+        error_summary="sms_ai_jobs: RuntimeError: old run failure",
+        cycle_number=1,
+        status="failed",
+        detected_at=prior_run_time,
+        created_at=prior_run_time,
+        updated_at=prior_run_time,
+    )
+    db_session.add(old_failed)
+    db_session.commit()
+
+    def _record_err(db, sess, *, stage_name, exc, actor_id=None):
+        ev = SimulationEvent(
+            tenant_id=sess.tenant_id,
+            session_id=sess.id,
+            virtual_at=sess.virtual_now,
+            wall_at=now_wall,
+            level="error",
+            category="error",
+            summary=f"{stage_name}: {type(exc).__name__}: {exc}",
+        )
+        db.add(ev)
+        return ev
+
+    # 1. Fresh closed-loop run MUST NOT be blocked by the prior run's failed incident
+    new_inc = handle_closed_loop_tick_error(
+        db_session,
+        session,
+        stage_name="sms_ai_jobs",
+        exc=exc,
+        record_error_fn=_record_err,
+        now_wall=now_wall,
+    )
+    assert new_inc is not None
+    assert new_inc.id != old_failed.id
+    assert new_inc.status == "pending"
+
+    # 2. Active 'pending' incident with the same fingerprint MUST still deduplicate
+    session.status = "running"
+    db_session.commit()
+    dup_pending = handle_closed_loop_tick_error(
+        db_session,
+        session,
+        stage_name="sms_ai_jobs",
+        exc=exc,
+        record_error_fn=_record_err,
+        now_wall=now_wall + timedelta(seconds=10),
+    )
+    assert dup_pending is None
+
+    # 3. Active 'in_progress' incident with the same fingerprint MUST still deduplicate
+    new_inc.status = "in_progress"
+    session.status = "running"
+    db_session.commit()
+    dup_in_progress = handle_closed_loop_tick_error(
+        db_session,
+        session,
+        stage_name="sms_ai_jobs",
+        exc=exc,
+        record_error_fn=_record_err,
+        now_wall=now_wall + timedelta(seconds=20),
+    )
+    assert dup_in_progress is None
+
+    # 4. Terminal 'failed' incident created DURING the current run (after closed_loop_started_at)
+    #    within the 10m cooldown MUST still deduplicate
+    new_inc.status = "failed"
+    session.status = "running"
+    db_session.commit()
+    dup_same_run_failed = handle_closed_loop_tick_error(
+        db_session,
+        session,
+        stage_name="sms_ai_jobs",
+        exc=exc,
+        record_error_fn=_record_err,
+        now_wall=now_wall + timedelta(minutes=2),
+    )
+    assert dup_same_run_failed is None
+
+
+def test_watcher_tail_truncation_and_worktree_add_args():
+    # Short reason is untouched
+    assert truncate_failure_reason("short error") == "short error"
+
+    # Long progress spam + trailing fatal error preserves prefix and trailing error
+    prefix = "git worktree add failed (exit 128): "
+    progress_spam = "Updating files:  42% (2400/5759)\r" * 200
+    tail_error = "fatal: cannot create directory at 'very/long/path': Filename too long"
+    full_reason = f"{prefix}{progress_spam}\n{tail_error}"
+    truncated = truncate_failure_reason(full_reason, max_chars=2000)
+    assert len(truncated) <= 2000
+    assert truncated.startswith(prefix)
+    assert "... [truncated] ..." in truncated
+    assert truncated.endswith(tail_error)
+
+    # Worktree add command enforces core.longpaths=true, --quiet, --detach, and >=300s timeout
+    wt_dir = Path("C:/temp/sim_wt")
+    cmd = build_worktree_add_command(wt_dir, ref="origin/main")
+    assert cmd[:6] == ["git", "-c", "core.longpaths=true", "worktree", "add", "--quiet"]
+    assert "--detach" in cmd
+    assert str(wt_dir) in cmd
+    assert cmd[-1] == "origin/main"
+    assert DEFAULT_WORKTREE_TIMEOUT_SECONDS >= 300

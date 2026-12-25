@@ -45,6 +45,8 @@ DEFAULT_CODEX_TIMEOUT_SECONDS = 600
 DEFAULT_TEST_TIMEOUT_SECONDS = 300
 DEFAULT_DEPLOY_TIMEOUT_SECONDS = 300
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 90
+DEFAULT_WORKTREE_TIMEOUT_SECONDS = 300
+MAX_FAILURE_REASON_CHARS = 2000
 
 # Strict backend-only allowlist & hard-blocked paths (Audit Correction #2)
 ALLOWED_PATH_PREFIXES: Tuple[str, ...] = ("app/", "tests/")
@@ -174,6 +176,91 @@ def parse_audit_verdict(report_text: str) -> Optional[str]:
     if not matches:
         return None
     return matches[-1].upper()
+
+
+def truncate_failure_reason(
+    reason: str,
+    *,
+    max_chars: int = MAX_FAILURE_REASON_CHARS,
+    head_chars: int = 160,
+) -> str:
+    """Truncate long failure reasons while preserving the prefix and trailing error lines."""
+    text = reason or ""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n... [truncated] ...\n"
+    if max_chars <= len(marker) + 16:
+        return text[-max_chars:]
+    safe_head = min(max(0, head_chars), max_chars - len(marker) - 16)
+    tail_chars = max_chars - safe_head - len(marker)
+    if safe_head == 0:
+        return marker.lstrip("\n") + text[-(max_chars - len(marker.lstrip("\n"))):]
+    return f"{text[:safe_head]}{marker}{text[-tail_chars:]}"
+
+
+def build_worktree_add_command(
+    worktree_dir: Path,
+    *,
+    ref: str = "origin/main",
+) -> List[str]:
+    """Build the Windows-safe, quiet detached ``git worktree add`` command."""
+    return [
+        "git",
+        "-c",
+        "core.longpaths=true",
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        str(worktree_dir),
+        ref,
+    ]
+
+
+def _create_worktree(
+    repo_root: Path,
+    worktree_dir: Path,
+    *,
+    ref: str = "origin/main",
+    timeout: int = DEFAULT_WORKTREE_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    """Create a detached ephemeral worktree with longpaths enabled and generous timeout."""
+    return _run_subprocess(
+        build_worktree_add_command(worktree_dir, ref=ref),
+        cwd=repo_root,
+        timeout=timeout,
+    )
+
+
+def _remove_worktree(
+    repo_root: Path,
+    worktree_dir: Path,
+    *,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    """Force-remove an ephemeral worktree with Windows-safe longpaths and prune cleanup."""
+    proc = _run_subprocess(
+        ["git", "-c", "core.longpaths=true", "worktree", "remove", "--force", str(worktree_dir)],
+        cwd=repo_root,
+        timeout=timeout,
+    )
+    if proc.returncode == 0:
+        return proc
+
+    # Windows NTFS / AV scanners can briefly hold a handle on .git/worktrees/<name>
+    # during removal; clean up any remaining worktree directory and prune metadata.
+    if worktree_dir.exists():
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+    for delay in (0.5, 1.5):
+        time.sleep(delay)
+        prune_proc = _run_subprocess(
+            ["git", "-c", "core.longpaths=true", "worktree", "prune"],
+            cwd=repo_root,
+            timeout=60,
+        )
+        if prune_proc.returncode == 0 and not worktree_dir.exists():
+            return prune_proc
+    return proc
 
 
 class SimulationApiClient:
@@ -446,7 +533,7 @@ def process_claimed_incident(
 
     heartbeat.set_active_incident(incident_id, claim_token)
     temp_root = Path(tempfile.mkdtemp(prefix=f"sim_repair_inc_{incident_id}_"))
-    worktree_dir = temp_root / "wt"
+    worktree_dir = temp_root / f"wt_{incident_id}_{os.getpid()}"
     worktree_created = False
 
     def _fail_incident(
@@ -472,7 +559,7 @@ def process_claimed_incident(
                 "test_verdict": test_verdict,
                 "audit_verdict": audit_verdict,
                 "verification_status": "failed",
-                "failure_reason": reason[:2000],
+                "failure_reason": truncate_failure_reason(reason),
             },
         )
         return False
@@ -481,15 +568,17 @@ def process_claimed_incident(
         # 1. Fetch origin/main and create clean detached ephemeral worktree (Audit Correction #1)
         fetch_proc = _run_subprocess(["git", "fetch", "origin", "main"], cwd=repo_root, timeout=60)
         if fetch_proc.returncode != 0:
-            return _fail_incident(f"git fetch origin main failed: {fetch_proc.stderr.strip()}")
+            return _fail_incident(
+                f"git fetch origin main failed (exit {fetch_proc.returncode}): "
+                f"{(fetch_proc.stderr or fetch_proc.stdout).strip()}"
+            )
 
-        wt_proc = _run_subprocess(
-            ["git", "worktree", "add", "--detach", str(worktree_dir), "origin/main"],
-            cwd=repo_root,
-            timeout=120,
-        )
+        wt_proc = _create_worktree(repo_root, worktree_dir, ref="origin/main")
         if wt_proc.returncode != 0:
-            return _fail_incident(f"git worktree add failed: {wt_proc.stderr.strip()}")
+            return _fail_incident(
+                f"git worktree add failed (exit {wt_proc.returncode}): "
+                f"{(wt_proc.stderr or wt_proc.stdout).strip()}"
+            )
         worktree_created = True
 
         # 2. Run codex exec inside isolated worktree with stdin prompt (Audit Correction #7)
@@ -786,11 +875,7 @@ def process_claimed_incident(
         heartbeat.set_active_incident(None, None)
         if worktree_created:
             try:
-                _run_subprocess(
-                    ["git", "worktree", "remove", "--force", str(worktree_dir)],
-                    cwd=repo_root,
-                    timeout=60,
-                )
+                _remove_worktree(repo_root, worktree_dir)
             except Exception as cleanup_exc:
                 logger.warning("Failed removing ephemeral worktree %s: %s", worktree_dir, cleanup_exc)
         shutil.rmtree(temp_root, ignore_errors=True)
