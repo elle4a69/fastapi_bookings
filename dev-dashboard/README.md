@@ -7,7 +7,7 @@ Comprehensive development control panel and infrastructure orchestration dashboa
 ## 1. Purpose & Scope
 
 ### What It Owns
-- **Module Lifecycle Management**: Starting, stopping, restarting, and monitoring local ecosystem services (FastAPI Backend, React Admin UI, SMS Assistant UI/API, Bookings AI Agent, Locanto Autoreply, Mapbox UI, etc.).
+- **Module Lifecycle Management**: Starting, stopping, restarting, and monitoring local ecosystem services (FastAPI Backend, React Admin UI, SMS Assistant UI/API, Bookings AI Agent, Locanto Autoreply, Mapbox UI, Anti-Gravity Engine, Closed-Loop Simulation Watcher, etc.).
 - **Process Supervision**: Tracking operating system PIDs, port release on shutdown via PowerShell/taskkill, and session log persistence.
 - **Docker Container Fleet Management**: Real-time inspection of container state (running, exited, restarting), health probes, port mappings, and container lifecycle actions (`start`, `stop`, `restart`) using safe CLI execution (`execFile`).
 - **Live Terminal Telemetry**: Streaming module and container stdout/stderr logs directly into dark-mode monospace consoles in the browser.
@@ -83,6 +83,17 @@ Optional public HTTPS tunnels are defined in `project-modules.json` using **Clou
 | `cloudflare-locanto-tunnel` | `http://127.0.0.1:3033` | `4042` (`http://127.0.0.1:4042/ready`) | Dynamic `https://*.trycloudflare.com` |
 
 When a tunnel module is started, `server.js` parses stdout/stderr for the assigned `https://<slug>.trycloudflare.com` URL, stores it in an in-memory `liveTunnelUrls` map (cleared on stop/exit), and exposes it as `cloud_url` in `/api/status` so the dashboard's **Open Cloud** button opens the live Quick Tunnel URL automatically.
+
+### Portless Background Daemons
+Modules that run as long-lived background daemons without binding a local TCP port or HTTP health endpoint (`"port": null`, `"health_url": null`) are supervised by PID and session logs:
+
+| Module | Label | Command | Working Directory |
+| :--- | :--- | :--- | :--- |
+| `anti-gravity-engine` | Anti-Gravity Engine | `py -u anti_gravity_system/cli.py run --continuous` | `E:\Projects\King of Kings` |
+| `closed-loop-watcher` | Closed-Loop Simulation Watcher | `.\scripts\start_closed_loop_watcher.ps1` | `F:\Projects\fastapi_bookings` |
+
+- **`closed-loop-watcher`**: Runs the autonomous fail-closed simulation repair watcher for `tori-sim.passistant.biz` via PowerShell (`-EncodedCommand`), auto-loading unset watcher environment variables from `%USERPROFILE%\.fastapi_bookings_watcher.env` and streaming stdout/stderr to `dev-dashboard/logs/closed-loop-watcher.log` without printing secrets.
+- **Portless Daemon Status Detection**: In `getModuleRuntime()` (`server.js`), when `!mod.port && !mod.health_url && isProcessAlive`, the module status resolves directly to `running` (unless a fatal error pattern is detected in the current session log, in which case `error` retains precedence) rather than remaining stuck on `starting`.
 
 ---
 

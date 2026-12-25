@@ -119,6 +119,15 @@
       "health_url": null
     },
     {
+      "name": "closed-loop-watcher",
+      "label": "Closed-Loop Simulation Watcher",
+      "description": "Autonomous fail-closed simulation repair watcher for tori-sim.passistant.biz. Polls simulation runs, executes bounded repairs, and logs to dev-dashboard/logs/closed-loop-watcher.log without printing secrets.",
+      "working_dir": "F:\\Projects\\fastapi_bookings",
+      "command": ".\\scripts\\start_closed_loop_watcher.ps1",
+      "port": null,
+      "health_url": null
+    },
+    {
       "name": "cloudflare-ai-backend-tunnel",
       "label": "Cloudflare — AI Backend Tunnel",
       "description": "Cloudflare Quick Tunnel for AI Backend (port 5172)",

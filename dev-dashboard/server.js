@@ -247,7 +247,7 @@ async function getModuleRuntime(mod) {
   if (running) {
     if (logError) {
       status = 'error';
-    } else if (healthy || portUp) {
+    } else if (healthy || portUp || (!mod.port && !mod.health_url && isProcessAlive)) {
       status = 'running';
     } else {
       status = 'starting';
