@@ -908,11 +908,18 @@ def generate_bootcamp_persona_reply(
 
     scenario_instructions = ""
     if scenario:
+        timing_constraint = str(scenario.get("timing_constraint") or "").strip()
+        timing_line = (
+            f"\n- Strict Timing Constraint: {timing_constraint}"
+            if timing_constraint
+            else ""
+        )
         scenario_instructions = (
             f"\n\nActive Scenario Objective:\n"
             f"- Scenario: {scenario.get('title')} (Pack: {scenario.get('pack')})\n"
             f"- Goal: {scenario.get('objective')}\n"
-            f"- Expected Outcome: {scenario.get('expected_outcome')}\n"
+            f"- Expected Outcome: {scenario.get('expected_outcome')}"
+            f"{timing_line}\n"
             "Combine your persona character traits with this scenario objective. "
             "Pursue the scenario goal naturally in your assigned character voice."
         )

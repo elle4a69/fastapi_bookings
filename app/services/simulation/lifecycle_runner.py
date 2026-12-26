@@ -555,13 +555,41 @@ def _service_names_with_target_first(
     return names
 
 
+PRE_ARRIVAL_TIMING_CONSTRAINT = (
+    "Your appointment is still hours away (well before your arrival window). "
+    "Do NOT claim to be '5 minutes away', '10 minutes away', 'almost there', 'stuck in traffic', "
+    "or 'outside' yet — only wrap up politely or ask a normal pre-appointment question."
+)
+
+
+def _minutes_until_actor_booking(
+    db: Session,
+    session: SimulationSession,
+    actor: SimulationActor,
+    vnow: datetime,
+) -> Optional[float]:
+    """Return signed minutes from ``vnow`` until the actor's linked booking start_time."""
+    if actor.booking_id is None:
+        return None
+    booking = (
+        db.query(Booking.start_time)
+        .filter(Booking.id == actor.booking_id, Booking.tenant_id == session.tenant_id)
+        .first()
+    )
+    if booking is None or booking[0] is None:
+        return None
+    return (_as_utc(booking[0]) - _as_utc(vnow)).total_seconds() / 60.0
+
+
 def _scenario_for_behavior(
     behavior_profile: str,
     *,
     intent: str = "booking",
     target_service: Optional[Dict[str, Any]] = None,
+    minutes_until_booking: Optional[float] = None,
 ) -> Dict[str, Any]:
     has_target = isinstance(target_service, dict) and bool(target_service.get("name"))
+    is_hours_away = minutes_until_booking is not None and minutes_until_booking > 30.0
     if intent == "reschedule":
         svc_phrase = (
             f"your upcoming {target_service['name']} appointment"
@@ -573,17 +601,30 @@ def _scenario_for_behavior(
             "title": "Reschedule Existing Appointment",
             "objective": f"Politely ask to reschedule {svc_phrase} to a slightly later time today.",
             "initial_prompt": "Hi, sorry to be a pain — could I move my appointment a bit later today?",
+            "timing_constraint": PRE_ARRIVAL_TIMING_CONSTRAINT,
         }
         if has_target:
             scenario["target_service"] = target_service
         return scenario
     if intent == "late_reply":
-        scenario = {
-            "id": "sim_running_late",
-            "title": "Running Late Update",
-            "objective": "Acknowledge the late check-in message and let the provider know you are stuck in traffic and about 10-15 minutes away.",
-            "initial_prompt": "So sorry, stuck in traffic! About 10 mins away.",
-        }
+        if is_hours_away:
+            scenario = {
+                "id": "sim_post_booking_pre_arrival",
+                "title": "Post-Booking Confirmation Wrap-Up",
+                "objective": (
+                    "Reply briefly and politely to the booking confirmation or reminder, "
+                    "wrapping up or asking a normal pre-appointment question."
+                ),
+                "initial_prompt": "Thanks so much, see you then!",
+                "timing_constraint": PRE_ARRIVAL_TIMING_CONSTRAINT,
+            }
+        else:
+            scenario = {
+                "id": "sim_running_late",
+                "title": "Running Late Update",
+                "objective": "Acknowledge the late check-in message and let the provider know you are stuck in traffic and about 10-15 minutes away.",
+                "initial_prompt": "So sorry, stuck in traffic! About 10 mins away.",
+            }
         if has_target:
             scenario["target_service"] = target_service
         return scenario
@@ -645,6 +686,7 @@ def _scenario_for_behavior(
                 f"Hi! Are you free today for {target_service['name']} ({mode_label}){addon_clause}?"
             ),
             "target_service": target_service,
+            "timing_constraint": PRE_ARRIVAL_TIMING_CONSTRAINT,
         }
     return {
         "id": f"sim_booking_{behavior_profile}",
@@ -654,6 +696,7 @@ def _scenario_for_behavior(
             "and confirm clearly with 'yes' when a booking proposal is offered."
         ),
         "initial_prompt": "Hi! Are you free for a booking today?",
+        "timing_constraint": PRE_ARRIVAL_TIMING_CONSTRAINT,
     }
 
 
@@ -1023,10 +1066,12 @@ async def _handle_conversational_reply(
             if isinstance(meta.get("target_service"), dict)
             else None
         )
+        minutes_until = _minutes_until_actor_booking(db, session, actor, vnow)
         scenario = _scenario_for_behavior(
             actor.behavior_profile,
             intent=intent,
             target_service=target_service,
+            minutes_until_booking=minutes_until,
         )
         active_services = _get_tenant_active_services_with_addons(
             db, session.tenant_id, account.provider_id
@@ -1311,10 +1356,12 @@ async def _progress_actors(
                                 if isinstance(actor_meta.get("target_service"), dict)
                                 else None
                             )
+                            minutes_until = _minutes_until_actor_booking(db, session, actor, vnow)
                             scenario = _scenario_for_behavior(
                                 "reschedule",
                                 intent="reschedule",
                                 target_service=target_service,
+                                minutes_until_booking=minutes_until,
                             )
                             active_services = _get_tenant_active_services_with_addons(
                                 db, session.tenant_id, account.provider_id

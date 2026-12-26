@@ -41,9 +41,15 @@ from app.services.simulation.repair_service import (
 from app.services.simulation.sandbox_cloner import clone_tenant_to_sandbox
 from app.services.simulation.sandbox_reset import reset_sandbox_tenant
 from scripts.closed_loop_watcher import (
+    DEFAULT_CODEX_MODEL,
+    DEFAULT_GIT_FETCH_TIMEOUT_SECONDS,
     DEFAULT_WORKTREE_TIMEOUT_SECONDS,
+    _fetch_origin_main,
+    build_codex_exec_command,
+    build_codex_review_command,
     build_worktree_add_command,
     parse_audit_verdict,
+    resolve_codex_model,
     truncate_failure_reason,
     validate_deploy_command,
     validate_watcher_changed_files,
@@ -778,3 +784,67 @@ def test_watcher_tail_truncation_and_worktree_add_args():
     assert str(wt_dir) in cmd
     assert cmd[-1] == "origin/main"
     assert DEFAULT_WORKTREE_TIMEOUT_SECONDS >= 300
+
+
+def test_watcher_codex_model_resolution_and_fetch_retry(monkeypatch, tmp_path):
+    import subprocess
+
+    # Default model and env override
+    monkeypatch.delenv("CODEX_MODEL", raising=False)
+    assert DEFAULT_CODEX_MODEL == "gpt-5.6-terra"
+    assert resolve_codex_model() == "gpt-5.6-terra"
+
+    monkeypatch.setenv("CODEX_MODEL", "gpt-5.6-luna")
+    assert resolve_codex_model() == "gpt-5.6-luna"
+
+    monkeypatch.setenv("CODEX_MODEL", "   ")
+    assert resolve_codex_model() == "gpt-5.6-terra"
+
+    # Both codex exec and codex exec review include -m <model>
+    exec_cmd = build_codex_exec_command(
+        "codex.cmd",
+        worktree_dir=tmp_path / "wt",
+        schema_path=tmp_path / "schema.json",
+        fix_out_path=tmp_path / "out.json",
+        codex_model="gpt-5.6-terra",
+    )
+    assert "-m" in exec_cmd
+    assert exec_cmd[exec_cmd.index("-m") + 1] == "gpt-5.6-terra"
+
+    review_cmd = build_codex_review_command(
+        "codex.cmd",
+        audit_out_path=tmp_path / "audit.txt",
+        codex_model="gpt-5.6-terra",
+    )
+    assert review_cmd[:4] == ["codex.cmd", "exec", "review", "--uncommitted"]
+    assert "-m" in review_cmd
+    assert review_cmd[review_cmd.index("-m") + 1] == "gpt-5.6-terra"
+
+    # git fetch timeout >= 180s with 1 retry on TimeoutExpired
+    assert DEFAULT_GIT_FETCH_TIMEOUT_SECONDS >= 180
+    seen_timeouts: list[int] = []
+
+    def _timeout_then_ok(cmd, *, cwd, timeout, **kwargs):
+        seen_timeouts.append(timeout)
+        if len(seen_timeouts) == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with patch("scripts.closed_loop_watcher._run_subprocess", side_effect=_timeout_then_ok):
+        ok, err = _fetch_origin_main(tmp_path, retry_delay_seconds=0.0)
+    assert ok is True
+    assert err == "ok"
+    assert seen_timeouts == [180, 180]
+
+    # Fails closed after exhausting retry on persistent non-zero exit
+    fail_calls = {"n": 0}
+
+    def _always_fail(cmd, *, cwd, timeout, **kwargs):
+        fail_calls["n"] += 1
+        return subprocess.CompletedProcess(args=cmd, returncode=128, stdout="", stderr="fatal: network down")
+
+    with patch("scripts.closed_loop_watcher._run_subprocess", side_effect=_always_fail):
+        ok_fail, err_fail = _fetch_origin_main(tmp_path, retry_delay_seconds=0.0)
+    assert ok_fail is False
+    assert fail_calls["n"] == 2
+    assert "network down" in err_fail

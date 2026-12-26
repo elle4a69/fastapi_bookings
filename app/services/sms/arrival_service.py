@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import secrets
 from typing import Any, Optional, Sequence
 
@@ -2034,6 +2035,29 @@ def create_staff_arrival_message(
     return scoped, message, meta_out
 
 
+_FUTURE_SIGNOFF_NON_ARRIVAL_RE = re.compile(
+    r"(?:"
+    r"\bi(?:'ll|\s+will)\s+be\s+there\b"
+    r"|\bbe\s+there\s+as\s+soon\s+as\s+i\s+can\b"
+    r"|\bi(?:'ll|\s+will)\s+(?:let\s+you\s+know|text\s+you|message\s+you|msg\s+you)\s+when\s+i(?:'m|\s+am|'ve|\s+have|\s+get|\s+arrive)\b"
+    r"|\blet\s+you\s+know\s+when\s+i(?:'m|\s+am|'ve|\s+have|\s+get|\s+arrive)\b"
+    r"|\btext\s+you\s+when\s+i(?:'m|\s+am|'ve|\s+have|\s+get|\s+arrive)\b"
+    r"|\bwhen\s+i(?:'m|\s+am)\s+(?:outside|here|there|parked|in\s+(?:the\s+)?lobby|at\s+the\s+door)\b"
+    r"|\bwhen\s+i(?:'ve\s+arrived|\s+have\s+arrived|\s+arrive)\b"
+    r"|\bsee\s+you\s+(?:soon|then|shortly|later)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_future_signoff_non_arrival_phrase(body: Optional[str]) -> bool:
+    """Return True when ``body`` is a future-tense or polite sign-off phrase, not present-tense arrival."""
+    normalized = (body or "").strip().replace("\u2019", "'").replace("\u2018", "'")
+    if not normalized:
+        return False
+    return bool(_FUTURE_SIGNOFF_NON_ARRIVAL_RE.search(normalized))
+
+
 class SmsArrivalDecisionUnavailable(Exception):
     """Retry the whole decision in a fresh transaction, then review if busy."""
 
@@ -2057,7 +2081,10 @@ def handle_inbound_sms_arrival_tunnel(
     keywords = preliminary.arrival_trigger_sms_keywords_json
     if keywords is None:
         keywords = DEFAULT_ARRIVAL_SMS_KEYWORDS
-    phrase_kind = classify_arrival_phrase(inbound_body, keywords)
+    if is_future_signoff_non_arrival_phrase(inbound_body):
+        phrase_kind = 'none'
+    else:
+        phrase_kind = classify_arrival_phrase(inbound_body, keywords)
     if phrase_kind == 'none':
         return None
     result = select_guarded_sms_arrival(db, conversation=conversation, occurred_at=when)

@@ -1105,3 +1105,273 @@ def test_soak_fix5_worker_logging_configures_stdout_and_logs_startup(capsys):
 
     captured = capsys.readouterr().out
     assert "worker_started role=sms" in captured
+
+
+# ---------------------------------------------------------------------------
+# Harness Polish Fix 2: Nearby Suggested Slots on propose_booking Conflict
+# ---------------------------------------------------------------------------
+
+
+def test_polish_fix2_propose_booking_conflict_returns_nearby_suggested_slots(db_session):
+    from app.services.assistant.tools import propose_booking_tool
+
+    tenant, provider, service, account, _session = _make_sandbox_fixture(
+        db_session, tz="Australia/Sydney"
+    )
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570201",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    # Virtual now: 2026-12-28 00:00 UTC (11:00 AM AEDT)
+    vnow = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    open_slots = [
+        {
+            "start": datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc),   # 12:00 PM AEDT
+            "end": datetime(2026, 12, 28, 2, 0, tzinfo=timezone.utc),
+        },
+        {
+            "start": datetime(2026, 12, 28, 3, 0, tzinfo=timezone.utc),   # 2:00 PM AEDT
+            "end": datetime(2026, 12, 28, 4, 0, tzinfo=timezone.utc),
+        },
+    ]
+
+    # Case A: propose_sms_booking returns unavailable slot conflict
+    ctx_a = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        channel_type="sms",
+        channel_account_id=account.id,
+        conversation_id=conv.id,
+    )
+    ctx_a.set_flag("turn_ref", "turn-conflict-a")
+
+    with (
+        virtual_clock_context(vnow, tenant.id),
+        patch(
+            "app.services.booking.conversational_booking_service.propose_sms_booking",
+            return_value={
+                "success": False,
+                "status": "unavailable",
+                "error": "The requested time slot overlaps an existing booking.",
+            },
+        ),
+        patch(
+            "app.services.booking.availability_service.get_available_slots",
+            return_value=open_slots,
+        ),
+    ):
+        res_a = propose_booking_tool(
+            ctx_a,
+            service_id=service.id,
+            start_time="2026-12-28T13:30:00+11:00",
+            service_mode="in_call",
+            db=db_session,
+        )
+
+    assert res_a["success"] is False
+    assert res_a["status"] == "unavailable"
+    assert "suggested_slots" in res_a and len(res_a["suggested_slots"]) >= 2
+    # Nearest to 13:30 AEDT is 14:00 AEDT (2026-12-28T14:00:00+11:00)
+    assert res_a["suggested_slots"][0]["start_time"].endswith("+11:00")
+    assert "14:00:00+11:00" in res_a["suggested_slots"][0]["start_time"]
+    assert res_a["guidance"] == (
+        "That time is no longer available. Do not retry the same time; "
+        "offer one of suggested_slots to the customer."
+    )
+
+    # Case B: autopilot confirm_sms_booking_proposal returns status="conflict"
+    ctx_b = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        channel_type="sms",
+        channel_account_id=account.id,
+        conversation_id=conv.id,
+    )
+    ctx_b.set_flag("turn_ref", "turn-conflict-b")
+    ctx_b.set_flag("auto_confirm_in_autopilot", True)
+    ctx_b.add_tool_execution(
+        tool_name="check_exact_time",
+        arguments={"service_id": str(service.id), "start_time": "2026-12-28T13:30:00+11:00"},
+        result={"available": True},
+        success=True,
+    )
+
+    with (
+        virtual_clock_context(vnow, tenant.id),
+        patch(
+            "app.services.booking.conversational_booking_service.propose_sms_booking",
+            return_value={"success": True, "proposal_id": 77, "status": "awaiting_confirmation"},
+        ),
+        patch(
+            "app.services.booking.conversational_booking_service.confirm_sms_booking_proposal",
+            return_value={
+                "success": False,
+                "status": "conflict",
+                "error": "The requested time slot overlaps an existing booking.",
+            },
+        ),
+        patch(
+            "app.services.booking.availability_service.get_available_slots",
+            return_value=open_slots,
+        ),
+    ):
+        res_b = propose_booking_tool(
+            ctx_b,
+            service_id=service.id,
+            start_time="2026-12-28T13:30:00+11:00",
+            service_mode="in_call",
+            db=db_session,
+        )
+
+    assert res_b["success"] is False
+    assert res_b["status"] == "conflict"
+    assert "suggested_slots" in res_b and len(res_b["suggested_slots"]) >= 2
+    assert res_b["guidance"] == (
+        "That time is no longer available. Do not retry the same time; "
+        "offer one of suggested_slots to the customer."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Harness Polish Fix 3: Future Sign-Off Arrival Guard & Pre-Arrival Persona Constraint
+# ---------------------------------------------------------------------------
+
+
+def test_polish_fix3_future_signoff_phrases_blocked_in_arrival_tunnel_and_tool(db_session):
+    from app.services.assistant.tools import signal_customer_arrival_tool
+    from app.services.sms.arrival_service import (
+        handle_inbound_sms_arrival_tunnel,
+        is_future_signoff_non_arrival_phrase,
+    )
+
+    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570202",
+        state="auto-reply",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    future_signoffs = (
+        "Thanks, I'll be there!",
+        "I will be there at 3pm",
+        "Be there as soon as I can",
+        "I'll let you know when I'm outside",
+        "I'll text you when I'm outside",
+        "I\u2019ll let you know when I\u2019m outside",
+        "Let you know when I'm here",
+        "Let you know when I arrive",
+        "Awesome, see you soon!",
+    )
+    for phrase in future_signoffs:
+        assert is_future_signoff_non_arrival_phrase(phrase) is True, f"Expected True for: {phrase}"
+
+        tunnel_res = handle_inbound_sms_arrival_tunnel(
+            db_session,
+            conversation=conv,
+            inbound_body=phrase,
+        )
+        assert tunnel_res is None, f"Tunnel must ignore future sign-off: {phrase}"
+        db_session.refresh(conv)
+        assert conv.state == "auto-reply"
+
+        ctx = RuntimeContext(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            channel_type="sms",
+            channel_account_id=account.id,
+            conversation_id=conv.id,
+        )
+        ctx.add_turn(role="user", content=phrase, source="client")
+        tool_res = signal_customer_arrival_tool(ctx, db=db_session)
+        assert tool_res["success"] is False
+        assert tool_res["status"] == "not_arrived", f"Tool must return not_arrived for: {phrase}"
+
+    # Genuine present-tense arrivals MUST still trigger normally
+    present_arrivals = (
+        "I'm outside",
+        "I'm here",
+        "At the door",
+        "In the lobby",
+        "Just arrived",
+    )
+    for phrase in present_arrivals:
+        assert is_future_signoff_non_arrival_phrase(phrase) is False, f"Expected False for: {phrase}"
+        ctx = RuntimeContext(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            channel_type="sms",
+            channel_account_id=account.id,
+            conversation_id=conv.id,
+        )
+        ctx.add_turn(role="user", content=phrase, source="client")
+        tool_res = signal_customer_arrival_tool(ctx, db=db_session)
+        assert tool_res["success"] is False
+        assert tool_res["status"] == "needs_review", f"Tool must allow arrival for: {phrase}"
+
+    # Tunnel still activates on present-tense "I'm outside"
+    present_tunnel_res = handle_inbound_sms_arrival_tunnel(
+        db_session,
+        conversation=conv,
+        inbound_body="I'm outside",
+    )
+    assert present_tunnel_res is not None
+
+
+def test_polish_fix3_pre_arrival_timing_constraint_in_scenario_and_persona_prompt():
+    from app.services.simulation.lifecycle_runner import (
+        PRE_ARRIVAL_TIMING_CONSTRAINT,
+        _scenario_for_behavior,
+    )
+    from app.services.sms.bootcamp_service import generate_bootcamp_persona_reply
+
+    # Hours away -> post-booking wrap-up with strict timing constraint (NOT running-late)
+    scen_far = _scenario_for_behavior("late", intent="late_reply", minutes_until_booking=180.0)
+    assert scen_far["id"] == "sim_post_booking_pre_arrival"
+    assert scen_far["timing_constraint"] == PRE_ARRIVAL_TIMING_CONSTRAINT
+    assert "5 minutes away" in scen_far["timing_constraint"]
+    assert "outside" in scen_far["timing_constraint"]
+
+    # Within arrival window -> normal running-late objective
+    scen_near = _scenario_for_behavior("late", intent="late_reply", minutes_until_booking=10.0)
+    assert scen_near["id"] == "sim_running_late"
+
+    # Persona prompt includes Strict Timing Constraint when present
+    captured_messages = {}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_messages["messages"] = kwargs["messages"]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Thanks, see you then!"))]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+    with (
+        patch("app.services.sms.bootcamp_service._is_openai_available", return_value=True),
+        patch("openai.OpenAI", _FakeOpenAI),
+    ):
+        reply = generate_bootcamp_persona_reply(
+            persona={"id": "p1", "name": "Sam", "prompt": "Polite client."},
+            history=[{"role": "tori", "text": "Your booking is confirmed for 3pm!"}],
+            seed=None,
+            scenario=scen_far,
+            db=None,
+            service_names=["60 Min Massage"],
+        )
+
+    assert reply == "Thanks, see you then!"
+    system_msg = captured_messages["messages"][0]["content"]
+    assert "Strict Timing Constraint:" in system_msg
+    assert "5 minutes away" in system_msg

@@ -938,19 +938,30 @@ def signal_customer_arrival_tool(
     if context.get_flag("is_simulation", False) or context.channel_type != "sms" or context.conversation_id is None:
         return {"error":"Arrival signaling is only permitted for live SMS conversations.","success":False}
     latest_user_text = _latest_user_message_text(context)
-    if (
-        latest_user_text
-        and _IN_TRANSIT_ARRIVAL_RE.search(latest_user_text)
-        and not _PHYSICAL_PRESENCE_ARRIVAL_RE.search(latest_user_text)
-    ):
-        return {
-            "success": False,
-            "status": "not_arrived",
-            "error": (
-                "Customer is running late / in transit, not yet physically arrived. "
-                "Reply warmly and normally without signaling arrival."
-            ),
-        }
+    if latest_user_text:
+        from ..sms.arrival_service import is_future_signoff_non_arrival_phrase
+
+        if is_future_signoff_non_arrival_phrase(latest_user_text):
+            return {
+                "success": False,
+                "status": "not_arrived",
+                "error": (
+                    "Customer sent a future-tense or polite sign-off message, not a present-tense arrival. "
+                    "Reply warmly and normally without signaling arrival."
+                ),
+            }
+        if (
+            _IN_TRANSIT_ARRIVAL_RE.search(latest_user_text)
+            and not _PHYSICAL_PRESENCE_ARRIVAL_RE.search(latest_user_text)
+        ):
+            return {
+                "success": False,
+                "status": "not_arrived",
+                "error": (
+                    "Customer is running late / in transit, not yet physically arrived. "
+                    "Reply warmly and normally without signaling arrival."
+                ),
+            }
     from ...models.sms_conversation import SmsConversation
     try:
         conv_id=int(context.conversation_id)
@@ -964,6 +975,84 @@ def signal_customer_arrival_tool(
         return {"error":"The conversation could not be verified.","success":False}
     return {'success':False,'status':'needs_review',
             'error':'Staff must select the appointment before recording arrival.'}
+
+
+_BOOKING_CONFLICT_STATUSES = frozenset({"unavailable", "conflict"})
+_BOOKING_CONFLICT_GUIDANCE = (
+    "That time is no longer available. Do not retry the same time; "
+    "offer one of suggested_slots to the customer."
+)
+
+
+def _fetch_nearby_open_slots(
+    db: Session,
+    context: RuntimeContext,
+    *,
+    service_id: Union[int, str],
+    start_time: str,
+    service_mode: str = "in_call",
+    service_address: Optional[str] = None,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    """Fetch up to ``limit`` nearby open slots in tenant local timezone around ``start_time``."""
+    service, prov, err = _resolve_scoped_service_and_provider(db, context, service_id)
+    if err or not service or not prov:
+        return []
+
+    from ...core.clock import tenant_now
+
+    tz, _tz_name = _resolve_tenant_tz(db, context.tenant_id)
+    now_local = tenant_now(context.tenant_id, db).astimezone(tz)
+
+    raw = str(start_time or "").strip()
+    try:
+        norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        requested = datetime.fromisoformat(norm)
+        if requested.tzinfo is None:
+            requested = requested.replace(tzinfo=tz)
+        else:
+            requested = requested.astimezone(tz)
+    except ValueError:
+        requested = now_local
+
+    day_slots = _slots_for_local_date(
+        db,
+        service,
+        prov,
+        requested.date(),
+        tz,
+        service_mode=service_mode,
+        destination_address=service_address,
+    )
+    future_day_slots = [
+        s for s in day_slots if datetime.fromisoformat(s["start_time"]) >= now_local
+    ]
+    future_day_slots.sort(
+        key=lambda s: abs((datetime.fromisoformat(s["start_time"]) - requested).total_seconds())
+    )
+    suggested = future_day_slots[:limit]
+
+    if len(suggested) < limit:
+        for offset in range(1, 4):
+            ahead_date = requested.date() + timedelta(days=offset)
+            ahead_slots = _slots_for_local_date(
+                db,
+                service,
+                prov,
+                ahead_date,
+                tz,
+                service_mode=service_mode,
+                destination_address=service_address,
+            )
+            for s in ahead_slots:
+                if datetime.fromisoformat(s["start_time"]) >= now_local:
+                    suggested.append(s)
+                    if len(suggested) >= limit:
+                        break
+            if len(suggested) >= limit:
+                break
+
+    return suggested
 
 
 def propose_booking_tool(
@@ -1091,13 +1180,40 @@ def propose_booking_tool(
                 ),
             }
         # Propagate escalation or conflict cleanly
-        return {
+        conflict_payload: Dict[str, Any] = {
             "success": False,
             "status": confirm_result.get("status", "failed"),
             "requires_escalation": bool(confirm_result.get("requires_escalation", False)),
             "escalation_reason": confirm_result.get("escalation_reason"),
             "error": confirm_result.get("error", "Booking confirmation failed."),
         }
+        if str(confirm_result.get("status") or "").lower() in _BOOKING_CONFLICT_STATUSES:
+            conflict_payload["suggested_slots"] = _fetch_nearby_open_slots(
+                db,
+                context,
+                service_id=service_id,
+                start_time=start_time,
+                service_mode=str(service_mode or "in_call"),
+                service_address=service_address,
+            )
+            conflict_payload["guidance"] = _BOOKING_CONFLICT_GUIDANCE
+        return conflict_payload
+
+    if (
+        not proposal_result.get("success")
+        and str(proposal_result.get("status") or "").lower() in _BOOKING_CONFLICT_STATUSES
+    ):
+        enriched = dict(proposal_result)
+        enriched["suggested_slots"] = _fetch_nearby_open_slots(
+            db,
+            context,
+            service_id=service_id,
+            start_time=start_time,
+            service_mode=str(service_mode or "in_call"),
+            service_address=service_address,
+        )
+        enriched["guidance"] = _BOOKING_CONFLICT_GUIDANCE
+        return enriched
 
     return proposal_result
 

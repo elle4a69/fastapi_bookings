@@ -41,7 +41,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = "https://tori-sim.passistant.biz"
 DEFAULT_HEARTBEAT_SECONDS = 20.0
 DEFAULT_POLL_SECONDS = 10.0
+DEFAULT_CODEX_MODEL = "gpt-5.6-terra"
 DEFAULT_CODEX_TIMEOUT_SECONDS = 600
+DEFAULT_GIT_FETCH_TIMEOUT_SECONDS = 180
 DEFAULT_TEST_TIMEOUT_SECONDS = 300
 DEFAULT_DEPLOY_TIMEOUT_SECONDS = 300
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 90
@@ -89,6 +91,108 @@ _VERDICT_RE = re.compile(
 def resolve_codex_binary() -> Optional[str]:
     """Resolve ``codex.cmd`` or ``codex`` on PATH (Windows-safe, no shell interpolation)."""
     return shutil.which("codex.cmd") or shutil.which("codex")
+
+
+def resolve_codex_model() -> str:
+    """Resolve the Codex CLI model from ``CODEX_MODEL`` or the verified default."""
+    return os.getenv("CODEX_MODEL", "").strip() or DEFAULT_CODEX_MODEL
+
+
+def build_codex_exec_command(
+    codex_bin: str,
+    *,
+    worktree_dir: Path,
+    schema_path: Path,
+    fix_out_path: Path,
+    codex_model: Optional[str] = None,
+) -> List[str]:
+    """Build the fail-closed ``codex exec`` argv with an explicit verified model."""
+    model = (codex_model or "").strip() or resolve_codex_model()
+    return [
+        codex_bin,
+        "exec",
+        "-m",
+        model,
+        "--sandbox",
+        "workspace-write",
+        "--ephemeral",
+        "-C",
+        str(worktree_dir),
+        "--output-schema",
+        str(schema_path),
+        "-o",
+        str(fix_out_path),
+        "-",
+    ]
+
+
+def build_codex_review_command(
+    codex_bin: str,
+    *,
+    audit_out_path: Path,
+    codex_model: Optional[str] = None,
+) -> List[str]:
+    """Build the fail-closed ``codex exec review --uncommitted`` argv with an explicit verified model."""
+    model = (codex_model or "").strip() or resolve_codex_model()
+    return [
+        codex_bin,
+        "exec",
+        "review",
+        "--uncommitted",
+        "--ephemeral",
+        "-m",
+        model,
+        "-o",
+        str(audit_out_path),
+        "-",
+    ]
+
+
+def _fetch_origin_main(
+    repo_root: Path,
+    *,
+    timeout: int = DEFAULT_GIT_FETCH_TIMEOUT_SECONDS,
+    max_attempts: int = 2,
+    retry_delay_seconds: float = 2.0,
+) -> Tuple[bool, str]:
+    """Run ``git fetch origin main`` with generous timeout and 1 retry on transient failure."""
+    attempts = max(1, int(max_attempts))
+    last_error = "git fetch origin main failed"
+    for attempt in range(1, attempts + 1):
+        try:
+            proc = _run_subprocess(
+                ["git", "fetch", "origin", "main"],
+                cwd=repo_root,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            last_error = (
+                f"git fetch origin main timed out after {timeout}s "
+                f"(attempt {attempt}/{attempts}): {exc}"
+            )
+            logger.warning("%s", last_error)
+            if attempt < attempts:
+                if retry_delay_seconds > 0:
+                    time.sleep(retry_delay_seconds)
+                continue
+            return False, last_error
+
+        if proc.returncode == 0:
+            return True, "ok"
+
+        detail = (proc.stderr or proc.stdout).strip()
+        last_error = (
+            f"git fetch origin main failed (exit {proc.returncode}, "
+            f"attempt {attempt}/{attempts}): {detail}"
+        )
+        logger.warning("%s", last_error)
+        if attempt < attempts:
+            if retry_delay_seconds > 0:
+                time.sleep(retry_delay_seconds)
+            continue
+        return False, last_error
+
+    return False, last_error
 
 
 def resolve_python_binary(repo_root: Path = REPO_ROOT) -> str:
@@ -566,12 +670,13 @@ def process_claimed_incident(
 
     try:
         # 1. Fetch origin/main and create clean detached ephemeral worktree (Audit Correction #1)
-        fetch_proc = _run_subprocess(["git", "fetch", "origin", "main"], cwd=repo_root, timeout=60)
-        if fetch_proc.returncode != 0:
-            return _fail_incident(
-                f"git fetch origin main failed (exit {fetch_proc.returncode}): "
-                f"{(fetch_proc.stderr or fetch_proc.stdout).strip()}"
-            )
+        fetch_ok, fetch_err = _fetch_origin_main(
+            repo_root,
+            timeout=DEFAULT_GIT_FETCH_TIMEOUT_SECONDS,
+            max_attempts=2,
+        )
+        if not fetch_ok:
+            return _fail_incident(fetch_err)
 
         wt_proc = _create_worktree(repo_root, worktree_dir, ref="origin/main")
         if wt_proc.returncode != 0:
@@ -582,26 +687,20 @@ def process_claimed_incident(
         worktree_created = True
 
         # 2. Run codex exec inside isolated worktree with stdin prompt (Audit Correction #7)
+        codex_model = resolve_codex_model()
         schema_path = temp_root / "fix_schema.json"
         fix_out_path = temp_root / "fix_summary.json"
         schema_path.write_text(json.dumps(FIX_OUTPUT_SCHEMA, indent=2), encoding="utf-8")
 
         repair_prompt = _build_repair_prompt(claim_payload)
         codex_proc = _run_subprocess(
-            [
+            build_codex_exec_command(
                 codex_bin,
-                "exec",
-                "--sandbox",
-                "workspace-write",
-                "--ephemeral",
-                "-C",
-                str(worktree_dir),
-                "--output-schema",
-                str(schema_path),
-                "-o",
-                str(fix_out_path),
-                "-",
-            ],
+                worktree_dir=worktree_dir,
+                schema_path=schema_path,
+                fix_out_path=fix_out_path,
+                codex_model=codex_model,
+            ),
             cwd=worktree_dir,
             timeout=DEFAULT_CODEX_TIMEOUT_SECONDS,
             input_text=repair_prompt,
@@ -693,16 +792,11 @@ def process_claimed_incident(
         audit_out_path = temp_root / "audit_report.txt"
         review_prompt = _build_audit_prompt(incident, changed_files)
         review_proc = _run_subprocess(
-            [
+            build_codex_review_command(
                 codex_bin,
-                "exec",
-                "review",
-                "--uncommitted",
-                "--ephemeral",
-                "-o",
-                str(audit_out_path),
-                "-",
-            ],
+                audit_out_path=audit_out_path,
+                codex_model=codex_model,
+            ),
             cwd=worktree_dir,
             timeout=DEFAULT_CODEX_TIMEOUT_SECONDS,
             input_text=review_prompt,
