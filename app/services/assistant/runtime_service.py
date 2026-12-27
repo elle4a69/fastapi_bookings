@@ -74,6 +74,63 @@ _AUDIT_REDACTED_KEYS = frozenset(
 )
 
 
+_TOOL_ERROR_HINTS: Dict[str, str] = {
+    "invalid_start_time": "start_time must be full ISO-8601 date and time",
+    "service_not_found": "service_id not found or invalid for tenant",
+    "invalid_mode": "service_mode not permitted or invalid",
+    "too_soon": "requested start_time violates minimum notice or is in past",
+    "unavailable": "requested slot overlaps booking, block, or resource conflict",
+    "conflict": "requested slot conflicted during booking confirmation",
+    "availability_not_checked": "live availability must be checked before proposing",
+    "invalid_arguments": "unexpected or missing tool arguments",
+    "missing_address": "service_address required for out_call mode",
+    "deposit_required": "service requires deposit escalation",
+    "management_approval_required": "client requires management approval escalation",
+    "client_identity_ambiguous": "client identity requires staff review",
+    "not_arrived": "customer message is not a present-tense arrival",
+    "needs_review": "requires staff review",
+    "expired": "booking proposal expired",
+    "disallowed_tool": "tool not in approved allowlist",
+    "tool_error": "tool returned error",
+}
+
+
+def _classify_tool_error(result_dict: Dict[str, Any]) -> tuple[str, str]:
+    """Return a strictly sanitized, zero-PII ``(error_code, error_hint)`` pair."""
+    raw_status = str(result_dict.get("status") or "").strip().lower()
+    if raw_status and raw_status not in ("ok", "success", "failed", "error"):
+        code = re.sub(r"[^a-z0-9_]+", "_", raw_status).strip("_")[:40] or "tool_error"
+        return code, _TOOL_ERROR_HINTS.get(code, code.replace("_", " "))
+
+    esc_reason = str(result_dict.get("escalation_reason") or "").strip().lower()
+    if esc_reason:
+        code = re.sub(r"[^a-z0-9_]+", "_", esc_reason).strip("_")[:40] or "tool_error"
+        return code, _TOOL_ERROR_HINTS.get(code, code.replace("_", " "))
+
+    err_lower = str(result_dict.get("error") or "").strip().lower()
+    if any(k in err_lower for k in ("start_time", "iso-8601", "date format", "timestamp")):
+        code = "invalid_start_time"
+    elif any(k in err_lower for k in ("service id", "invalid service_id")):
+        code = "service_not_found"
+    elif any(k in err_lower for k in ("service mode", "does not permit")):
+        code = "invalid_mode"
+    elif any(k in err_lower for k in ("minutes in advance", "lead time")):
+        code = "too_soon"
+    elif any(k in err_lower for k in ("overlaps", "blocked", "reserved", "resources are not available")):
+        code = "unavailable"
+    elif "live availability must be checked" in err_lower:
+        code = "availability_not_checked"
+    elif any(k in err_lower for k in ("unexpected argument", "missing required argument")):
+        code = "invalid_arguments"
+    elif "service_address is required" in err_lower:
+        code = "missing_address"
+    elif "not in the approved tool allowlist" in err_lower:
+        code = "disallowed_tool"
+    else:
+        code = "tool_error"
+    return code, _TOOL_ERROR_HINTS.get(code, "tool returned error")
+
+
 def sanitize_tool_audit(
     tool_name: str,
     arguments: Optional[Dict[str, Any]],
@@ -91,7 +148,7 @@ def sanitize_tool_audit(
 
     result_dict = result if isinstance(result, dict) else {}
     success = bool(result_dict.get("success", True))
-    return {
+    audit_entry: Dict[str, Any] = {
         "tool_name": tool_name if tool_name in ALLOWED_TOOL_NAMES else "unknown",
         "name": tool_name if tool_name in ALLOWED_TOOL_NAMES else "unknown",
         "status": "success" if success else "error",
@@ -107,6 +164,11 @@ def sanitize_tool_audit(
         )[:12],
         "server_bound_keys": TOOL_SERVER_BOUND_KEYS.get(tool_name, ["tenant_id"]),
     }
+    if not success:
+        error_code, error_hint = _classify_tool_error(result_dict)
+        audit_entry["error_code"] = error_code
+        audit_entry["error_hint"] = error_hint
+    return audit_entry
 
 
 def _render_runtime_template(
@@ -620,6 +682,7 @@ class AssistantRuntimeService:
         executed_tools_audit: List[Dict[str, Any]] = []
         tool_outputs: List[Dict[str, Any]] = []
         failed_tool_calls: set[tuple[str, str]] = set()
+        failed_tool_counts: Dict[str, int] = {}
         turn_count = 0
         max_tool_turns = 8
         reply_text = ""
@@ -719,15 +782,16 @@ class AssistantRuntimeService:
                     )
 
                     if isinstance(tool_result, dict) and tool_result.get("success") is False:
-                        if already_failed:
+                        failed_tool_counts[func_name] = failed_tool_counts.get(func_name, 0) + 1
+                        failed_tool_calls.add(call_key)
+                        if already_failed or failed_tool_counts[func_name] >= 2:
                             tool_result = dict(tool_result)
                             tool_result["stop_retrying"] = True
                             tool_result["retry_guidance"] = (
-                                "This exact tool call already failed with the same arguments. "
-                                "Do not call it again; choose a different valid option or reply to the customer."
+                                "This tool has already failed multiple times this turn. "
+                                "Stop retrying it and reply directly to the customer using "
+                                "the information or suggested_slots you already have."
                             )
-                        else:
-                            failed_tool_calls.add(call_key)
 
                     call_id = getattr(tc, "id", f"call_{turn_count}_{func_name}")
                     res_json = json.dumps(tool_result)
@@ -777,6 +841,14 @@ class AssistantRuntimeService:
                     "name": str(t.get("name") or t.get("tool_name") or "unknown"),
                     "success": bool(t.get("success", False)),
                     "status": str(t.get("status") or ("success" if t.get("success") else "error")),
+                    **(
+                        {
+                            "error_code": str(t["error_code"]),
+                            "error_hint": str(t["error_hint"]),
+                        }
+                        if t.get("error_code")
+                        else {}
+                    ),
                 }
                 for t in executed_tools_audit
             ]
@@ -813,6 +885,14 @@ class AssistantRuntimeService:
                         "name": str(t.get("name") or t.get("tool_name") or "unknown"),
                         "success": bool(t.get("success", False)),
                         "status": str(t.get("status") or ("success" if t.get("success") else "error")),
+                        **(
+                            {
+                                "error_code": str(t["error_code"]),
+                                "error_hint": str(t["error_hint"]),
+                            }
+                            if t.get("error_code")
+                            else {}
+                        ),
                     }
                     for t in executed_tools_audit
                 ]

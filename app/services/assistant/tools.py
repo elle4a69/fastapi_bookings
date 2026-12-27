@@ -73,6 +73,92 @@ FORBIDDEN_SCOPING_KEYS = (
 # Tool Implementations (Server-Enforced Scoping)
 # ===========================================================================
 
+_SERVICE_MODE_ALIASES: Dict[str, str] = {
+    "in_call": "in_call",
+    "incall": "in_call",
+    "in-call": "in_call",
+    "in call": "in_call",
+    "out_call": "out_call",
+    "outcall": "out_call",
+    "out-call": "out_call",
+    "out call": "out_call",
+}
+
+_ISO_SINGLE_DIGIT_RE = re.compile(
+    r"^(?P<y>\d{4})-(?P<m>\d{1,2})-(?P<d>\d{1,2})(?P<sep>[T ])(?P<h>\d{1,2}):(?P<min>\d{2})(?::(?P<s>\d{2})(?P<frac>\.\d+)?)?\s*(?P<tz>Z|z|[+-]\d{2}:?\d{2})?$"
+)
+_LOCAL_12H_RE = re.compile(
+    r"^(?P<y>\d{4})-(?P<m>\d{1,2})-(?P<d>\d{1,2})[T ]+(?P<h>\d{1,2})(?::(?P<min>\d{2}))?(?::(?P<s>\d{2}))?\s*(?P<ampm>am|pm)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_service_mode(service_mode: Optional[str]) -> str:
+    """Normalize common LLM spacing/hyphen variants ('incall', 'in-call') to canonical mode."""
+    raw = str(service_mode or "in_call").strip().lower()
+    if not raw:
+        return "in_call"
+    return _SERVICE_MODE_ALIASES.get(raw, raw)
+
+
+def _parse_local_datetime_input(start_time: Any, tz: ZoneInfo) -> datetime:
+    """Parse an unambiguous date+time string into ``tz``; fail closed on date-less or invalid input."""
+    raw = str(start_time or "").strip()
+    if not raw:
+        raise ValueError(
+            "start_time is required. Pass full 24-hour ISO-8601 date and time with timezone offset "
+            "(e.g., '2026-12-28T14:30:00+11:00')."
+        )
+
+    # 1. Explicit YYYY-MM-DD H[:MM[:SS]] AM/PM (unambiguous date + 12h clock in tenant tz)
+    m12 = _LOCAL_12H_RE.match(raw)
+    if m12:
+        year = int(m12.group("y"))
+        month = int(m12.group("m"))
+        day = int(m12.group("d"))
+        hour = int(m12.group("h"))
+        minute = int(m12.group("min") or 0)
+        second = int(m12.group("s") or 0)
+        ampm = m12.group("ampm").lower()
+        if hour < 1 or hour > 12:
+            raise ValueError(f"Invalid 12-hour clock value in start_time '{raw}'.")
+        if ampm == "pm" and hour != 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        return datetime(year, month, day, hour, minute, second, tzinfo=tz)
+
+    # 2. ISO-8601 with optional single-digit month/day/hour or space before offset
+    m_iso = _ISO_SINGLE_DIGIT_RE.match(raw)
+    if m_iso:
+        tz_part = m_iso.group("tz") or ""
+        if tz_part.lower() == "z":
+            tz_part = "+00:00"
+        elif tz_part and len(tz_part) == 5 and ":" not in tz_part:
+            tz_part = f"{tz_part[:3]}:{tz_part[3:]}"
+        sec_part = f":{m_iso.group('s')}" if m_iso.group("s") is not None else ":00"
+        frac_part = m_iso.group("frac") or ""
+        normalized = (
+            f"{int(m_iso.group('y')):04d}-{int(m_iso.group('m')):02d}-{int(m_iso.group('d')):02d}"
+            f"T{int(m_iso.group('h')):02d}:{m_iso.group('min')}{sec_part}{frac_part}{tz_part}"
+        )
+    else:
+        normalized = raw[:-1] + "+00:00" if raw[-1:] in ("Z", "z") else raw
+
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid start_time format '{raw}': {exc}. "
+            "Pass full 24-hour ISO-8601 date and time with timezone offset "
+            "(e.g., '2026-12-28T14:30:00+11:00')."
+        ) from exc
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=tz)
+    return parsed.astimezone(tz)
+
+
 def check_availability_tool(
     context: RuntimeContext,
     service_id: int,
@@ -93,6 +179,7 @@ def check_availability_tool(
     from ...models.provider import Provider
     from ..booking.availability_service import get_available_slots
 
+    service_mode = _normalize_service_mode(service_mode)
     # 1. Authoritative Tenant Scoping for Service
     service = (
         db.query(Service)
@@ -742,6 +829,7 @@ def get_times_today_tool(
         return {"error": err or "Service or provider unavailable.", "success": False}
     from ...core.clock import tenant_now
 
+    service_mode = _normalize_service_mode(service_mode)
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
     now_local = tenant_now(context.tenant_id, db).astimezone(tz)
     slots = _slots_for_local_date(db, service, prov, now_local.date(), tz, service_mode=service_mode)
@@ -777,6 +865,7 @@ def get_times_tomorrow_tool(
         return {"error": err or "Service or provider unavailable.", "success": False}
     from ...core.clock import tenant_now
 
+    service_mode = _normalize_service_mode(service_mode)
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
     tomorrow = (tenant_now(context.tenant_id, db).astimezone(tz) + timedelta(days=1)).date()
     slots = _slots_for_local_date(db, service, prov, tomorrow, tz, service_mode=service_mode)[
@@ -811,17 +900,15 @@ def get_next_available_tool(
         return {"error": err or "Service or provider unavailable.", "success": False}
     from ...core.clock import tenant_now
 
+    service_mode = _normalize_service_mode(service_mode)
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
     now_local = tenant_now(context.tenant_id, db).astimezone(tz)
 
     search_after = now_local
     if after:
         try:
-            norm = after[:-1] + "+00:00" if after.endswith("Z") else after
-            parsed = datetime.fromisoformat(norm)
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=tz)
-            search_after = max(parsed.astimezone(tz), now_local)
+            parsed = _parse_local_datetime_input(after, tz)
+            search_after = max(parsed, now_local)
         except ValueError as exc:
             return {"error": f"Invalid 'after' timestamp: {exc}", "success": False}
 
@@ -861,17 +948,13 @@ def check_exact_time_tool(
         if isinstance(err, dict):
             return err
         return {"error": err or "Service or provider unavailable.", "success": False}
+    service_mode = _normalize_service_mode(service_mode)
     tz, tz_name = _resolve_tenant_tz(db, context.tenant_id)
 
     try:
-        norm = start_time[:-1] + "+00:00" if start_time.endswith("Z") else start_time
-        requested = datetime.fromisoformat(norm)
-        if requested.tzinfo is None:
-            requested = requested.replace(tzinfo=tz)
-        else:
-            requested = requested.astimezone(tz)
+        requested = _parse_local_datetime_input(start_time, tz)
     except ValueError as exc:
-        return {"error": f"Invalid start_time format: {exc}", "success": False}
+        return {"error": str(exc), "status": "invalid_start_time", "success": False}
 
     day_slots = _slots_for_local_date(db, service, prov, requested.date(), tz, service_mode=service_mode)
     req_min = requested.replace(second=0, microsecond=0)
@@ -978,8 +1061,13 @@ def signal_customer_arrival_tool(
 
 
 _BOOKING_CONFLICT_STATUSES = frozenset({"unavailable", "conflict"})
+_BOOKING_SUGGEST_SLOTS_STATUSES = frozenset({"unavailable", "conflict", "too_soon"})
 _BOOKING_CONFLICT_GUIDANCE = (
     "That time is no longer available. Do not retry the same time; "
+    "offer one of suggested_slots to the customer."
+)
+_BOOKING_TOO_SOON_GUIDANCE = (
+    "That time is too soon or in the past. Do not retry it; "
     "offer one of suggested_slots to the customer."
 )
 
@@ -1133,6 +1221,19 @@ def propose_booking_tool(
                 ),
             }
 
+    try:
+        service_id_int = int(str(service_id).strip())
+    except (TypeError, ValueError):
+        return {
+            "error": f"Invalid service_id: {service_id}",
+            "status": "service_not_found",
+            "available_services": _list_tenant_active_services(db, context.tenant_id),
+            "hint": "Use one of these valid service_ids or call list_booking_services().",
+            "success": False,
+        }
+
+    normalized_mode = _normalize_service_mode(service_mode)
+
     from ..booking.conversational_booking_service import (
         confirm_sms_booking_proposal,
         propose_sms_booking,
@@ -1143,10 +1244,10 @@ def propose_booking_tool(
         tenant_id=context.tenant_id,
         provider_id=context.provider_id,
         conversation_id=conversation_id_int,
-        service_id=int(service_id),
+        service_id=service_id_int,
         start_time_iso=str(start_time),
         created_turn_ref=str(turn_ref),
-        service_mode=str(service_mode or "in_call"),
+        service_mode=normalized_mode,
         client_name=client_name,
         service_address=service_address,
         notes=notes,
@@ -1187,32 +1288,41 @@ def propose_booking_tool(
             "escalation_reason": confirm_result.get("escalation_reason"),
             "error": confirm_result.get("error", "Booking confirmation failed."),
         }
-        if str(confirm_result.get("status") or "").lower() in _BOOKING_CONFLICT_STATUSES:
+        if str(confirm_result.get("status") or "").lower() in _BOOKING_SUGGEST_SLOTS_STATUSES:
             conflict_payload["suggested_slots"] = _fetch_nearby_open_slots(
                 db,
                 context,
-                service_id=service_id,
+                service_id=service_id_int,
                 start_time=start_time,
-                service_mode=str(service_mode or "in_call"),
+                service_mode=normalized_mode,
                 service_address=service_address,
             )
-            conflict_payload["guidance"] = _BOOKING_CONFLICT_GUIDANCE
+            conflict_payload["guidance"] = (
+                _BOOKING_TOO_SOON_GUIDANCE
+                if str(confirm_result.get("status") or "").lower() == "too_soon"
+                else _BOOKING_CONFLICT_GUIDANCE
+            )
         return conflict_payload
 
     if (
         not proposal_result.get("success")
-        and str(proposal_result.get("status") or "").lower() in _BOOKING_CONFLICT_STATUSES
+        and str(proposal_result.get("status") or "").lower() in _BOOKING_SUGGEST_SLOTS_STATUSES
     ):
+        status_lower = str(proposal_result.get("status") or "").lower()
         enriched = dict(proposal_result)
         enriched["suggested_slots"] = _fetch_nearby_open_slots(
             db,
             context,
-            service_id=service_id,
+            service_id=service_id_int,
             start_time=start_time,
-            service_mode=str(service_mode or "in_call"),
+            service_mode=normalized_mode,
             service_address=service_address,
         )
-        enriched["guidance"] = _BOOKING_CONFLICT_GUIDANCE
+        enriched["guidance"] = (
+            _BOOKING_TOO_SOON_GUIDANCE
+            if status_lower == "too_soon"
+            else _BOOKING_CONFLICT_GUIDANCE
+        )
         return enriched
 
     return proposal_result

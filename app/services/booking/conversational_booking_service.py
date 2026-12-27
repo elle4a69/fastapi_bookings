@@ -162,17 +162,73 @@ def _resolve_tenant_timezone(tz_name: Optional[str]) -> ZoneInfo:
         raise ValueError(f"Invalid tenant timezone '{tz_name}': {exc}") from exc
 
 
+_ISO_SINGLE_DIGIT_RE = re.compile(
+    r"^(?P<y>\d{4})-(?P<m>\d{1,2})-(?P<d>\d{1,2})(?P<sep>[T ])(?P<h>\d{1,2}):(?P<min>\d{2})(?::(?P<s>\d{2})(?P<frac>\.\d+)?)?\s*(?P<tz>Z|z|[+-]\d{2}:?\d{2})?$"
+)
+_LOCAL_12H_RE = re.compile(
+    r"^(?P<y>\d{4})-(?P<m>\d{1,2})-(?P<d>\d{1,2})[T ]+(?P<h>\d{1,2})(?::(?P<min>\d{2}))?(?::(?P<s>\d{2}))?\s*(?P<ampm>am|pm)$",
+    re.IGNORECASE,
+)
+_SERVICE_MODE_ALIASES = {
+    "in_call": "in_call",
+    "incall": "in_call",
+    "in-call": "in_call",
+    "in call": "in_call",
+    "out_call": "out_call",
+    "outcall": "out_call",
+    "out-call": "out_call",
+    "out call": "out_call",
+}
+
+
 def _parse_start_time_utc(start_time_iso: str, tenant_tz_name: Optional[str]) -> datetime:
-    """Parse an ISO-8601 start time into UTC, resolving naive times via tenant TZ."""
+    """Parse an unambiguous ISO-8601 or YYYY-MM-DD 12h start time into UTC."""
     if not start_time_iso or not isinstance(start_time_iso, str):
         raise ValueError("start_time must be a non-empty ISO-8601 datetime string.")
     raw = start_time_iso.strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
+
+    m12 = _LOCAL_12H_RE.match(raw)
+    if m12:
+        year = int(m12.group("y"))
+        month = int(m12.group("m"))
+        day = int(m12.group("d"))
+        hour = int(m12.group("h"))
+        minute = int(m12.group("min") or 0)
+        second = int(m12.group("s") or 0)
+        ampm = m12.group("ampm").lower()
+        if hour < 1 or hour > 12:
+            raise ValueError(f"Invalid 12-hour clock value in start_time '{start_time_iso}'.")
+        if ampm == "pm" and hour != 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        tz = _resolve_tenant_timezone(tenant_tz_name)
+        return datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+
+    m_iso = _ISO_SINGLE_DIGIT_RE.match(raw)
+    if m_iso:
+        tz_part = m_iso.group("tz") or ""
+        if tz_part.lower() == "z":
+            tz_part = "+00:00"
+        elif tz_part and len(tz_part) == 5 and ":" not in tz_part:
+            tz_part = f"{tz_part[:3]}:{tz_part[3:]}"
+        sec_part = f":{m_iso.group('s')}" if m_iso.group("s") is not None else ":00"
+        frac_part = m_iso.group("frac") or ""
+        normalized = (
+            f"{int(m_iso.group('y')):04d}-{int(m_iso.group('m')):02d}-{int(m_iso.group('d')):02d}"
+            f"T{int(m_iso.group('h')):02d}:{m_iso.group('min')}{sec_part}{frac_part}{tz_part}"
+        )
+    else:
+        normalized = raw[:-1] + "+00:00" if raw[-1:] in ("Z", "z") else raw
+
     try:
-        parsed = datetime.fromisoformat(raw)
+        parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
-        raise ValueError(f"Invalid ISO-8601 start_time '{start_time_iso}': {exc}") from exc
+        raise ValueError(
+            f"Invalid ISO-8601 start_time '{start_time_iso}': {exc}. "
+            "Pass full 24-hour ISO-8601 date and time with timezone offset "
+            "(e.g., '2026-12-28T14:30:00+11:00')."
+        ) from exc
 
     if parsed.tzinfo is None:
         tz = _resolve_tenant_timezone(tenant_tz_name)
@@ -345,7 +401,7 @@ def propose_sms_booking(
     try:
         start_time_utc = _parse_start_time_utc(start_time_iso, tenant.timezone)
     except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "status": "invalid_start_time", "error": str(exc)}
 
     conversation = (
         db.query(SmsConversation)
@@ -402,6 +458,8 @@ def propose_sms_booking(
                 "error": "Provider is not eligible for the requested service.",
             }
 
+    raw_mode = str(service_mode or "in_call").strip().lower()
+    service_mode = _SERVICE_MODE_ALIASES.get(raw_mode, raw_mode)
     try:
         validate_booking_service_mode(
             service_mode=service_mode,
@@ -410,7 +468,7 @@ def propose_sms_booking(
             tenant=tenant,
         )
     except ServiceModeValidationError as exc:
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "status": "invalid_mode", "error": str(exc)}
 
     if service_mode == "out_call" and not (service_address or "").strip():
         return {
@@ -425,6 +483,7 @@ def propose_sms_booking(
     if min_notice > 0 and start_time_utc < now_utc + timedelta(minutes=min_notice):
         return {
             "success": False,
+            "status": "too_soon",
             "error": f"Bookings must be made at least {min_notice} minutes in advance.",
         }
 

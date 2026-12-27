@@ -42,14 +42,18 @@ from app.services.simulation.sandbox_cloner import clone_tenant_to_sandbox
 from app.services.simulation.sandbox_reset import reset_sandbox_tenant
 from scripts.closed_loop_watcher import (
     DEFAULT_CODEX_MODEL,
+    DEFAULT_CODEX_REASONING_EFFORT,
+    DEFAULT_CODEX_TIMEOUT_SECONDS,
     DEFAULT_GIT_FETCH_TIMEOUT_SECONDS,
     DEFAULT_WORKTREE_TIMEOUT_SECONDS,
+    _build_repair_prompt,
     _fetch_origin_main,
     build_codex_exec_command,
     build_codex_review_command,
     build_worktree_add_command,
     parse_audit_verdict,
     resolve_codex_model,
+    resolve_codex_reasoning_effort,
     truncate_failure_reason,
     validate_deploy_command,
     validate_watcher_changed_files,
@@ -789,36 +793,68 @@ def test_watcher_tail_truncation_and_worktree_add_args():
 def test_watcher_codex_model_resolution_and_fetch_retry(monkeypatch, tmp_path):
     import subprocess
 
-    # Default model and env override
+    # Default model, reasoning effort, timeout, and env overrides
     monkeypatch.delenv("CODEX_MODEL", raising=False)
-    assert DEFAULT_CODEX_MODEL == "gpt-5.6-terra"
-    assert resolve_codex_model() == "gpt-5.6-terra"
-
-    monkeypatch.setenv("CODEX_MODEL", "gpt-5.6-luna")
+    monkeypatch.delenv("CODEX_REASONING_EFFORT", raising=False)
+    assert DEFAULT_CODEX_MODEL == "gpt-5.6-luna"
     assert resolve_codex_model() == "gpt-5.6-luna"
+    assert DEFAULT_CODEX_REASONING_EFFORT == "medium"
+    assert resolve_codex_reasoning_effort() == "medium"
+    assert DEFAULT_CODEX_TIMEOUT_SECONDS == 900
+
+    monkeypatch.setenv("CODEX_MODEL", "gpt-5.6-terra")
+    assert resolve_codex_model() == "gpt-5.6-terra"
 
     monkeypatch.setenv("CODEX_MODEL", "   ")
-    assert resolve_codex_model() == "gpt-5.6-terra"
+    assert resolve_codex_model() == "gpt-5.6-luna"
 
-    # Both codex exec and codex exec review include -m <model>
+    # Both codex exec and codex exec review include -m <model> and -c model_reasoning_effort="medium"
     exec_cmd = build_codex_exec_command(
         "codex.cmd",
         worktree_dir=tmp_path / "wt",
         schema_path=tmp_path / "schema.json",
         fix_out_path=tmp_path / "out.json",
-        codex_model="gpt-5.6-terra",
+        codex_model="gpt-5.6-luna",
     )
     assert "-m" in exec_cmd
-    assert exec_cmd[exec_cmd.index("-m") + 1] == "gpt-5.6-terra"
+    assert exec_cmd[exec_cmd.index("-m") + 1] == "gpt-5.6-luna"
+    assert "-c" in exec_cmd
+    assert exec_cmd[exec_cmd.index("-c") + 1] == 'model_reasoning_effort="medium"'
 
     review_cmd = build_codex_review_command(
         "codex.cmd",
         audit_out_path=tmp_path / "audit.txt",
-        codex_model="gpt-5.6-terra",
+        codex_model="gpt-5.6-luna",
     )
     assert review_cmd[:4] == ["codex.cmd", "exec", "review", "--uncommitted"]
     assert "-m" in review_cmd
-    assert review_cmd[review_cmd.index("-m") + 1] == "gpt-5.6-terra"
+    assert review_cmd[review_cmd.index("-m") + 1] == "gpt-5.6-luna"
+    assert "-c" in review_cmd
+    assert review_cmd[review_cmd.index("-c") + 1] == 'model_reasoning_effort="medium"'
+
+    # Repair prompt includes concise repo-layout pointers
+    prompt_text = _build_repair_prompt(
+        {
+            "incident": {
+                "id": 99,
+                "cycle_number": 1,
+                "stage": "sms_ai_jobs",
+                "error_summary": "sms_ai_jobs: RuntimeError: ai_orchestration_failed",
+                "error_fingerprint": "abc123",
+            },
+            "error_type": "RuntimeError",
+            "error_details_json": {"turn_count": 8, "executed_tools": []},
+            "recent_events": [],
+        }
+    )
+    for pointer in (
+        "app/services/assistant/",
+        "app/services/sms/",
+        "app/services/booking/",
+        "app/services/simulation/",
+        "tests/",
+    ):
+        assert pointer in prompt_text
 
     # git fetch timeout >= 180s with 1 retry on TimeoutExpired
     assert DEFAULT_GIT_FETCH_TIMEOUT_SECONDS >= 180
@@ -848,3 +884,90 @@ def test_watcher_codex_model_resolution_and_fetch_retry(monkeypatch, tmp_path):
     assert ok_fail is False
     assert fail_calls["n"] == 2
     assert "network down" in err_fail
+
+
+def test_ai_orchestration_failed_incident_includes_sanitized_tools_and_stable_fingerprint(db_session):
+    from app.models import SmsAccount, SmsConversation, SmsConversationEvent
+
+    _, sandbox, session = _make_sandbox(db_session, "ai_fail_ctx")
+    session.status = "running"
+    session.autonomous_closed_loop = True
+    session.closed_loop_max_minutes = 60
+    session.closed_loop_max_cycles = 5
+    session.closed_loop_started_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    account = db_session.query(SmsAccount).filter_by(tenant_id=sandbox.id).first()
+    conv = SmsConversation(
+        tenant_id=sandbox.id,
+        provider_id=account.provider_id,
+        sms_account_id=account.id,
+        customer_address="+61491570333",
+        state="needs-review",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    def _emit_fail_event(*args, **kwargs):
+        db_session.add(
+            SmsConversationEvent(
+                tenant_id=sandbox.id,
+                conversation_id=conv.id,
+                type="ai_orchestration_failed",
+                meta={
+                    "reason": "openai_completion_failed",
+                    "turn_count": 8,
+                    "executed_tools": [
+                        {
+                            "name": "check_exact_time",
+                            "success": False,
+                            "status": "error",
+                            "error_code": "invalid_start_time",
+                            "error_hint": "start_time must be full ISO-8601 date and time",
+                            "customer_phone": "+61491570333",  # must be stripped!
+                        },
+                        {
+                            "name": "propose_booking",
+                            "success": False,
+                            "status": "error",
+                            "error_code": "too_soon",
+                            "error_hint": "requested start_time violates minimum notice or is in past",
+                        },
+                    ],
+                },
+            )
+        )
+        db_session.commit()
+
+    with (
+        patch("app.services.simulation.lifecycle_runner._spawn_actor_if_due", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_ai_jobs", side_effect=_emit_fail_event),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_outbound_jobs", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_due_booking_reminders", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_arrival_lifecycle_tick", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_repeated_arrival_alerts", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_appointment_workflow_tick", return_value=None),
+    ):
+        asyncio.run(run_single_simulation_tick(db_session, session))
+
+    inc = (
+        db_session.query(SimulationRepairIncident)
+        .filter_by(tenant_id=sandbox.id, stage="sms_ai_jobs")
+        .order_by(SimulationRepairIncident.id.desc())
+        .first()
+    )
+    assert inc is not None
+    # Fingerprint stays strictly normalized on ai_orchestration_failed (<reason>)
+    expected_fp = compute_error_fingerprint(
+        "sms_ai_jobs",
+        RuntimeError("ai_orchestration_failed (openai_completion_failed)"),
+    )
+    assert inc.error_fingerprint == expected_fp
+    assert "turn_count=8" in inc.error_summary
+    assert "check_exact_time:error(invalid_start_time)" in inc.error_summary
+    details = inc.error_details_json or {}
+    assert details.get("turn_count") == 8
+    assert len(details.get("executed_tools") or []) == 2
+    assert details["executed_tools"][0]["error_code"] == "invalid_start_time"
+    assert "customer_phone" not in details["executed_tools"][0]
+    assert "+61491570333" not in str(details)

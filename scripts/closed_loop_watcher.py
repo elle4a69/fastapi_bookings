@@ -41,8 +41,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = "https://tori-sim.passistant.biz"
 DEFAULT_HEARTBEAT_SECONDS = 20.0
 DEFAULT_POLL_SECONDS = 10.0
-DEFAULT_CODEX_MODEL = "gpt-5.6-terra"
-DEFAULT_CODEX_TIMEOUT_SECONDS = 600
+DEFAULT_CODEX_MODEL = "gpt-5.6-luna"
+DEFAULT_CODEX_REASONING_EFFORT = "medium"
+DEFAULT_CODEX_TIMEOUT_SECONDS = 900
 DEFAULT_GIT_FETCH_TIMEOUT_SECONDS = 180
 DEFAULT_TEST_TIMEOUT_SECONDS = 300
 DEFAULT_DEPLOY_TIMEOUT_SECONDS = 300
@@ -98,6 +99,11 @@ def resolve_codex_model() -> str:
     return os.getenv("CODEX_MODEL", "").strip() or DEFAULT_CODEX_MODEL
 
 
+def resolve_codex_reasoning_effort() -> str:
+    """Resolve the Codex CLI reasoning effort from ``CODEX_REASONING_EFFORT`` or default."""
+    return os.getenv("CODEX_REASONING_EFFORT", "").strip() or DEFAULT_CODEX_REASONING_EFFORT
+
+
 def build_codex_exec_command(
     codex_bin: str,
     *,
@@ -105,14 +111,18 @@ def build_codex_exec_command(
     schema_path: Path,
     fix_out_path: Path,
     codex_model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> List[str]:
     """Build the fail-closed ``codex exec`` argv with an explicit verified model."""
     model = (codex_model or "").strip() or resolve_codex_model()
+    effort = (reasoning_effort or "").strip() or resolve_codex_reasoning_effort()
     return [
         codex_bin,
         "exec",
         "-m",
         model,
+        "-c",
+        f'model_reasoning_effort="{effort}"',
         "--sandbox",
         "workspace-write",
         "--ephemeral",
@@ -131,9 +141,11 @@ def build_codex_review_command(
     *,
     audit_out_path: Path,
     codex_model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> List[str]:
     """Build the fail-closed ``codex exec review --uncommitted`` argv with an explicit verified model."""
     model = (codex_model or "").strip() or resolve_codex_model()
+    effort = (reasoning_effort or "").strip() or resolve_codex_reasoning_effort()
     return [
         codex_bin,
         "exec",
@@ -142,6 +154,8 @@ def build_codex_review_command(
         "--ephemeral",
         "-m",
         model,
+        "-c",
+        f'model_reasoning_effort="{effort}"',
         "-o",
         str(audit_out_path),
         "-",
@@ -567,6 +581,12 @@ def _build_repair_prompt(claim_payload: Dict[str, Any]) -> str:
         "3. ZERO mocks, ZERO silent fallbacks, ZERO fake data, ZERO weakened auth/tenant isolation.\n"
         "4. Add or update a focused regression test in `tests/` proving the defect is fixed.\n"
         "5. Do NOT run `git commit` or `git push`; leave your minimal verified edits uncommitted.\n\n"
+        "REPO LAYOUT POINTERS (jump directly to the relevant subsystem; do not scan the whole repo):\n"
+        "- `app/services/assistant/`: LLM runtime loop (`runtime_service.py`), live tools (`tools.py`), prompt policy (`prompt_policy.py`)\n"
+        "- `app/services/sms/`: SMS AI orchestrator (`ai_orchestrator.py`), inbound/outbound/arrival workers\n"
+        "- `app/services/booking/`: availability engine (`availability_service.py`), conversational booking proposals (`conversational_booking_service.py`)\n"
+        "- `app/services/simulation/`: lifecycle runner (`lifecycle_runner.py`), repair service (`repair_service.py`), checkpoints\n"
+        "- `tests/`: focused pytest suites (e.g. `tests/test_soak_lifecycle_bugfixes.py`, `tests/test_simulation_closed_loop.py`)\n\n"
         f"INCIDENT #{incident.get('id')} (cycle {incident.get('cycle_number')}):\n"
         f"- Stage: {incident.get('stage')}\n"
         f"- Error Type: {claim_payload.get('error_type')}\n"

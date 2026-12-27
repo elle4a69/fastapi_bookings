@@ -72,6 +72,7 @@ def extract_safe_error_details(
     exc: Exception,
     *,
     actor_id: Optional[int] = None,
+    extra_details: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a bounded, secret-free error details dict for the repair watcher."""
     tb_lines: List[str] = []
@@ -87,13 +88,18 @@ def extract_safe_error_details(
                     break
             tb_lines.append(f"{filename}:{frame.lineno} in {frame.name}")
 
-    return {
+    details: Dict[str, Any] = {
         "stage": stage,
         "error_type": type(exc).__name__,
         "message": str(exc)[:500],
         "actor_id": actor_id,
         "traceback_frames": tb_lines,
     }
+    if isinstance(extra_details, dict):
+        for key, value in extra_details.items():
+            if key not in details:
+                details[key] = value
+    return details
 
 
 def compute_closed_loop_status(
@@ -242,6 +248,8 @@ def handle_closed_loop_tick_error(
     record_error_fn: Callable[..., SimulationEvent],
     actor_id: Optional[int] = None,
     now_wall: Optional[datetime] = None,
+    extra_details: Optional[Dict[str, Any]] = None,
+    extra_summary: Optional[str] = None,
 ) -> Optional[SimulationRepairIncident]:
     """Handle a tick stage error when ``session.autonomous_closed_loop`` is True.
 
@@ -345,7 +353,11 @@ def handle_closed_loop_tick_error(
     session.closed_loop_cycles_used = next_cycle
     session.status = "paused"
 
-    err_summary = f"{stage_name}: {type(exc).__name__}: {exc}"[:500]
+    base_summary = f"{stage_name}: {type(exc).__name__}: {exc}"
+    if extra_summary and str(extra_summary).strip():
+        err_summary = f"{base_summary} | {str(extra_summary).strip()}"[:500]
+    else:
+        err_summary = base_summary[:500]
     incident = SimulationRepairIncident(
         tenant_id=session.tenant_id,
         session_id=session.id,
@@ -355,7 +367,12 @@ def handle_closed_loop_tick_error(
         stage=stage_name[:64],
         error_type=type(exc).__name__[:120],
         error_summary=err_summary,
-        error_details_json=extract_safe_error_details(stage_name, exc, actor_id=actor_id),
+        error_details_json=extract_safe_error_details(
+            stage_name,
+            exc,
+            actor_id=actor_id,
+            extra_details=extra_details,
+        ),
         cycle_number=next_cycle,
         status="pending",
         detected_at=ref,

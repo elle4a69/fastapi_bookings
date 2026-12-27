@@ -1375,3 +1375,191 @@ def test_polish_fix3_pre_arrival_timing_constraint_in_scenario_and_persona_promp
     system_msg = captured_messages["messages"][0]["content"]
     assert "Strict Timing Constraint:" in system_msg
     assert "5 minutes away" in system_msg
+
+
+# ---------------------------------------------------------------------------
+# Tool Loop & Watcher Speed Fixes: Root-Cause Parsing/Mode/Too-Soon + Per-Tool Stop-Retry
+# ---------------------------------------------------------------------------
+
+
+def test_check_exact_time_and_propose_booking_normalize_datetime_and_service_mode(db_session):
+    from app.models.operational_settings import TenantOperationalSettings
+    from app.services.assistant.tools import check_exact_time_tool, propose_booking_tool
+
+    tenant, provider, service, account, _session = _make_sandbox_fixture(
+        db_session, tz="Australia/Hobart"
+    )
+    db_session.add(
+        ProviderWorkDay(
+            tenant_id=tenant.id,
+            provider_id=provider.id,
+            weekday=0,
+            start_time="09:00",
+            end_time="22:00",
+            is_working=True,
+        )
+    )
+    db_session.add(
+        TenantOperationalSettings(
+            tenant_id=tenant.id,
+            min_booking_notice_minutes=15,
+        )
+    )
+    conv = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        customer_address="+61491570399",
+        state="auto-reply",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    # 2026-12-28 09:00 AEDT = 2026-12-27 22:00 UTC
+    vnow = datetime(2026, 12, 27, 22, 0, tzinfo=timezone.utc)
+    ctx = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        channel_type="sms",
+        channel_account_id=account.id,
+        conversation_id=conv.id,
+    )
+    ctx.set_flag("turn_ref", "turn-parse-1")
+
+    with virtual_clock_context(vnow, tenant.id):
+        # 1. Single-digit hour + 'incall' alias succeeds instead of error-looping
+        res_single = check_exact_time_tool(
+            ctx,
+            service_id=str(service.id),
+            start_time="2026-12-28T9:30:00+11:00",
+            service_mode="incall",
+            db=db_session,
+        )
+        assert res_single["success"] is True
+        assert res_single["available"] is True
+
+        # 2. Unambiguous YYYY-MM-DD 12-hour format succeeds
+        res_12h = check_exact_time_tool(
+            ctx,
+            service_id=str(service.id),
+            start_time="2026-12-28 2:00 PM",
+            service_mode="in-call",
+            db=db_session,
+        )
+        assert res_12h["success"] is True
+        assert res_12h["available"] is True
+
+        # 3. Date-less string still fails closed with explicit status
+        res_bad = check_exact_time_tool(
+            ctx,
+            service_id=str(service.id),
+            start_time="2:00 PM",
+            service_mode="in_call",
+            db=db_session,
+        )
+        assert res_bad["success"] is False
+        assert res_bad["status"] == "invalid_start_time"
+
+        # 4. propose_booking with min_notice violation returns status='too_soon' + suggested_slots + guidance
+        res_soon = propose_booking_tool(
+            ctx,
+            service_id=service.id,
+            start_time="2026-12-28T09:05:00+11:00",
+            service_mode="incall",
+            db=db_session,
+        )
+        assert res_soon["success"] is False
+        assert res_soon["status"] == "too_soon"
+        assert len(res_soon.get("suggested_slots") or []) >= 1
+        assert "too soon" in str(res_soon.get("guidance") or "").lower()
+
+        # 5. propose_booking with single-digit hour and 'incall' alias succeeds cleanly
+        res_ok = propose_booking_tool(
+            ctx,
+            service_id=service.id,
+            start_time="2026-12-28 9:30 AM",
+            service_mode="incall",
+            db=db_session,
+        )
+        assert res_ok["success"] is True
+        assert res_ok["status"] == "awaiting_confirmation"
+
+
+def test_runtime_per_tool_failure_limit_injects_stop_retrying_and_error_hints(db_session):
+    import json as _json
+
+    tenant, provider, service, _account, _session = _make_sandbox_fixture(
+        db_session, tz="Australia/Hobart"
+    )
+    ctx = RuntimeContext(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        channel_type="sms",
+    )
+
+    captured_tool_payloads = []
+    turn_idx = {"n": 0}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            for msg in kwargs["messages"]:
+                if msg.get("role") == "tool":
+                    captured_tool_payloads.append(_json.loads(msg["content"]))
+            idx = turn_idx["n"]
+            turn_idx["n"] += 1
+            if idx == 0:
+                # 1st failure of check_exact_time with bad format A
+                tc = SimpleNamespace(
+                    id="call_1",
+                    function=SimpleNamespace(
+                        name="check_exact_time",
+                        arguments=_json.dumps({"service_id": str(service.id), "start_time": "2pm"}),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+                )
+            if idx == 1:
+                # 2nd failure of check_exact_time with DIFFERENT bad format B
+                tc = SimpleNamespace(
+                    id="call_2",
+                    function=SimpleNamespace(
+                        name="check_exact_time",
+                        arguments=_json.dumps({"service_id": str(service.id), "start_time": "3pm"}),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="What date works best for you?", tool_calls=None))]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+    with (
+        patch("app.services.assistant.runtime_service.is_openai_available", return_value=True),
+        patch("openai.OpenAI", _FakeOpenAI),
+    ):
+        result = AssistantRuntimeService.execute_turn(
+            db=db_session,
+            runtime_context=ctx,
+            user_message="Can I book at 2pm?",
+            is_simulation=False,
+        )
+
+    assert result.reply_text == "What date works best for you?"
+    assert len(result.executed_tools) == 2
+    for entry in result.executed_tools:
+        assert entry["status"] == "error"
+        assert entry["error_code"] == "invalid_start_time"
+        assert "ISO-8601" in entry["error_hint"]
+
+    # The 2nd tool payload sent to the LLM must include stop_retrying=True even though args differed
+    last_payload = captured_tool_payloads[-1]
+    assert last_payload.get("stop_retrying") is True
+    assert "Stop retrying it and reply directly to the customer" in str(
+        last_payload.get("retry_guidance") or ""
+    )

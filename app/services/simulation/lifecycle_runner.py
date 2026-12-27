@@ -220,6 +220,8 @@ def _handle_tick_stage_error(
     stage_name: str,
     exc: Exception,
     actor_id: Optional[int] = None,
+    extra_details: Optional[Dict[str, Any]] = None,
+    extra_summary: Optional[str] = None,
 ) -> bool:
     """Rollback a failed tick stage, record the error, and handle closed-loop incident creation.
 
@@ -238,6 +240,8 @@ def _handle_tick_stage_error(
             exc=exc,
             record_error_fn=_record_error,
             actor_id=actor_id,
+            extra_details=extra_details,
+            extra_summary=extra_summary,
         )
         return True
 
@@ -1567,8 +1571,68 @@ async def run_single_simulation_tick(
                         }
                     )
                     reason_str = ",".join(reasons) or "unknown"
+                    sanitized_failures: List[Dict[str, Any]] = []
+                    summary_parts: List[str] = []
+                    for ev in new_fail_events[:5]:
+                        meta = ev.meta if isinstance(ev.meta, dict) else {}
+                        raw_tools = meta.get("executed_tools")
+                        safe_tools: List[Dict[str, Any]] = []
+                        if isinstance(raw_tools, list):
+                            for tool_item in raw_tools[:20]:
+                                if not isinstance(tool_item, dict):
+                                    continue
+                                safe_entry: Dict[str, Any] = {
+                                    "name": str(tool_item.get("name") or tool_item.get("tool_name") or "unknown")[:64],
+                                    "success": bool(tool_item.get("success", False)),
+                                    "status": str(
+                                        tool_item.get("status")
+                                        or ("success" if tool_item.get("success") else "error")
+                                    )[:32],
+                                }
+                                if tool_item.get("error_code"):
+                                    safe_entry["error_code"] = str(tool_item["error_code"])[:64]
+                                if tool_item.get("error_hint"):
+                                    safe_entry["error_hint"] = str(tool_item["error_hint"])[:120]
+                                safe_tools.append(safe_entry)
+                        turn_cnt = meta.get("turn_count")
+                        sanitized_failures.append(
+                            {
+                                "event_id": ev.id,
+                                "conversation_id": ev.conversation_id,
+                                "reason": str(meta.get("reason") or "unknown").strip().lower(),
+                                "turn_count": int(turn_cnt) if isinstance(turn_cnt, int) else None,
+                                "executed_tools": safe_tools,
+                            }
+                        )
+                        tool_brief = ",".join(
+                            (
+                                f"{t['name']}:{t['status']}({t['error_code']})"
+                                if t.get("error_code")
+                                else f"{t['name']}:{t['status']}"
+                            )
+                            for t in safe_tools[:8]
+                        )
+                        part = f"conv#{ev.conversation_id} turn_count={turn_cnt}"
+                        if tool_brief:
+                            part += f" tools=[{tool_brief}]"
+                        summary_parts.append(part)
+
+                    extra_details: Dict[str, Any] = {
+                        "ai_orchestration_failures": sanitized_failures,
+                        "turn_count": sanitized_failures[0]["turn_count"] if sanitized_failures else None,
+                        "executed_tools": sanitized_failures[0]["executed_tools"] if sanitized_failures else [],
+                    }
+                    extra_summary = "; ".join(summary_parts)[:300]
+                    # Keep exc message normalized on reason_str so error_fingerprint stays stable.
                     fail_exc = RuntimeError(f"ai_orchestration_failed ({reason_str})")
-                    if _handle_tick_stage_error(db, session, stage_name="sms_ai_jobs", exc=fail_exc):
+                    if _handle_tick_stage_error(
+                        db,
+                        session,
+                        stage_name="sms_ai_jobs",
+                        exc=fail_exc,
+                        extra_details=extra_details,
+                        extra_summary=extra_summary,
+                    ):
                         return
 
         # 3. Synthetic client reactions & lifecycle progression
