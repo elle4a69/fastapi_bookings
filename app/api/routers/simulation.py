@@ -195,6 +195,7 @@ def _ensure_session(db: Session, tenant: Tenant) -> SimulationSession:
             max_concurrent_clients=8,
             behavior_weights_json=dict(DEFAULT_BEHAVIOR_WEIGHTS),
             next_spawn_at=vnow,
+            simulate_provider_actions=True,
         )
         db.add(session)
         db.commit()
@@ -282,6 +283,11 @@ def _serialize_session(
         watcher_online=bool(cl.get("watcher_online", False)),
         pending_incidents_count=int(cl.get("pending_incidents_count", 0)),
         fixed_incidents_count=int(cl.get("fixed_incidents_count", 0)),
+        simulate_provider_actions=(
+            bool(session.simulate_provider_actions)
+            if getattr(session, "simulate_provider_actions", None) is not None
+            else True
+        ),
         created_at=_as_utc(session.created_at) if session.created_at else None,
         updated_at=_as_utc(session.updated_at) if session.updated_at else None,
     )
@@ -317,6 +323,11 @@ def _build_state_response(
         session=_serialize_session(session, closed_loop=cl),
         actors=[SimulationActorResponse.model_validate(a) for a in actors],
         events=[SimulationEventResponse.model_validate(e) for e in events],
+        simulate_provider_actions=(
+            bool(session.simulate_provider_actions)
+            if getattr(session, "simulate_provider_actions", None) is not None
+            else True
+        ),
         **cl,
     )
 
@@ -370,6 +381,8 @@ def start_simulation(
             session.behavior_weights_json = _merge_behavior_weights(
                 session.behavior_weights_json, payload.behavior_weights
             )
+        if payload.simulate_provider_actions is not None:
+            session.simulate_provider_actions = bool(payload.simulate_provider_actions)
 
     session.status = "running"
     session.last_tick_at = datetime.now(timezone.utc)
@@ -488,6 +501,8 @@ def patch_simulation_config(
         session.closed_loop_max_minutes = int(payload.closed_loop_max_minutes)
     if payload.closed_loop_max_cycles is not None:
         session.closed_loop_max_cycles = int(payload.closed_loop_max_cycles)
+    if payload.simulate_provider_actions is not None:
+        session.simulate_provider_actions = bool(payload.simulate_provider_actions)
     if payload.autonomous_closed_loop is not None:
         prev_enabled = bool(getattr(session, "autonomous_closed_loop", False))
         new_enabled = bool(payload.autonomous_closed_loop)
@@ -514,6 +529,7 @@ def patch_simulation_config(
             "autonomous_closed_loop": session.autonomous_closed_loop,
             "closed_loop_max_minutes": session.closed_loop_max_minutes,
             "closed_loop_max_cycles": session.closed_loop_max_cycles,
+            "simulate_provider_actions": session.simulate_provider_actions,
         },
     )
     db.commit()

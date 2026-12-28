@@ -357,6 +357,10 @@ def test_in_room_collision_deferral_busy_wait_and_close_promotion(
         == 201
     )
 
+    # Disable concierge on Guest 2 to exercise the static BUSY_WAIT_SMS_TEXT path
+    inv2.session.concierge_enabled = False
+    db_session.commit()
+
     # Guest 2 arrives while Guest 1 is in-room -> deferred!
     g2_arrive = client.post(
         "/api/public/arrival/arrive", headers={"X-Arrival-Token": inv2.token}
@@ -367,7 +371,11 @@ def test_in_room_collision_deferral_busy_wait_and_close_promotion(
     assert inv2.session.deferred_loud_alert_at is not None
     assert inv2.session.deferred_wait_msg_due_at is not None
 
-    # Lifecycle tick after 95s sends busy-wait SMS to Guest 2
+    # Lifecycle tick after 95s sends discreet busy-wait SMS to Guest 2
+    from app.services.sms.arrival_service import BUSY_WAIT_SMS_TEXT
+
+    assert "client" not in BUSY_WAIT_SMS_TEXT.lower()
+    assert "appointment" not in BUSY_WAIT_SMS_TEXT.lower()
     tick = asyncio.run(
         process_arrival_lifecycle_tick(
             db_session,
@@ -623,3 +631,266 @@ def test_public_arrival_per_route_rate_limit_enforced_at_60_per_minute(
         assert over.status_code == 429
     finally:
         limiter._storage.reset()
+
+
+def test_in_room_collision_concierge_enabled_no_double_send_and_fail_closed(
+    client, db_session, port2b_fixture, monkeypatch
+):
+    from app.services.sms.arrival_concierge_service import ConciergeUnavailableError
+
+    tenant = port2b_fixture["tenant"]
+    admin = port2b_fixture["admin"]
+    inv1 = port2b_fixture["inv1"]
+    inv2 = port2b_fixture["inv2"]
+    headers = _staff_headers(tenant, admin)
+
+    # Guest 1 arrives and receives Room Details (now in-room)
+    assert (
+        client.post(
+            "/api/public/arrival/arrive", headers={"X-Arrival-Token": inv1.token}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/admin/sms/arrivals/{inv1.session.id}/messages",
+            headers=headers,
+            json={"quick_reply_slot": 3},
+        ).status_code
+        == 201
+    )
+
+    # Guest 2 arrives with concierge_enabled=True -> deferred, concierge scheduled, NO static wait msg
+    assert inv2.session.concierge_enabled is True
+    g2_arrive = client.post(
+        "/api/public/arrival/arrive", headers={"X-Arrival-Token": inv2.token}
+    )
+    assert g2_arrive.status_code == 200
+    assert g2_arrive.json()["deferred"] is True
+    db_session.refresh(inv2.session)
+    assert inv2.session.deferred_ai_reply_due_at is not None
+    assert inv2.session.deferred_wait_msg_due_at is None
+
+    # Fail-closed on ConciergeUnavailableError: zero template/system fallback inserted
+    async def _fail_concierge(*args, **kwargs):
+        raise ConciergeUnavailableError("Simulated OpenAI outage")
+
+    monkeypatch.setattr(
+        "app.services.sms.arrival_concierge_service.generate_concierge_reply",
+        _fail_concierge,
+    )
+    due_at = inv2.session.deferred_ai_reply_due_at
+    tick = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session,
+            now=due_at + timedelta(seconds=5),
+            tenant_id=tenant.id,
+        )
+    )
+    assert tick["concierge_failed"] == 1
+    assert tick["concierge_replied"] == 0
+    assert tick["busy_wait_sent"] == 0
+    msgs = (
+        db_session.query(SmsArrivalMessage)
+        .filter(SmsArrivalMessage.arrival_session_id == inv2.session.id)
+        .all()
+    )
+    assert len(msgs) == 0
+
+
+def test_phase_a_concierge_prompt_mirroring_post_ack_followup_and_alert_caps(
+    db_session, port2b_fixture, monkeypatch
+):
+    from app.models.sms_message import SmsMessage
+    from app.services.sms.arrival_concierge_service import _build_concierge_system_prompt
+    from app.services.sms.arrival_service import (
+        ArrivalDeliveryError,
+        MAX_ARRIVAL_REPEAT_ALERTS,
+        MAX_BOOKING_END_ALARMS,
+        acknowledge_arrival,
+        create_concierge_arrival_message,
+        create_staff_arrival_message,
+        get_tenant_arrival_detail,
+        mark_customer_arrived,
+        process_repeated_arrival_alerts,
+    )
+
+    tenant = port2b_fixture["tenant"]
+    admin = port2b_fixture["admin"]
+    inv1 = port2b_fixture["inv1"]
+    inv2 = port2b_fixture["inv2"]
+    booking1 = port2b_fixture["booking1"]
+    now = port2b_fixture["now"]
+
+    # 1. Prompt tests: early arrival, busy on-time, post_ack_followup
+    scoped1 = get_tenant_arrival_detail(db_session, tenant_id=tenant.id, arrival_id=inv1.session.id)
+    early_time = booking1.start_time - timedelta(minutes=15)
+    early_prompt = _build_concierge_system_prompt(db_session, scoped1, now=early_time)
+    assert "ABSOLUTE DISCRETION" in early_prompt
+    assert "arrived early" in early_prompt.lower()
+    assert "15 minutes" in early_prompt
+
+    # Put Guest 1 in-room so Guest 2 sees provider busy when arriving on-time
+    mark_customer_arrived(db_session, inv1.token, now=now, enforce_window=False)
+    create_staff_arrival_message(
+        db_session,
+        tenant_id=tenant.id,
+        arrival_id=inv1.session.id,
+        actor_user_id=admin.id,
+        quick_reply_slot=3,
+        is_room_details=True,
+        now=now,
+    )
+    db_session.commit()
+
+    scoped2 = get_tenant_arrival_detail(db_session, tenant_id=tenant.id, arrival_id=inv2.session.id)
+    busy_prompt = _build_concierge_system_prompt(
+        db_session, scoped2, now=scoped2.booking.start_time - timedelta(minutes=2)
+    )
+    assert "ABSOLUTE DISCRETION" in busy_prompt
+    assert "personal excuse" in busy_prompt.lower()
+
+    followup_prompt = _build_concierge_system_prompt(
+        db_session, scoped2, now=now, context_hint="post_ack_followup"
+    )
+    assert "2 minutes ago" in followup_prompt
+
+    # 2. Automatic concierge trigger on button-only check-in + SMS mirroring
+    mark_customer_arrived(db_session, inv2.token, now=now, enforce_window=False)
+    db_session.commit()
+    db_session.refresh(inv2.session)
+    assert inv2.session.deferred_ai_reply_due_at is not None
+
+    concierge_calls = []
+
+    async def _fake_concierge(db, *, scoped, customer_message=None, now=None, context_hint=None):
+        concierge_calls.append({"customer_message": customer_message, "context_hint": context_hint})
+        return (
+            "So sorry, I'm just freshening up — I'll message you entry details in a few minutes!",
+            {"model": "gpt-4o-mini", "context_hint": context_hint},
+        )
+
+    monkeypatch.setattr(
+        "app.services.sms.arrival_concierge_service.generate_concierge_reply",
+        _fake_concierge,
+    )
+    tick1 = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session,
+            now=inv2.session.deferred_ai_reply_due_at + timedelta(seconds=2),
+            tenant_id=tenant.id,
+        )
+    )
+    assert tick1["concierge_replied"] == 1
+    assert concierge_calls[0]["customer_message"] is None
+    assert concierge_calls[0]["context_hint"] == "arrival_checkin"
+
+    # Mirrored to outbound SmsMessage queue
+    mirrored = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == scoped2.conversation.id,
+            SmsMessage.author_type == "ai",
+            SmsMessage.direction == "outbound",
+        )
+        .all()
+    )
+    assert len(mirrored) == 1
+
+    # Fail-closed ArrivalDeliveryError when enqueue fails
+    monkeypatch.setattr(
+        "app.services.sms.arrival_service.enqueue_outbound_message_transactional",
+        lambda **kw: (_ for _ in ()).throw(RuntimeError("queue down")),
+    )
+    with pytest.raises(ArrivalDeliveryError):
+        create_concierge_arrival_message(
+            db_session, scoped=scoped2, body="Test fail closed", now=now
+        )
+    db_session.rollback()
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "app.services.sms.arrival_concierge_service.generate_concierge_reply",
+        _fake_concierge,
+    )
+
+    # 3. 2-minute post-ack follow-up fires ONCE across repeated ticks
+    ack_time = now + timedelta(minutes=2)
+    acknowledge_arrival(
+        db_session,
+        tenant_id=tenant.id,
+        arrival_id=inv2.session.id,
+        actor_user_id=admin.id,
+        now=ack_time,
+    )
+    db_session.commit()
+    concierge_calls.clear()
+
+    tick_ack1 = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session,
+            now=ack_time + timedelta(minutes=3),
+            tenant_id=tenant.id,
+        )
+    )
+    assert tick_ack1["concierge_replied"] == 1
+    assert len(concierge_calls) == 1
+    assert concierge_calls[0]["context_hint"] == "post_ack_followup"
+
+    tick_ack2 = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session,
+            now=ack_time + timedelta(minutes=5),
+            tenant_id=tenant.id,
+        )
+    )
+    assert tick_ack2["concierge_replied"] == 0
+    assert len(concierge_calls) == 1  # No spam!
+
+    # 4. Alert storm capping (MAX_ARRIVAL_REPEAT_ALERTS & MAX_BOOKING_END_ALARMS)
+    db_session.refresh(inv2.session)
+    inv2.session.alert_count = MAX_ARRIVAL_REPEAT_ALERTS
+    inv2.session.followup_alert_at = ack_time + timedelta(minutes=6)
+    db_session.commit()
+    tick_cap = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session,
+            now=ack_time + timedelta(minutes=7),
+            tenant_id=tenant.id,
+        )
+    )
+    assert tick_cap["followup_alerts"] == 0
+    db_session.refresh(inv2.session)
+    assert inv2.session.followup_alert_at is None
+
+    db_session.refresh(inv1.session)
+    inv1.session.booking_end_alarm_count = MAX_BOOKING_END_ALARMS
+    inv1.session.booking_end_alarm_at = now + timedelta(minutes=1)
+    inv1.session.booking_end_alarm_acked_at = None
+    db_session.commit()
+    tick_end_cap = asyncio.run(
+        process_arrival_lifecycle_tick(
+            db_session,
+            now=now + timedelta(minutes=2),
+            tenant_id=tenant.id,
+        )
+    )
+    assert tick_end_cap["end_warnings"] == 0
+    db_session.refresh(inv1.session)
+    assert inv1.session.booking_end_alarm_at is None
+    assert inv1.session.booking_end_alarm_active is False
+
+    # Repeat alerts also stop at MAX_ARRIVAL_REPEAT_ALERTS
+    inv1.session.acknowledged_at = now
+    inv2.session.acknowledged_at = None
+    inv2.session.deferred_loud_alert_at = None
+    inv2.session.alert_count = MAX_ARRIVAL_REPEAT_ALERTS
+    inv2.session.next_alert_at = ack_time + timedelta(minutes=10)
+    db_session.commit()
+    assert (
+        process_repeated_arrival_alerts(
+            db_session, now=ack_time + timedelta(minutes=12), tenant_id=tenant.id
+        )
+        == 0
+    )
+    db_session.refresh(inv2.session)
+    assert inv2.session.next_alert_at is None

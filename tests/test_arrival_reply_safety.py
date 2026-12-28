@@ -115,3 +115,18 @@ def test_sqlite_guard_fails_closed_before_classification(db_session, wf_env, mon
     assert all(case.state == "awaiting_client_reply" for case in (first, second))
     assert wf_env["conv_a1"].state == "auto-reply"
     assert db_session.query(AppointmentAssistantMessage).filter(AppointmentAssistantMessage.requires_alert.is_(True)).count() == 1
+
+
+def test_signal_customer_arrival_returns_no_booking_yet_without_confirmed_booking(
+    db_session, port1a_env
+):
+    # Without any confirmed booking, signal_customer_arrival must return no_booking_yet
+    res_no_booking = _signal(db_session, port1a_env)
+    assert res_no_booking["success"] is False
+    assert res_no_booking["status"] == "no_booking_yet"
+
+    # Once a confirmed booking exists, it preserves needs_review
+    _booking(db_session, port1a_env, datetime.now(timezone.utc) + timedelta(minutes=15), with_session=False)
+    res_with_booking = _signal(db_session, port1a_env)
+    assert res_with_booking["success"] is False
+    assert res_with_booking["status"] == "needs_review"

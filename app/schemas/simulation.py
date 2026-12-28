@@ -11,8 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class BehaviorWeightsSchema(BaseModel):
     """Weighted distribution across synthetic customer lifecycle behaviors."""
 
-    on_time: int = Field(default=45, ge=0, le=1000)
-    late: int = Field(default=20, ge=0, le=1000)
+    early: int = Field(default=15, ge=0, le=1000)
+    on_time: int = Field(default=35, ge=0, le=1000)
+    late: int = Field(default=15, ge=0, le=1000)
     very_late: int = Field(default=10, ge=0, le=1000)
     cancel: int = Field(default=10, ge=0, le=1000)
     reschedule: int = Field(default=10, ge=0, le=1000)
@@ -22,6 +23,7 @@ class BehaviorWeightsSchema(BaseModel):
 class BehaviorWeightsPatch(BaseModel):
     """Partial update payload for behavior weights."""
 
+    early: Optional[int] = Field(default=None, ge=0, le=1000)
     on_time: Optional[int] = Field(default=None, ge=0, le=1000)
     late: Optional[int] = Field(default=None, ge=0, le=1000)
     very_late: Optional[int] = Field(default=None, ge=0, le=1000)
@@ -69,6 +71,7 @@ class SimulationSessionResponse(BaseModel):
     watcher_online: bool = False
     pending_incidents_count: int = 0
     fixed_incidents_count: int = 0
+    simulate_provider_actions: bool = True
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -135,6 +138,7 @@ class SimulationStateResponse(BaseModel):
     watcher_online: bool = False
     pending_incidents_count: int = 0
     fixed_incidents_count: int = 0
+    simulate_provider_actions: bool = True
 
 
 class SimulationStartRequest(BaseModel):
@@ -145,6 +149,7 @@ class SimulationStartRequest(BaseModel):
     spawn_interval_sim_minutes: Optional[int] = Field(default=None, ge=5, le=240)
     max_concurrent_clients: Optional[int] = Field(default=None, ge=1, le=25)
     behavior_weights: Optional[BehaviorWeightsPatch] = None
+    simulate_provider_actions: Optional[bool] = None
 
 
 class SimulationStepRequest(BaseModel):
@@ -166,6 +171,7 @@ class SimulationConfigPatchRequest(BaseModel):
     autonomous_closed_loop: Optional[bool] = None
     closed_loop_max_minutes: Optional[int] = Field(default=None, ge=5, le=240)
     closed_loop_max_cycles: Optional[int] = Field(default=None, ge=1, le=20)
+    simulate_provider_actions: Optional[bool] = None
 
     @field_validator("behavior_weights")
     @classmethod

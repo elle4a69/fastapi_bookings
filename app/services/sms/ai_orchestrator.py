@@ -923,7 +923,14 @@ async def run_ai_orchestration(
             exc_turn_count = getattr(exc, "turn_count", None)
             if exc_turn_count is not None:
                 extra_meta["turn_count"] = int(exc_turn_count)
-        return _fail_closed("openai_completion_failed", extra_meta=extra_meta or None)
+        from ..simulation.repair_service import is_upstream_quota_exhausted_error
+
+        fail_reason = (
+            "upstream_quota_exhausted"
+            if is_upstream_quota_exhausted_error(exc)
+            else "openai_completion_failed"
+        )
+        return _fail_closed(fail_reason, extra_meta=extra_meta or None)
 
     ai_reply = strip_internal_timestamp_prefixes(ai_reply or "")
     if not ai_reply:

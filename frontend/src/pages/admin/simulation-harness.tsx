@@ -84,6 +84,7 @@ const BEHAVIOR_FIELDS: Array<{
   label: string
   description: string
 }> = [
+  { key: "early", label: "Early (10–20m before start)", description: "Arrives 10–20m early before scheduled start" },
   { key: "on_time", label: "On-Time", description: "Books and checks in right on time" },
   { key: "late", label: "Late", description: "Triggers Late-Client Monitor then arrives +12m" },
   { key: "very_late", label: "Very Late", description: "Arrives +30m or triggers no-show workflow" },
@@ -94,6 +95,8 @@ const BEHAVIOR_FIELDS: Array<{
 
 function profileBadgeClass(profile: string): string {
   switch (profile) {
+    case "early":
+      return "bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30"
     case "on_time":
       return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
     case "late":
@@ -267,6 +270,7 @@ export default function SimulationHarnessPage() {
   const [maxCheckpoints, setMaxCheckpoints] = useState<number>(20)
   const [checkpointConfigDirty, setCheckpointConfigDirty] = useState<boolean>(false)
   const [replayRecordedTurns, setReplayRecordedTurns] = useState<boolean>(false)
+  const [simulateProviderActions, setSimulateProviderActions] = useState<boolean>(true)
   const [selectedCheckpointId, setSelectedCheckpointId] = useState<number | null>(null)
   const [pendingRewindCheckpoint, setPendingRewindCheckpoint] =
     useState<SimulationCheckpoint | null>(null)
@@ -297,8 +301,10 @@ export default function SimulationHarnessPage() {
       setClosedLoopMaxCycles(session.closed_loop_max_cycles ?? 5)
     }
     setReplayRecordedTurns(Boolean(session.replay_recorded_turns))
+    setSimulateProviderActions(session.simulate_provider_actions ?? true)
     if (!weightsDirty && session.behavior_weights) {
       setWeights({
+        early: session.behavior_weights.early ?? DEFAULT_BEHAVIOR_WEIGHTS.early,
         on_time: session.behavior_weights.on_time ?? DEFAULT_BEHAVIOR_WEIGHTS.on_time,
         late: session.behavior_weights.late ?? DEFAULT_BEHAVIOR_WEIGHTS.late,
         very_late: session.behavior_weights.very_late ?? DEFAULT_BEHAVIOR_WEIGHTS.very_late,
@@ -312,6 +318,7 @@ export default function SimulationHarnessPage() {
 
   const totalWeight = useMemo(
     () =>
+      weights.early +
       weights.on_time +
       weights.late +
       weights.very_late +
@@ -437,6 +444,15 @@ export default function SimulationHarnessPage() {
   const handleToggleReplayTurns = async (checked: boolean) => {
     setReplayRecordedTurns(checked)
     await updateConfig({ replay_recorded_turns: checked })
+  }
+
+  const handleToggleSimulateProviderActions = async (checked: boolean) => {
+    const previous = simulateProviderActions
+    setSimulateProviderActions(checked)
+    const ok = await updateConfig({ simulate_provider_actions: checked })
+    if (!ok) {
+      setSimulateProviderActions(previous)
+    }
   }
 
   const handleConfirmRewind = async () => {
@@ -809,6 +825,28 @@ export default function SimulationHarnessPage() {
               </div>
             </div>
 
+            {/* Simulated Provider Auto-Pilot Toggle */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-2.5">
+              <div className="space-y-0.5">
+                <Label
+                  htmlFor="sim-provider-autopilot-switch"
+                  className="text-xs font-medium cursor-pointer"
+                >
+                  Simulated Provider Auto-Pilot
+                </Label>
+                <p className="text-[11px] text-muted-foreground leading-tight">
+                  Automatically acknowledges arrivals, sends discreet delay/ready room instructions
+                  when free, and closes sessions. Turn off to click manually.
+                </p>
+              </div>
+              <Switch
+                id="sim-provider-autopilot-switch"
+                checked={simulateProviderActions}
+                disabled={isMutating}
+                onCheckedChange={(checked) => void handleToggleSimulateProviderActions(checked)}
+              />
+            </div>
+
             <div className="flex items-center justify-between pt-1">
               <span className="text-xs text-muted-foreground">
                 Next spawn: {formatVirtualTime(session.next_spawn_at, tenantTimezone)}
@@ -1040,7 +1078,7 @@ export default function SimulationHarnessPage() {
           {!closedLoopEnabled && stopReason && (
             <div
               className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs ${
-                stopReason === "incident_failed"
+                stopReason === "incident_failed" || stopReason === "upstream_quota_exhausted"
                   ? "border-destructive/40 bg-destructive/10 text-destructive"
                   : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
               }`}

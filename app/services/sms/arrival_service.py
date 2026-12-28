@@ -69,8 +69,11 @@ DEFERRED_WAIT_MSG_MIN_SECONDS = 60
 DEFERRED_WAIT_MSG_MAX_SECONDS = 90
 DEFERRED_AI_REPLY_MIN_SECONDS = 30
 DEFERRED_AI_REPLY_MAX_SECONDS = 45
+MAX_ARRIVAL_REPEAT_ALERTS = 10
+MAX_BOOKING_END_ALARMS = 5
 BUSY_WAIT_SMS_TEXT = (
-    "Just finishing up with my current appointment — I'll message you here as soon as I'm ready!"
+    "So sorry, I'm just freshening up and getting ready — "
+    "I'll message you here in just a few minutes!"
 )
 
 
@@ -728,6 +731,19 @@ def _mark_scoped_customer_arrived(
             arrival_session_id=scoped.session.id,
         )
 
+        if (
+            scoped.session.concierge_enabled
+            and scoped.session.acknowledged_at is None
+            and scoped.session.provider_manual_reply_at is None
+            and scoped.session.deferred_ai_reply_due_at is None
+        ):
+            ai_delay = random.randint(
+                DEFERRED_AI_REPLY_MIN_SECONDS, DEFERRED_AI_REPLY_MAX_SECONDS
+            )
+            scoped.session.deferred_ai_reply_due_at = current_time + timedelta(
+                seconds=ai_delay
+            )
+
         in_room = find_in_room_arrival_session(
             db,
             tenant_id=scoped.booking.tenant_id,
@@ -739,12 +755,15 @@ def _mark_scoped_customer_arrived(
             _in_room_sess, _in_room_booking, room_end = in_room
             deferred = True
             scoped.session.deferred_loud_alert_at = room_end
-            wait_delay = random.randint(
-                DEFERRED_WAIT_MSG_MIN_SECONDS, DEFERRED_WAIT_MSG_MAX_SECONDS
-            )
-            scoped.session.deferred_wait_msg_due_at = current_time + timedelta(
-                seconds=wait_delay
-            )
+            if not scoped.session.concierge_enabled:
+                wait_delay = random.randint(
+                    DEFERRED_WAIT_MSG_MIN_SECONDS, DEFERRED_WAIT_MSG_MAX_SECONDS
+                )
+                scoped.session.deferred_wait_msg_due_at = current_time + timedelta(
+                    seconds=wait_delay
+                )
+            else:
+                scoped.session.deferred_wait_msg_due_at = None
             scoped.session.next_alert_at = None
         else:
             scoped.session.last_alert_at = current_time
@@ -1129,6 +1148,11 @@ def process_repeated_arrival_alerts(
             continue
         if arrival_expires_at(scoped.session, scoped.booking) <= current_time:
             continue
+        if int(scoped.session.alert_count or 0) >= MAX_ARRIVAL_REPEAT_ALERTS:
+            if scoped.session.next_alert_at is not None:
+                scoped.session.next_alert_at = None
+                db.commit()
+            continue
         sequence = _alert_sequence(scoped.session.arrived_at, current_time)
         if sequence < 1:
             continue
@@ -1369,7 +1393,105 @@ async def process_arrival_lifecycle_tick(
                     .order_by(SmsArrivalMessage.id.desc())
                     .first()
                 )
-                if last_cust_msg is not None:
+                from .arrival_concierge_service import (
+                    ConciergeUnavailableError,
+                    generate_concierge_reply,
+                )
+
+                try:
+                    reply_text, ai_meta = await generate_concierge_reply(
+                        db,
+                        scoped=scoped,
+                        customer_message=last_cust_msg.body if last_cust_msg is not None else None,
+                        now=current_time,
+                        context_hint="arrival_checkin" if last_cust_msg is None else "arrival_chat",
+                    )
+                    create_concierge_arrival_message(
+                        db,
+                        scoped=scoped,
+                        body=reply_text,
+                        ai_metadata=ai_meta,
+                        now=current_time,
+                    )
+                    db.commit()
+                    stats["concierge_replied"] += 1
+                except ConciergeUnavailableError:
+                    logger.warning(
+                        "arrival_debounced_concierge_unavailable arrival_session_id=%s",
+                        sess.id,
+                    )
+                    stats["concierge_failed"] += 1
+                except Exception as exc:
+                    db.rollback()
+                    logger.error(
+                        "arrival_debounced_concierge_error arrival_session_id=%s error=%s",
+                        sess.id,
+                        type(exc).__name__,
+                    )
+                    stats["concierge_failed"] += 1
+
+        # 5. Fire 2m/6m follow-up alarms (require_message mode) + discreet 2m post-ack client follow-up
+        if (
+            sess.followup_alert_at is not None
+            and _as_utc(sess.followup_alert_at) <= current_time
+            and sess.room_details_sent_at is None
+        ):
+            reason = sess.followup_reason or "followup"
+            was_followup_active = bool(sess.followup_alert_active)
+            already_capped = int(sess.alert_count or 0) >= MAX_ARRIVAL_REPEAT_ALERTS
+
+            # Advance & commit state BEFORE any OpenAI HTTP call so zero DB locks are held
+            # across HTTP and ConciergeUnavailableError fails closed once without retrying every 60s.
+            sess.followup_alert_active = True
+            if already_capped:
+                sess.followup_alert_at = None
+                db.commit()
+            else:
+                sess.followup_alert_at = current_time + timedelta(
+                    seconds=ARRIVAL_ALERT_INTERVAL_SECONDS
+                )
+                sess.alert_count = int(sess.alert_count or 0) + 1
+                db.commit()
+                reason_msg = (
+                    "5-minute wait elapsed — please send room details or an update."
+                    if reason == "five_min_followup"
+                    else "No reply sent after acknowledgement — please message the waiting guest."
+                )
+                arrival_event_broker.publish_tenant_event(
+                    booking.tenant_id,
+                    "arrival_repeat",
+                    {
+                        "arrival_session_id": sess.id,
+                        "booking_id": booking.id,
+                        "alertMode": "require_message",
+                        "allowAck": False,
+                        "followupReason": reason,
+                        "title": "Follow-Up Required",
+                        "bodyLines": [reason_msg],
+                    },
+                )
+                stats["followup_alerts"] += 1
+
+            if (
+                reason == "no_reply_after_ack"
+                and not was_followup_active
+                and sess.concierge_enabled
+                and sess.provider_manual_reply_at is None
+            ):
+                existing_concierge_metas = (
+                    db.query(SmsArrivalMessage.ai_metadata)
+                    .filter(
+                        SmsArrivalMessage.arrival_session_id == sess.id,
+                        SmsArrivalMessage.tenant_id == booking.tenant_id,
+                        SmsArrivalMessage.sender_type == "concierge",
+                    )
+                    .all()
+                )
+                has_post_ack_followup = any(
+                    isinstance(meta, dict) and meta.get("type") == "post_ack_followup"
+                    for (meta,) in existing_concierge_metas
+                )
+                if not has_post_ack_followup:
                     from .arrival_concierge_service import (
                         ConciergeUnavailableError,
                         generate_concierge_reply,
@@ -1379,95 +1501,74 @@ async def process_arrival_lifecycle_tick(
                         reply_text, ai_meta = await generate_concierge_reply(
                             db,
                             scoped=scoped,
-                            customer_message=last_cust_msg.body,
+                            customer_message=None,
+                            now=current_time,
+                            context_hint="post_ack_followup",
                         )
                         create_concierge_arrival_message(
                             db,
                             scoped=scoped,
                             body=reply_text,
-                            ai_metadata=ai_meta,
+                            ai_metadata={**(ai_meta or {}), "type": "post_ack_followup"},
+                            client_request_id=f"arrival-post-ack-followup:{sess.id}",
                             now=current_time,
                         )
                         db.commit()
                         stats["concierge_replied"] += 1
                     except ConciergeUnavailableError:
                         logger.warning(
-                            "arrival_debounced_concierge_unavailable arrival_session_id=%s",
+                            "arrival_post_ack_concierge_unavailable arrival_session_id=%s",
                             sess.id,
                         )
                         stats["concierge_failed"] += 1
                     except Exception as exc:
                         db.rollback()
                         logger.error(
-                            "arrival_debounced_concierge_error arrival_session_id=%s error=%s",
+                            "arrival_post_ack_concierge_error arrival_session_id=%s error=%s",
                             sess.id,
                             type(exc).__name__,
                         )
                         stats["concierge_failed"] += 1
 
-        # 5. Fire 2m/6m follow-up alarms (require_message mode)
-        if (
-            sess.followup_alert_at is not None
-            and _as_utc(sess.followup_alert_at) <= current_time
-            and sess.room_details_sent_at is None
-        ):
-            reason = sess.followup_reason or "followup"
-            sess.followup_alert_active = True
-            sess.followup_alert_at = current_time + timedelta(
-                seconds=ARRIVAL_ALERT_INTERVAL_SECONDS
-            )
-            sess.alert_count = int(sess.alert_count or 0) + 1
-            db.commit()
-            reason_msg = (
-                "5-minute wait elapsed — please send room details or an update."
-                if reason == "five_min_followup"
-                else "No reply sent after acknowledgement — please message the waiting guest."
-            )
-            arrival_event_broker.publish_tenant_event(
-                booking.tenant_id,
-                "arrival_repeat",
-                {
-                    "arrival_session_id": sess.id,
-                    "booking_id": booking.id,
-                    "alertMode": "require_message",
-                    "allowAck": False,
-                    "followupReason": reason,
-                    "title": "Follow-Up Required",
-                    "bodyLines": [reason_msg],
-                },
-            )
-            stats["followup_alerts"] += 1
-
-        # 6. Fire 90s booking-end warning repeats
+        # 6. Fire 90s booking-end warning repeats (bounded)
         if (
             sess.booking_end_alarm_at is not None
             and sess.booking_end_alarm_acked_at is None
             and _as_utc(sess.booking_end_alarm_at) <= current_time
         ):
-            sess.booking_end_alarm_active = True
-            sess.booking_end_alarm_count = int(sess.booking_end_alarm_count or 0) + 1
-            sess.booking_end_alarm_at = current_time + timedelta(
-                seconds=BOOKING_END_ALARM_REPEAT_SECONDS
-            )
-            db.commit()
-            arrival_event_broker.publish_tenant_event(
-                booking.tenant_id,
-                "booking_end_warning",
-                {
-                    "arrival_session_id": sess.id,
-                    "booking_id": booking.id,
-                    "category": "booking_end_warning",
-                    "behavior": "continuous_until_ack",
-                    "targetAlertId": f"end_warning:{sess.id}",
-                    "ackEndpoint": f"/api/mobile/arrivals/{sess.id}/ack-end-warning",
-                    "maxDurationMs": 30_000,
-                    "title": "Appointment Ending Soon",
-                    "bodyLines": [
-                        f"Appointment ends in ~{BOOKING_END_WARNING_MINUTES} minutes."
-                    ],
-                },
-            )
-            stats["end_warnings"] += 1
+            room_end = _effective_room_end(db, sess, booking)
+            if (
+                int(sess.booking_end_alarm_count or 0) >= MAX_BOOKING_END_ALARMS
+                or current_time >= room_end + timedelta(minutes=15)
+            ):
+                sess.booking_end_alarm_at = None
+                sess.booking_end_alarm_active = False
+                db.commit()
+            else:
+                sess.booking_end_alarm_active = True
+                sess.booking_end_alarm_count = int(sess.booking_end_alarm_count or 0) + 1
+                sess.booking_end_alarm_at = current_time + timedelta(
+                    seconds=BOOKING_END_ALARM_REPEAT_SECONDS
+                )
+                db.commit()
+                arrival_event_broker.publish_tenant_event(
+                    booking.tenant_id,
+                    "booking_end_warning",
+                    {
+                        "arrival_session_id": sess.id,
+                        "booking_id": booking.id,
+                        "category": "booking_end_warning",
+                        "behavior": "continuous_until_ack",
+                        "targetAlertId": f"end_warning:{sess.id}",
+                        "ackEndpoint": f"/api/mobile/arrivals/{sess.id}/ack-end-warning",
+                        "maxDurationMs": 30_000,
+                        "title": "Appointment Ending Soon",
+                        "bodyLines": [
+                            f"Appointment ends in ~{BOOKING_END_WARNING_MINUTES} minutes."
+                        ],
+                    },
+                )
+                stats["end_warnings"] += 1
 
         # 8. Clear expired voice_guard_until windows
         if (
@@ -1768,9 +1869,10 @@ def create_concierge_arrival_message(
     scoped: ScopedArrival,
     body: str,
     ai_metadata: Optional[dict] = None,
+    client_request_id: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> SmsArrivalMessage:
-    """Persist a Waiting Concierge reply on a validated arrival session."""
+    """Persist a Waiting Concierge reply on a validated arrival session and mirror to outbound SMS."""
 
     cleaned = _clean_message_body(body)
     current_time = _as_utc(now or datetime.now(timezone.utc))
@@ -1786,6 +1888,30 @@ def create_concierge_arrival_message(
     scoped.session.last_activity_at = current_time
     db.add(message)
     db.flush()
+
+    if scoped.account.is_enabled and not bool(getattr(scoped.conversation, "is_blocked", False)):
+        outbound_meta = {
+            **(ai_metadata or {}),
+            "arrival_session_id": scoped.session.id,
+            "arrival_message_id": message.id,
+            "type": (ai_metadata or {}).get("type") or "arrival_concierge",
+        }
+        try:
+            enqueue_outbound_message_transactional(
+                db=db,
+                account=scoped.account,
+                conversation=scoped.conversation,
+                body=cleaned,
+                author_type="ai",
+                status="queued",
+                client_request_id=client_request_id
+                or f"arrival-concierge:{scoped.session.id}:{message.id}",
+                ai_metadata=outbound_meta,
+            )
+        except Exception as exc:
+            raise ArrivalDeliveryError(
+                f"Failed to enqueue arrival concierge SMS: {exc}"
+            ) from exc
     arrival_event_broker.publish_tenant_event(
         scoped.booking.tenant_id,
         "arrival_message",

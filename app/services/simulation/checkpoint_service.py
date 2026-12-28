@@ -480,6 +480,11 @@ def _serialize_session_state(session: SimulationSession) -> Dict[str, Any]:
         "run_epoch": int(session.run_epoch or 1),
         "seed_value": session.seed_value,
         "last_error": session.last_error,
+        "simulate_provider_actions": (
+            bool(session.simulate_provider_actions)
+            if getattr(session, "simulate_provider_actions", None) is not None
+            else True
+        ),
     }
 
 
@@ -859,6 +864,11 @@ def rewind_to_checkpoint(
     session.run_epoch = int(session_state.get("run_epoch", session.run_epoch or 1) or 1)
     session.seed_value = session_state.get("seed_value")
     session.last_error = session_state.get("last_error")
+    if (
+        "simulate_provider_actions" in session_state
+        and session_state["simulate_provider_actions"] is not None
+    ):
+        session.simulate_provider_actions = bool(session_state["simulate_provider_actions"])
     session.last_checkpoint_virtual_at = _as_utc(cp.virtual_now)
     session.replay_recorded_turns = bool(replay_recorded_turns)
     session.replay_script_json = harvested_script if replay_recorded_turns else None

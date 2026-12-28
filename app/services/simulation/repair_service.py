@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 import logging
 import re
 import secrets
@@ -33,6 +34,39 @@ DUPLICATE_FAILED_COOLDOWN_MINUTES = 10
 DEFAULT_INCIDENT_LEASE_MINUTES = 20
 VALID_INCIDENT_STATUSES = frozenset({"pending", "in_progress", "fixed", "failed", "skipped"})
 TERMINAL_INCIDENT_STATUSES = frozenset({"fixed", "failed", "skipped"})
+UPSTREAM_QUOTA_EXHAUSTED_MARKERS = (
+    "insufficient_quota",
+    "you have no credits remaining",
+    "exceeded your current quota",
+    "billing_hard_limit_reached",
+    "credit balance is too low",
+    "upstream_quota_exhausted",
+)
+
+
+def is_upstream_quota_exhausted_error(
+    exc: Exception,
+    extra_details: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when ``exc`` (or its cause chain / details) indicates hard LLM billing/credit exhaustion.
+
+    Deliberately excludes transient TPM/RPM rate-limit errors so only hard credit
+    or quota exhaustion pauses closed-loop without consuming a repair cycle.
+    """
+    candidates: List[str] = []
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        candidates.append(str(cur or "").lower())
+        cur = cur.__cause__ or cur.__context__
+    if extra_details:
+        try:
+            candidates.append(json.dumps(extra_details, default=str).lower())
+        except Exception:
+            candidates.append(str(extra_details).lower())
+    blob = "\n".join(candidates)
+    return any(marker in blob for marker in UPSTREAM_QUOTA_EXHAUSTED_MARKERS)
 
 _RE_ISO_TS = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 _RE_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
@@ -272,6 +306,27 @@ def handle_closed_loop_tick_error(
     stop_reason = enforce_closed_loop_limits(db, session, now_wall=ref, commit=False)
     if stop_reason is not None:
         record_error_fn(db, session, stage_name=stage_name, exc=exc, actor_id=actor_id)
+        db.commit()
+        return None
+
+    # 1b. Hard upstream billing/quota exhaustion pauses closed-loop cleanly without
+    #     consuming a repair cycle or opening a Codex repair incident.
+    if is_upstream_quota_exhausted_error(exc, extra_details=extra_details):
+        record_error_fn(db, session, stage_name=stage_name, exc=exc, actor_id=actor_id)
+        session.status = "paused"
+        session.autonomous_closed_loop = False
+        session.closed_loop_stop_reason = "upstream_quota_exhausted"
+        record_simulation_event(
+            db,
+            session,
+            level="warn",
+            category="clock",
+            summary=(
+                "Autonomous closed-loop paused: upstream LLM quota exhausted "
+                "(no repair cycle consumed)"
+            ),
+            details={"reason": "upstream_quota_exhausted", "stage": stage_name},
+        )
         db.commit()
         return None
 

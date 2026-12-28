@@ -382,6 +382,7 @@ def reset_sandbox_tenant(
             replay_recorded_turns=False,
             replay_script_json=None,
             last_checkpoint_virtual_at=None,
+            simulate_provider_actions=True,
         )
         db.add(session)
     else:

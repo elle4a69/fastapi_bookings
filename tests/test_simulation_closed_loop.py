@@ -971,3 +971,97 @@ def test_ai_orchestration_failed_incident_includes_sanitized_tools_and_stable_fi
     assert details["executed_tools"][0]["error_code"] == "invalid_start_time"
     assert "customer_phone" not in details["executed_tools"][0]
     assert "+61491570333" not in str(details)
+
+
+def test_upstream_quota_exhausted_pauses_closed_loop_without_incident_or_cycle_burn(db_session):
+    from app.models import SmsAccount, SmsConversation, SmsConversationEvent
+    from app.services.simulation.lifecycle_runner import _record_error
+    from app.services.simulation.repair_service import (
+        handle_closed_loop_tick_error,
+        is_upstream_quota_exhausted_error,
+    )
+
+    assert is_upstream_quota_exhausted_error(RuntimeError("You have no credits remaining")) is True
+    assert is_upstream_quota_exhausted_error(RuntimeError("Error code: 429 - insufficient_quota")) is True
+    assert is_upstream_quota_exhausted_error(RuntimeError("billing_hard_limit_reached")) is True
+    assert is_upstream_quota_exhausted_error(RuntimeError("Rate limit reached for TPM")) is False
+
+    _, sandbox, session = _make_sandbox(db_session, "quota_pause")
+    session.status = "running"
+    session.autonomous_closed_loop = True
+    session.closed_loop_max_minutes = 60
+    session.closed_loop_max_cycles = 5
+    session.closed_loop_cycles_used = 0
+    session.closed_loop_started_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    inc = handle_closed_loop_tick_error(
+        db_session,
+        session,
+        stage_name="spawn_actor",
+        exc=RuntimeError("Error code: 429 - You have no credits remaining"),
+        record_error_fn=_record_error,
+    )
+    assert inc is None
+    db_session.refresh(session)
+    assert session.status == "paused"
+    assert session.autonomous_closed_loop is False
+    assert session.closed_loop_stop_reason == "upstream_quota_exhausted"
+    assert session.closed_loop_cycles_used == 0
+    assert (
+        db_session.query(SimulationRepairIncident)
+        .filter_by(tenant_id=sandbox.id)
+        .count()
+        == 0
+    )
+
+    # Also verify sms_ai_jobs ai_orchestration_failed(upstream_quota_exhausted) pauses cleanly
+    session.status = "running"
+    session.autonomous_closed_loop = True
+    session.closed_loop_stop_reason = None
+    db_session.commit()
+
+    account = db_session.query(SmsAccount).filter_by(tenant_id=sandbox.id).first()
+    conv = SmsConversation(
+        tenant_id=sandbox.id,
+        provider_id=account.provider_id,
+        sms_account_id=account.id,
+        customer_address="+61491570334",
+        state="needs-review",
+    )
+    db_session.add(conv)
+    db_session.commit()
+
+    def _emit_quota_fail(*args, **kwargs):
+        db_session.add(
+            SmsConversationEvent(
+                tenant_id=sandbox.id,
+                conversation_id=conv.id,
+                type="ai_orchestration_failed",
+                meta={"reason": "upstream_quota_exhausted"},
+            )
+        )
+        db_session.commit()
+
+    with (
+        patch("app.services.simulation.lifecycle_runner._spawn_actor_if_due", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_ai_jobs", side_effect=_emit_quota_fail),
+        patch("app.services.simulation.lifecycle_runner.process_pending_sms_outbound_jobs", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_due_booking_reminders", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_arrival_lifecycle_tick", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_repeated_arrival_alerts", return_value=None),
+        patch("app.services.simulation.lifecycle_runner.process_appointment_workflow_tick", return_value=None),
+    ):
+        asyncio.run(run_single_simulation_tick(db_session, session))
+
+    db_session.refresh(session)
+    assert session.status == "paused"
+    assert session.autonomous_closed_loop is False
+    assert session.closed_loop_stop_reason == "upstream_quota_exhausted"
+    assert session.closed_loop_cycles_used == 0
+    assert (
+        db_session.query(SimulationRepairIncident)
+        .filter_by(tenant_id=sandbox.id)
+        .count()
+        == 0
+    )

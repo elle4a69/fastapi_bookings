@@ -1034,3 +1034,200 @@ def test_simulation_service_diversity_mixes_all_active_services_and_persists_acr
     assert single_pick["addon"] is None
 
     assert _select_target_service_assignment([], seed_value=1, run_epoch=1, actor_index=0) is None
+
+
+def test_phase_a_early_profile_inbound_sms_checkin_and_provider_autopilot(
+    db_session, monkeypatch
+):
+    from app.models.simulation import DEFAULT_BEHAVIOR_WEIGHTS
+    from app.services.simulation.lifecycle_runner import (
+        _detect_new_booking_for_actor,
+        _perform_actor_arrival_checkin,
+        _run_simulated_provider_actions,
+    )
+
+    assert DEFAULT_BEHAVIOR_WEIGHTS["early"] == 15
+
+    source = _seed_source_tenant(db_session)
+    sandbox = clone_tenant_to_sandbox(
+        db_session,
+        source_subdomain=source.subdomain,
+        target_subdomain="tori-sim-phase-a",
+        target_name="Tori Phase A Sandbox",
+    )
+    sim_session = (
+        db_session.query(SimulationSession)
+        .filter(SimulationSession.tenant_id == sandbox.id)
+        .first()
+    )
+    sim_account = (
+        db_session.query(SmsAccount)
+        .filter(SmsAccount.tenant_id == sandbox.id, SmsAccount.transport_type == "simulator")
+        .first()
+    )
+    provider = db_session.query(Provider).filter(Provider.tenant_id == sandbox.id).first()
+    service = db_session.query(Service).filter(Service.tenant_id == sandbox.id).first()
+    assert sim_session is not None and sim_account is not None
+    assert sim_session.simulate_provider_actions is True
+
+    # Non-sandbox guard on _run_simulated_provider_actions
+    fake_live_session = SimulationSession(
+        tenant_id=source.id,
+        status="paused",
+        virtual_now=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
+    )
+    with pytest.raises(PermissionError):
+        _run_simulated_provider_actions(
+            db_session, fake_live_session, datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+        )
+
+    base_start = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    c1 = Client(tenant_id=sandbox.id, name="Early Guest", phone="+61491570401", email="e1@example.com")
+    c2 = Client(tenant_id=sandbox.id, name="Second Guest", phone="+61491570402", email="e2@example.com")
+    db_session.add_all([c1, c2])
+    db_session.flush()
+
+    conv1 = SmsConversation(
+        tenant_id=sandbox.id,
+        provider_id=provider.id,
+        sms_account_id=sim_account.id,
+        client_id=c1.id,
+        customer_address="+61491570401",
+        state="auto-reply",
+    )
+    conv2 = SmsConversation(
+        tenant_id=sandbox.id,
+        provider_id=provider.id,
+        sms_account_id=sim_account.id,
+        client_id=c2.id,
+        customer_address="+61491570402",
+        state="auto-reply",
+    )
+    db_session.add_all([conv1, conv2])
+    db_session.flush()
+
+    b1 = Booking(
+        tenant_id=sandbox.id,
+        client_id=c1.id,
+        provider_id=provider.id,
+        service_id=service.id,
+        start_time=base_start,
+        end_time=base_start + timedelta(minutes=60),
+        status=BookingStatus.CONFIRMED,
+    )
+    b2 = Booking(
+        tenant_id=sandbox.id,
+        client_id=c2.id,
+        provider_id=provider.id,
+        service_id=service.id,
+        start_time=base_start + timedelta(minutes=15),
+        end_time=base_start + timedelta(minutes=75),
+        status=BookingStatus.CONFIRMED,
+    )
+    db_session.add_all([b1, b2])
+    db_session.flush()
+
+    actor1 = SimulationActor(
+        tenant_id=sandbox.id,
+        session_id=sim_session.id,
+        persona_key="happy-harry",
+        display_name="Early Guest",
+        phone="+61491570401",
+        behavior_profile="early",
+        stage="inquiring",
+        conversation_id=conv1.id,
+    )
+    db_session.add(actor1)
+    db_session.commit()
+
+    # 1. early profile schedules next_action_at 10-20m before booking.start_time
+    _detect_new_booking_for_actor(db_session, sim_session, actor1, base_start - timedelta(hours=1))
+    db_session.refresh(actor1)
+    assert actor1.booking_id == b1.id
+    assert actor1.next_action_at is not None
+    early_delta_min = (base_start - actor1.next_action_at.replace(tzinfo=timezone.utc)).total_seconds() / 60.0
+    assert 10.0 <= early_delta_min <= 20.0
+
+    # 2. _perform_actor_arrival_checkin routes through real inbound SMS webhook
+    monkeypatch.setattr(
+        "app.services.sms.arrival_decision.try_arrival_decision_guard",
+        lambda *args, **kwargs: True,
+    )
+    checkin_time = base_start - timedelta(minutes=12)
+    with virtual_clock_context(checkin_time, sandbox.id):
+        asyncio.run(
+            _perform_actor_arrival_checkin(
+                db_session, sim_session, sim_account, actor1, checkin_time
+            )
+        )
+    db_session.refresh(actor1)
+    assert actor1.stage == "arrived"
+    assert actor1.arrival_session_id is not None
+
+    arr1 = db_session.get(SmsArrivalSession, actor1.arrival_session_id)
+    assert arr1 is not None and arr1.arrived_at is not None
+
+    inbound_sms = (
+        db_session.query(SmsMessage)
+        .filter(
+            SmsMessage.conversation_id == arr1.conversation_id,
+            SmsMessage.direction == "inbound",
+        )
+        .all()
+    )
+    assert len(inbound_sms) == 1
+
+    # 3. Provider Auto-Pilot Transition 1: Acknowledge after +1m
+    _run_simulated_provider_actions(db_session, sim_session, checkin_time + timedelta(minutes=2))
+    db_session.refresh(arr1)
+    assert arr1.acknowledged_at is not None
+    assert arr1.room_details_sent_at is None
+
+    # 4. Provider Auto-Pilot Transition 3: Room details (slot 3) once >= start - 5m and >= ack + 2m
+    room_time = base_start - timedelta(minutes=4)
+    _run_simulated_provider_actions(db_session, sim_session, room_time)
+    db_session.refresh(arr1)
+    assert arr1.room_details_sent_at is not None
+
+    # 5. Guest 2 arrives while Guest 1 is in-room -> ack -> slot 0 delay update
+    actor2 = SimulationActor(
+        tenant_id=sandbox.id,
+        session_id=sim_session.id,
+        persona_key="happy-harry",
+        display_name="Second Guest",
+        phone="+61491570402",
+        behavior_profile="on_time",
+        stage="booking_confirmed",
+        conversation_id=conv2.id,
+        booking_id=b2.id,
+    )
+    db_session.add(actor2)
+    db_session.commit()
+
+    g2_checkin = base_start + timedelta(minutes=14)
+    with virtual_clock_context(g2_checkin, sandbox.id):
+        asyncio.run(
+            _perform_actor_arrival_checkin(
+                db_session, sim_session, sim_account, actor2, g2_checkin
+            )
+        )
+    db_session.refresh(actor2)
+    arr2 = db_session.get(SmsArrivalSession, actor2.arrival_session_id)
+    assert arr2 is not None
+
+    # Transition 1 for Guest 2: Acknowledge
+    _run_simulated_provider_actions(db_session, sim_session, g2_checkin + timedelta(minutes=2))
+    db_session.refresh(arr2)
+    assert arr2.acknowledged_at is not None
+
+    # Transition 2 for Guest 2: Room occupied -> slot 0 delay update (no room_details yet)
+    _run_simulated_provider_actions(db_session, sim_session, g2_checkin + timedelta(minutes=4))
+    db_session.refresh(arr2)
+    assert arr2.provider_manual_reply_at is not None
+    assert arr2.room_details_sent_at is None
+
+    # 6. Transition 4 for Guest 1: Session closes at effective room end
+    _run_simulated_provider_actions(db_session, sim_session, base_start + timedelta(minutes=65))
+    db_session.refresh(arr1)
+    assert arr1.closed_at is not None
+    assert arr1.status == "closed"

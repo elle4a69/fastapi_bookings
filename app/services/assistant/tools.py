@@ -1056,6 +1056,31 @@ def signal_customer_arrival_tool(
             (context.channel_account_id is not None and
              str(context.channel_account_id) != str(conversation.sms_account_id))):
         return {"error":"The conversation could not be verified.","success":False}
+    from ...core.state_machine import BookingStatus
+    from ...models.booking import Booking
+
+    has_confirmed_booking = False
+    if conversation.client_id is not None:
+        has_confirmed_booking = (
+            db.query(Booking.id)
+            .filter(
+                Booking.tenant_id == context.tenant_id,
+                Booking.client_id == conversation.client_id,
+                Booking.provider_id == context.provider_id,
+                Booking.status == BookingStatus.CONFIRMED,
+            )
+            .first()
+            is not None
+        )
+    if not has_confirmed_booking:
+        return {
+            "success": False,
+            "status": "no_booking_yet",
+            "error": (
+                "This customer does not have a confirmed booking yet. "
+                "Do not signal arrival; continue helping them book an appointment."
+            ),
+        }
     return {'success':False,'status':'needs_review',
             'error':'Staff must select the appointment before recording arrival.'}
 

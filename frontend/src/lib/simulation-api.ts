@@ -3,6 +3,7 @@ import { apiClient } from "@/lib/api"
 export type SimulationStatus = "stopped" | "running" | "paused" | "error"
 
 export type BehaviorProfile =
+  | "early"
   | "on_time"
   | "late"
   | "very_late"
@@ -43,6 +44,7 @@ export type SimulationRepairIncidentStatus =
   | "skipped"
 
 export interface BehaviorWeights {
+  early: number
   on_time: number
   late: number
   very_late: number
@@ -52,8 +54,9 @@ export interface BehaviorWeights {
 }
 
 export const DEFAULT_BEHAVIOR_WEIGHTS: BehaviorWeights = {
-  on_time: 45,
-  late: 20,
+  early: 15,
+  on_time: 35,
+  late: 15,
   very_late: 10,
   cancel: 10,
   reschedule: 10,
@@ -80,6 +83,7 @@ export interface SimulationSession {
   run_epoch: number
   seed_value: number | null
   replay_recorded_turns: boolean
+  simulate_provider_actions?: boolean
   auto_checkpoint_interval_sim_minutes: number
   max_checkpoints: number
   last_checkpoint_virtual_at: string | null
@@ -192,6 +196,7 @@ export interface SimulationEvent {
 export interface SimulationStateResponse {
   is_sandbox: boolean
   tenant_timezone?: string | null
+  simulate_provider_actions?: boolean
   session: SimulationSession | null
   actors: SimulationActor[]
   events: SimulationEvent[]
@@ -209,6 +214,7 @@ export interface SimulationStartRequest {
   spawn_interval_sim_minutes?: number
   max_concurrent_clients?: number
   behavior_weights?: Partial<BehaviorWeights>
+  simulate_provider_actions?: boolean
 }
 
 export interface SimulationStepRequest {
@@ -221,6 +227,7 @@ export interface SimulationConfigPatchRequest {
   max_concurrent_clients?: number
   behavior_weights?: Partial<BehaviorWeights>
   replay_recorded_turns?: boolean
+  simulate_provider_actions?: boolean
   auto_checkpoint_interval_sim_minutes?: number
   max_checkpoints?: number
   autonomous_closed_loop?: boolean
@@ -365,6 +372,8 @@ export function formatClosedLoopStopReason(reason: string | null | undefined): s
       return "Repair incident failed"
     case "manual_disable":
       return "Manually disabled"
+    case "upstream_quota_exhausted":
+      return "Stopped: Upstream AI quota/credits exhausted"
     default:
       return reason
         .replace(/_/g, " ")

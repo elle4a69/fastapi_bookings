@@ -20,8 +20,9 @@ from ..db.database import Base
 
 
 DEFAULT_BEHAVIOR_WEIGHTS: dict[str, int] = {
-    "on_time": 45,
-    "late": 20,
+    "early": 15,
+    "on_time": 35,
+    "late": 15,
     "very_late": 10,
     "cancel": 10,
     "reschedule": 10,
@@ -126,6 +127,12 @@ class SimulationSession(Base):
     )
     closed_loop_stop_reason = Column(String(120), nullable=True)
     last_watcher_heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    simulate_provider_actions = Column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=sa.true(),
+    )
 
     created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)

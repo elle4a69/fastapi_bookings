@@ -998,11 +998,32 @@ def test_soak_fix3_signal_customer_arrival_blocks_in_transit_but_allows_physical
 ):
     from app.services.assistant.tools import signal_customer_arrival_tool
 
-    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    tenant, provider, service, account, _session = _make_sandbox_fixture(db_session)
+    client_row = Client(
+        tenant_id=tenant.id,
+        name="Late Arrival Client",
+        phone="+61491570104",
+        email="late-arrival@example.com",
+    )
+    db_session.add(client_row)
+    db_session.flush()
+    now_utc = datetime.now(timezone.utc)
+    db_session.add(
+        Booking(
+            tenant_id=tenant.id,
+            client_id=client_row.id,
+            provider_id=provider.id,
+            service_id=service.id,
+            start_time=now_utc + timedelta(minutes=10),
+            end_time=now_utc + timedelta(minutes=70),
+            status=BookingStatus.CONFIRMED,
+        )
+    )
     conv = SmsConversation(
         tenant_id=tenant.id,
         provider_id=provider.id,
         sms_account_id=account.id,
+        client_id=client_row.id,
         customer_address="+61491570104",
     )
     db_session.add(conv)
@@ -1249,7 +1270,27 @@ def test_polish_fix3_future_signoff_phrases_blocked_in_arrival_tunnel_and_tool(d
         is_future_signoff_non_arrival_phrase,
     )
 
-    tenant, provider, _service, account, _session = _make_sandbox_fixture(db_session)
+    tenant, provider, service, account, _session = _make_sandbox_fixture(db_session)
+    client_row = Client(
+        tenant_id=tenant.id,
+        name="Present Arrival Client",
+        phone="+61491570203",
+        email="present-arrival@example.com",
+    )
+    db_session.add(client_row)
+    db_session.flush()
+    now_utc = datetime.now(timezone.utc)
+    db_session.add(
+        Booking(
+            tenant_id=tenant.id,
+            client_id=client_row.id,
+            provider_id=provider.id,
+            service_id=service.id,
+            start_time=now_utc + timedelta(minutes=10),
+            end_time=now_utc + timedelta(minutes=70),
+            status=BookingStatus.CONFIRMED,
+        )
+    )
     conv = SmsConversation(
         tenant_id=tenant.id,
         provider_id=provider.id,
@@ -1257,7 +1298,15 @@ def test_polish_fix3_future_signoff_phrases_blocked_in_arrival_tunnel_and_tool(d
         customer_address="+61491570202",
         state="auto-reply",
     )
-    db_session.add(conv)
+    conv_booked = SmsConversation(
+        tenant_id=tenant.id,
+        provider_id=provider.id,
+        sms_account_id=account.id,
+        client_id=client_row.id,
+        customer_address="+61491570203",
+        state="auto-reply",
+    )
+    db_session.add_all([conv, conv_booked])
     db_session.commit()
 
     future_signoffs = (
@@ -1310,7 +1359,7 @@ def test_polish_fix3_future_signoff_phrases_blocked_in_arrival_tunnel_and_tool(d
             provider_id=provider.id,
             channel_type="sms",
             channel_account_id=account.id,
-            conversation_id=conv.id,
+            conversation_id=conv_booked.id,
         )
         ctx.add_turn(role="user", content=phrase, source="client")
         tool_res = signal_customer_arrival_tool(ctx, db=db_session)

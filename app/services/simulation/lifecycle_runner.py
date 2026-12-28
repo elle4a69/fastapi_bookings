@@ -45,16 +45,18 @@ from ...models import (
     SmsConversationEvent,
     SmsMessage,
     Tenant,
+    User,
 )
 from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS
 from ..booking.appointment_workflow_service import process_appointment_workflow_tick
 from ..sms.ai_orchestrator import process_pending_sms_ai_jobs
 from ..sms.arrival_service import (
-    _mark_customer_arrived_for_conversation,
+    _effective_room_end,
+    acknowledge_arrival,
+    acknowledge_booking_end_warning,
     close_arrival_session,
-    create_arrival_session_for_booking,
-    create_customer_arrival_message,
-    mark_customer_arrived,
+    create_staff_arrival_message,
+    find_in_room_arrival_session,
     process_arrival_lifecycle_tick,
     process_repeated_arrival_alerts,
 )
@@ -69,6 +71,12 @@ logger = logging.getLogger(__name__)
 TERMINAL_ACTOR_STAGES = frozenset({"completed", "cancelled", "no_show", "abandoned"})
 DEFAULT_TICK_LEASE_SECONDS = 120
 MAX_WALL_DELTA_SECONDS = 10.0
+ARRIVAL_CHECKIN_PHRASES = (
+    "Hi, I'm here!",
+    "I'm outside now",
+    "Hey, I've arrived",
+    "I'm parked outside",
+)
 
 
 class SimulationLeaseConflictError(RuntimeError):
@@ -971,7 +979,9 @@ def _detect_new_booking_for_actor(
     actor.booking_id = booking.id
     actor.stage = "booking_confirmed"
 
-    if actor.behavior_profile == "on_time":
+    if actor.behavior_profile == "early":
+        actor.next_action_at = start_utc - timedelta(minutes=random.randint(10, 20))
+    elif actor.behavior_profile == "on_time":
         actor.next_action_at = start_utc - timedelta(minutes=random.randint(0, 5))
     elif actor.behavior_profile == "late":
         actor.next_action_at = start_utc + timedelta(minutes=12)
@@ -1129,14 +1139,26 @@ async def _handle_conversational_reply(
     db.commit()
 
 
-def _perform_actor_arrival_checkin(
+async def _perform_actor_arrival_checkin(
     db: Session,
     session: SimulationSession,
+    account: SmsAccount,
     actor: SimulationActor,
     vnow: datetime,
 ) -> None:
     if actor.booking_id is None:
         return
+
+    phrase = random.choice(ARRIVAL_CHECKIN_PHRASES)
+    msg_id = f"sim-in-{session.run_epoch}-{secrets.token_hex(6)}"
+    req = _build_synthetic_webhook_request(
+        sender=actor.phone,
+        to=account.sender_address or "+61491570000",
+        message=phrase,
+        received_at=vnow,
+        message_id=msg_id,
+    )
+    await process_inbound_webhook(db, "simulator", account.public_id, req)
 
     arrival_session = (
         db.query(SmsArrivalSession)
@@ -1144,44 +1166,13 @@ def _perform_actor_arrival_checkin(
         .order_by(SmsArrivalSession.id.desc())
         .first()
     )
-
-    mutation = None
-    if arrival_session is None:
-        invitation = create_arrival_session_for_booking(
-            db,
-            tenant_id=session.tenant_id,
-            booking_id=actor.booking_id,
-            conversation_id=actor.conversation_id,
-            now=vnow,
-        )
-        arrival_session = invitation.session
-        actor.arrival_session_id = arrival_session.id
-        mutation = mark_customer_arrived(
-            db,
-            invitation.token,
-            now=vnow,
-            enforce_window=False,
-        )
-    else:
-        actor.arrival_session_id = arrival_session.id
-        mutation = _mark_customer_arrived_for_conversation(
-            db,
-            tenant_id=session.tenant_id,
-            conversation_id=arrival_session.conversation_id,
-            booking_id=actor.booking_id,
-            arrival_id=arrival_session.id,
-            now=vnow,
-            source="simulation_harness",
+    if arrival_session is None or arrival_session.arrived_at is None:
+        raise RuntimeError(
+            f"Inbound SMS arrival webhook failed to check in actor #{actor.id} "
+            f"for Booking #{actor.booking_id}."
         )
 
-    if mutation is not None and getattr(mutation, "scoped", None) is not None:
-        create_customer_arrival_message(
-            db,
-            scoped=mutation.scoped,
-            body="Hi, I'm here at the entrance!",
-            now=vnow,
-        )
-
+    actor.arrival_session_id = arrival_session.id
     actor.stage = "arrived"
     actor.next_action_at = None
     session.total_arrivals_completed = int(session.total_arrivals_completed or 0) + 1
@@ -1189,15 +1180,193 @@ def _perform_actor_arrival_checkin(
         db,
         session,
         category="arrival",
-        summary=f"{actor.display_name} checked in for Booking #{actor.booking_id}",
+        summary=f"{actor.display_name} checked in for Booking #{actor.booking_id} via inbound SMS",
         actor_id=actor.id,
         details={
             "booking_id": actor.booking_id,
             "arrival_session_id": actor.arrival_session_id,
+            "source": "inbound_sms_webhook",
         },
         virtual_at=vnow,
     )
     db.commit()
+
+
+def _run_simulated_provider_actions(
+    db: Session,
+    session: SimulationSession,
+    vnow: datetime,
+) -> None:
+    """Simulated Provider Auto-Pilot driving real Arrivals v2 staff actions on sandbox tenants."""
+    tenant_row = (
+        db.query(Tenant.is_sandbox)
+        .filter(Tenant.id == session.tenant_id)
+        .first()
+    )
+    if tenant_row is None or not bool(tenant_row[0]):
+        raise PermissionError(
+            f"Refusing to run Simulated Provider Auto-Pilot on non-sandbox tenant {session.tenant_id}."
+        )
+
+    open_arrivals = (
+        db.query(SmsArrivalSession, Booking)
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .filter(
+            Booking.tenant_id == session.tenant_id,
+            SmsArrivalSession.arrived_at.isnot(None),
+            SmsArrivalSession.closed_at.is_(None),
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+        )
+        .order_by(SmsArrivalSession.arrived_at.asc())
+        .all()
+    )
+    if not open_arrivals:
+        return
+
+    staff_user = (
+        db.query(User)
+        .filter(User.tenant_id == session.tenant_id, User.is_active.is_(True))
+        .order_by(User.id.asc())
+        .first()
+    )
+    if staff_user is None:
+        raise RuntimeError(
+            f"No active staff User found for sandbox tenant {session.tenant_id} "
+            "to drive Simulated Provider Auto-Pilot."
+        )
+    actor_user_id = staff_user.id
+
+    for sess, booking in open_arrivals:
+        # Transition 1 — Acknowledge (arrived -> acknowledged)
+        if (
+            sess.acknowledged_at is None
+            and sess.room_details_sent_at is None
+            and vnow >= _as_utc(sess.arrived_at) + timedelta(minutes=1)
+        ):
+            acknowledge_arrival(
+                db,
+                tenant_id=session.tenant_id,
+                arrival_id=sess.id,
+                actor_user_id=actor_user_id,
+                now=vnow,
+            )
+            record_simulation_event(
+                db,
+                session,
+                category="arrival",
+                summary=f"Auto-Pilot acknowledged arrival #{sess.id} (Booking #{booking.id})",
+                details={
+                    "arrival_session_id": sess.id,
+                    "booking_id": booking.id,
+                    "action": "acknowledge_arrival",
+                },
+                virtual_at=vnow,
+            )
+            db.commit()
+            continue
+
+        # Transitions 2 & 3 — Room Occupied delay update OR Room Free send room details
+        if sess.acknowledged_at is not None and sess.room_details_sent_at is None:
+            in_room = find_in_room_arrival_session(
+                db,
+                tenant_id=session.tenant_id,
+                provider_id=booking.provider_id,
+                exclude_session_id=sess.id,
+                now=vnow,
+            )
+            if in_room is not None:
+                if (
+                    sess.provider_manual_reply_at is None
+                    and vnow >= _as_utc(sess.acknowledged_at) + timedelta(minutes=1)
+                ):
+                    create_staff_arrival_message(
+                        db,
+                        tenant_id=session.tenant_id,
+                        arrival_id=sess.id,
+                        actor_user_id=actor_user_id,
+                        quick_reply_slot=0,
+                        now=vnow,
+                    )
+                    record_simulation_event(
+                        db,
+                        session,
+                        category="arrival",
+                        summary=(
+                            f"Auto-Pilot sent delay update (slot 0) for arrival #{sess.id} "
+                            "(room occupied)"
+                        ),
+                        details={
+                            "arrival_session_id": sess.id,
+                            "booking_id": booking.id,
+                            "action": "delay_update",
+                            "quick_reply_slot": 0,
+                        },
+                        virtual_at=vnow,
+                    )
+                    db.commit()
+                continue
+
+            if (
+                vnow >= _as_utc(sess.acknowledged_at) + timedelta(minutes=2)
+                and vnow >= _as_utc(booking.start_time) - timedelta(minutes=5)
+            ):
+                create_staff_arrival_message(
+                    db,
+                    tenant_id=session.tenant_id,
+                    arrival_id=sess.id,
+                    actor_user_id=actor_user_id,
+                    quick_reply_slot=3,
+                    is_room_details=True,
+                    now=vnow,
+                )
+                record_simulation_event(
+                    db,
+                    session,
+                    category="arrival",
+                    summary=f"Auto-Pilot sent room details (slot 3) for arrival #{sess.id}",
+                    details={
+                        "arrival_session_id": sess.id,
+                        "booking_id": booking.id,
+                        "action": "send_room_details",
+                        "quick_reply_slot": 3,
+                    },
+                    virtual_at=vnow,
+                )
+                db.commit()
+                continue
+
+        # Transition 4 — Booking-End Warning Ack & Session Close
+        if sess.booking_end_alarm_active and sess.booking_end_alarm_acked_at is None:
+            acknowledge_booking_end_warning(
+                db,
+                tenant_id=session.tenant_id,
+                arrival_id=sess.id,
+                actor_user_id=actor_user_id,
+                now=vnow,
+            )
+            db.commit()
+
+        if sess.room_details_sent_at is not None and vnow >= _effective_room_end(db, sess, booking):
+            close_arrival_session(
+                db,
+                tenant_id=session.tenant_id,
+                arrival_id=sess.id,
+                actor_user_id=actor_user_id,
+                now=vnow,
+            )
+            record_simulation_event(
+                db,
+                session,
+                category="arrival",
+                summary=f"Auto-Pilot closed arrival #{sess.id} (Booking #{booking.id} finished)",
+                details={
+                    "arrival_session_id": sess.id,
+                    "booking_id": booking.id,
+                    "action": "close_arrival_session",
+                },
+                virtual_at=vnow,
+            )
+            db.commit()
 
 
 def _perform_actor_cancellation(
@@ -1311,8 +1480,8 @@ async def _progress_actors(
                     )
 
                 if actor.next_action_at is not None and vnow >= _as_utc(actor.next_action_at):
-                    if actor.behavior_profile in {"on_time", "late"}:
-                        _perform_actor_arrival_checkin(db, session, actor, vnow)
+                    if actor.behavior_profile in {"early", "on_time", "late"}:
+                        await _perform_actor_arrival_checkin(db, session, account, actor, vnow)
                     elif actor.behavior_profile == "very_late":
                         actor.stage = "no_show"
                         actor.next_action_at = None
@@ -1329,7 +1498,7 @@ async def _progress_actors(
                     elif actor.behavior_profile == "cancel":
                         _perform_actor_cancellation(db, session, actor, vnow)
                     elif actor.behavior_profile == "reschedule" and (actor.metadata_json or {}).get("rescheduled"):
-                        _perform_actor_arrival_checkin(db, session, actor, vnow)
+                        await _perform_actor_arrival_checkin(db, session, account, actor, vnow)
                     elif actor.behavior_profile == "reschedule":
                         next_turn = int(actor.turn_count or 0) + 1
                         replayed = False
@@ -1442,7 +1611,24 @@ async def _progress_actors(
                     .filter(Booking.id == actor.booking_id, Booking.tenant_id == session.tenant_id)
                     .first()
                 )
-                if booking is not None and vnow >= _as_utc(booking.end_time):
+                should_complete = False
+                if (
+                    bool(getattr(session, "simulate_provider_actions", True))
+                    and actor.arrival_session_id is not None
+                ):
+                    arrival_sess = (
+                        db.query(SmsArrivalSession)
+                        .filter(SmsArrivalSession.id == actor.arrival_session_id)
+                        .first()
+                    )
+                    if arrival_sess is not None and arrival_sess.closed_at is not None:
+                        should_complete = True
+                    elif booking is not None and vnow >= _as_utc(booking.end_time) + timedelta(minutes=30):
+                        should_complete = True
+                elif booking is not None and vnow >= _as_utc(booking.end_time):
+                    should_complete = True
+
+                if should_complete:
                     actor.stage = "completed"
                     record_simulation_event(
                         db,
@@ -1634,6 +1820,15 @@ async def run_single_simulation_tick(
                         extra_summary=extra_summary,
                     ):
                         return
+
+        # 2b. Simulated Provider Auto-Pilot (sandbox-only, toggleable)
+        if bool(getattr(session, "simulate_provider_actions", True)):
+            try:
+                _run_simulated_provider_actions(db, session, vnow)
+                db.commit()
+            except Exception as exc:
+                if _handle_tick_stage_error(db, session, stage_name="provider_autopilot", exc=exc):
+                    return
 
         # 3. Synthetic client reactions & lifecycle progression
         aborted_for_incident = await _progress_actors(db, session, account, vnow)
