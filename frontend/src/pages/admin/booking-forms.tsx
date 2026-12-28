@@ -346,18 +346,29 @@ export default function BookingForms() {
     }
   };
 
-  const getEmbedQueryParams = () => {
+  const isEditorialForm = (form?: BookingForm | null) =>
+    Boolean(
+      form?.settings?.layout_mode === "editorial_steps" ||
+        form?.settings?.layout === "editorial_steps"
+    );
+
+  const getEmbedQueryParams = (form: BookingForm | null = selectedForm, includeEmbedSelections = true) => {
     const params = new URLSearchParams();
-    if (locationsEnabled && embedLocId !== "none") params.set("location_id", embedLocId);
-    if (multipleProvidersEnabled && embedProvId !== "none") params.set("provider_id", embedProvId);
-    if (embedSvcId !== "none") params.set("service_id", embedSvcId);
+    if (isEditorialForm(form)) {
+      params.set("layout", "editorial_steps");
+    }
+    if (includeEmbedSelections) {
+      if (locationsEnabled && embedLocId !== "none") params.set("location_id", embedLocId);
+      if (multipleProvidersEnabled && embedProvId !== "none") params.set("provider_id", embedProvId);
+      if (embedSvcId !== "none") params.set("service_id", embedSvcId);
+    }
     const q = params.toString();
     return q ? `?${q}` : "";
   };
 
-  const getEmbedSnippet = (slug: string) => {
+  const getEmbedSnippet = (slug: string, form: BookingForm | null = selectedForm) => {
     const host = window.location.origin;
-    const q = getEmbedQueryParams();
+    const q = getEmbedQueryParams(form, true);
     if (embedTab === "modal") {
       return `<!-- FastAPI Bookings Modal Trigger -->
 <button onclick="window.FastAPIBookings.open('${slug}', { query: '${q.replace("?", "")}' })" style="padding: 12px 24px; background: #0f172a; color: #fff; border-radius: 8px; font-weight: 600; cursor: pointer; border: none;">
@@ -368,22 +379,22 @@ export default function BookingForms() {
     return `<iframe src="${host}/book/${slug}${q}" width="100%" height="720px" frameborder="0" style="border: none; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08);" allow="payment"></iframe>`;
   };
 
-  const getDirectUrl = (slug: string) => {
+  const getDirectUrl = (slug: string, form: BookingForm | null = selectedForm, includeEmbedSelections = true) => {
     const host = window.location.origin;
-    const q = getEmbedQueryParams();
+    const q = getEmbedQueryParams(form, includeEmbedSelections);
     return `${host}/book/${slug}${q}`;
   };
 
-  const handleCopyLink = (slug: string) => {
-    const url = getDirectUrl(slug);
+  const handleCopyLink = (slug: string, form: BookingForm | null = selectedForm, includeEmbedSelections = true) => {
+    const url = getDirectUrl(slug, form, includeEmbedSelections);
     navigator.clipboard.writeText(url);
     setCopiedSlug(slug);
     toast.success("Direct booking link copied to clipboard!");
     setTimeout(() => setCopiedSlug(null), 2000);
   };
 
-  const handleCopyEmbed = (slug: string) => {
-    navigator.clipboard.writeText(getEmbedSnippet(slug));
+  const handleCopyEmbed = (slug: string, form: BookingForm | null = selectedForm) => {
+    navigator.clipboard.writeText(getEmbedSnippet(slug, form));
     setCopiedEmbed(true);
     toast.success("Embed snippet copied to clipboard!");
     setTimeout(() => setCopiedEmbed(false), 2000);
@@ -647,7 +658,7 @@ export default function BookingForms() {
                             : "text-muted-foreground"
                         }`}
                       >
-                        {isEditorialSteps ? "Editorial Steps" : isWizard ? "Multi-Step" : "Single Page"}
+                        {isEditorialSteps ? "Editorial Tiles" : isWizard ? "Multi-Step" : "Single Page"}
                       </Badge>
                     </div>
 
@@ -712,7 +723,7 @@ export default function BookingForms() {
                         variant="ghost"
                         size="icon"
                         className="h-6 w-6 text-muted-foreground hover:text-foreground"
-                        onClick={() => handleCopyLink(form.slug)}
+                        onClick={() => handleCopyLink(form.slug, form, false)}
                         title="Copy direct link"
                       >
                         {copiedSlug === form.slug ? (
@@ -722,7 +733,7 @@ export default function BookingForms() {
                         )}
                       </Button>
                       <a
-                        href={`/book/${form.slug}`}
+                        href={`/book/${form.slug}${isEditorialSteps ? "?layout=editorial_steps" : ""}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-muted-foreground hover:text-primary p-1"
@@ -834,7 +845,7 @@ export default function BookingForms() {
                       <div className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
                         <span>/book/{form.slug}</span>
                         <button
-                          onClick={() => handleCopyLink(form.slug)}
+                          onClick={() => handleCopyLink(form.slug, form, false)}
                           className="p-1 hover:text-foreground text-muted-foreground rounded"
                           title="Copy link"
                         >
@@ -960,9 +971,17 @@ export default function BookingForms() {
                       : "border-border hover:bg-muted/40"
                   }`}
                 >
-                  <p className="text-xs font-bold text-foreground">Editorial Multi-Step</p>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <p className="text-xs font-bold text-foreground">Editorial Tiles</p>
+                    <Badge
+                      variant="secondary"
+                      className="text-[9px] px-1.5 py-0 bg-[#7a0b2e]/20 text-[#d2143a] border border-[#d2143a]/30 font-semibold"
+                    >
+                      Tiles
+                    </Badge>
+                  </div>
                   <p className="text-[10px] text-muted-foreground mt-1">
-                    Dark slate &amp; crimson step flow with calendar and SMS verification.
+                    2-column dark individual service tiles, calendar &amp; slot grid (Assistant UI style)
                   </p>
                 </button>
 

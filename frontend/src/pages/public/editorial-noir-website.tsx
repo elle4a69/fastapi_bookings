@@ -87,6 +87,7 @@ export function buildBookingEmbedUrl(
 ): string {
   const params = new URLSearchParams();
   params.set("embed", "true");
+  params.set("layout", "editorial_steps");
   if (tenantSubdomain) {
     params.set("tenant", tenantSubdomain);
   }

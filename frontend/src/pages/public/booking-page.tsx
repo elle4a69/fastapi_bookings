@@ -1069,9 +1069,20 @@ export default function PublicBookingPage() {
     }
   };
 
+  const isIframe =
+    typeof window !== "undefined" &&
+    (window.parent !== window ||
+      searchParams.get("embed") === "true" ||
+      searchParams.get("inline") === "true");
+  const requestedLayout = searchParams.get("layout");
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+      <div
+        className={`${
+          isIframe ? "bg-transparent py-12" : "min-h-screen bg-slate-50 dark:bg-slate-950"
+        } flex items-center justify-center p-4`}
+      >
         <div className="text-center space-y-3">
           <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-primary mx-auto"></div>
           <p className="text-sm text-muted-foreground font-medium">Loading form...</p>
@@ -1094,9 +1105,8 @@ export default function PublicBookingPage() {
     );
   }
 
-  const isIframe = typeof window !== "undefined" && (window.parent !== window || searchParams.get("embed") === "true" || searchParams.get("inline") === "true");
-
   if (
+    requestedLayout === "editorial_steps" ||
     formData?.settings?.layout_mode === "editorial_steps" ||
     formData?.settings?.layout === "editorial_steps"
   ) {

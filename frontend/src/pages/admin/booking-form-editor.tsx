@@ -182,6 +182,7 @@ export default function BookingFormEditorPage() {
   const [viewportMode, setViewportMode] = useState<"desktop" | "tablet" | "mobile">("desktop");
   const [previewKind, setPreviewKind] = useState<"interactive" | "iframe">("interactive");
   const [previewStepIndex, setPreviewStepIndex] = useState<number>(0);
+  const [editorialPreviewTab, setEditorialPreviewTab] = useState<"service" | "time" | "client">("service");
 
   // Entities for setup relational dropdowns
   const [locations, setLocations] = useState<any[]>([]);
@@ -536,12 +537,13 @@ export default function BookingFormEditorPage() {
 
   const queryParamsString = useMemo(() => {
     const params = new URLSearchParams();
+    if (layoutMode === "editorial_steps") params.set("layout", "editorial_steps");
     if (locationsEnabled && presetLocationId !== "none") params.set("location_id", presetLocationId);
     if (multipleProvidersEnabled && presetProviderId !== "none") params.set("provider_id", presetProviderId);
     if (presetServiceId !== "none") params.set("service_id", presetServiceId);
     const q = params.toString();
     return q ? `?${q}` : "";
-  }, [locationsEnabled, presetLocationId, multipleProvidersEnabled, presetProviderId, presetServiceId]);
+  }, [layoutMode, locationsEnabled, presetLocationId, multipleProvidersEnabled, presetProviderId, presetServiceId]);
 
   const activeStepsForCustomer = useMemo(() => {
     return allowedModules.filter((m) => {
@@ -749,9 +751,9 @@ export default function BookingFormEditorPage() {
                           : "border-border hover:bg-muted/30"
                       }`}
                     >
-                      <p className="text-xs font-bold text-foreground">Editorial Multi-Step</p>
+                      <p className="text-xs font-bold text-foreground">Editorial Tiles</p>
                       <p className="text-[10px] text-muted-foreground mt-0.5">
-                        Dark slate &amp; crimson step flow with live calendar &amp; OTP.
+                        Dark 2-column individual service tiles + calendar &amp; 15-min slot grid
                       </p>
                     </button>
 
@@ -1330,14 +1332,142 @@ export default function BookingFormEditorPage() {
               )}
 
               {/* CANVAS BODY */}
-              <div className="flex-1 flex flex-col bg-background p-4 sm:p-6 overflow-y-auto">
+              <div
+                className={`flex-1 flex flex-col p-4 sm:p-6 overflow-y-auto ${
+                  layoutMode === "editorial_steps" ? "bg-[#08080c]" : "bg-background"
+                }`}
+              >
                 {previewKind === "iframe" ? (
                   <iframe
                     key={`${formSlug}-${presetLocationId}-${presetProviderId}-${presetServiceId}-${layoutMode}-${accentTheme}`}
                     src={`/book/${formSlug}${queryParamsString}`}
-                    className="w-full flex-1 min-h-[580px] border-0"
+                    className="w-full flex-1 min-h-[580px] border-0 bg-transparent"
                     title="Live Booking Engine Widget Preview"
                   />
+                ) : layoutMode === "editorial_steps" ? (
+                  /* ── EDITORIAL TILES DARK CRIMSON BLUEPRINT PREVIEW ──── */
+                  <div className="flex-1 flex flex-col space-y-5 text-slate-100">
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#ff496c]">
+                        Editorial Tiles
+                      </span>
+                      <h2 className="text-xl font-bold text-white">{formName}</h2>
+                      {formDescription && (
+                        <p className="text-xs text-slate-400">{formDescription}</p>
+                      )}
+                    </div>
+
+                    {/* Equal-width Service | Time | Client tab bar with crimson active underline */}
+                    <div className="grid grid-cols-3 border-b border-white/10">
+                      {(
+                        [
+                          { id: "service", label: "Service" },
+                          { id: "time", label: "Time" },
+                          { id: "client", label: "Client" },
+                        ] as const
+                      ).map((tab) => {
+                        const isActive = editorialPreviewTab === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setEditorialPreviewTab(tab.id)}
+                            className={`py-2.5 text-xs font-semibold text-center border-b-2 transition-colors ${
+                              isActive
+                                ? "border-[#d2143a] text-white"
+                                : "border-transparent text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {editorialPreviewTab === "service" && (
+                      setupAvailableServices.length > 0 ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {setupAvailableServices.map((svc: any) => (
+                            <div
+                              key={svc.id}
+                              className="rounded-xl border border-[#d2143a] bg-slate-950/90 p-4 flex flex-col justify-between gap-3 shadow-[0_0_24px_rgba(210,20,58,0.12)]"
+                            >
+                              <div className="space-y-1.5">
+                                <h3 className="text-sm font-bold text-[#ff496c] leading-snug">
+                                  {svc.name}
+                                </h3>
+                                {svc.description && (
+                                  <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                                    {svc.description}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between pt-2.5 border-t border-white/10">
+                                <div className="flex items-center gap-2 text-xs text-slate-300">
+                                  <span className="inline-flex items-center gap-1">
+                                    <Clock className="w-3 h-3 text-slate-400" />
+                                    {svc.duration} min
+                                  </span>
+                                  {svc.price != null && svc.price !== "" && (
+                                    <span className="font-semibold text-white">
+                                      ${Number(svc.price).toFixed(0)}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="inline-flex items-center px-3 py-1 rounded-full bg-[#7a0b2e] text-white text-[11px] font-semibold">
+                                  Select
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="rounded-xl border border-dashed border-white/15 bg-slate-950/70 p-8 text-center space-y-1.5">
+                          <p className="text-sm font-semibold text-white">No catalog services yet</p>
+                          <p className="text-xs text-slate-400">
+                            Add services in Catalog &gt; Services to preview your live Editorial Tiles here.
+                          </p>
+                        </div>
+                      )
+                    )}
+
+                    {editorialPreviewTab === "time" && (
+                      <div className="rounded-xl border border-white/10 bg-slate-950/90 p-5 space-y-2 text-center">
+                        <Calendar className="w-6 h-6 text-[#d2143a] mx-auto" />
+                        <h3 className="text-sm font-bold text-white">Live Calendar &amp; 15-Min Slot Grid</h3>
+                        <p className="text-xs text-slate-400 max-w-sm mx-auto">
+                          Switch to <span className="text-slate-200 font-semibold">Live Widget iFrame</span> above to interact with real-time availability slots for your catalog services.
+                        </p>
+                      </div>
+                    )}
+
+                    {editorialPreviewTab === "client" && (
+                      <div className="rounded-xl border border-white/10 bg-slate-950/90 p-5 space-y-3">
+                        <h3 className="text-sm font-bold text-white">Client Details &amp; SMS Verification</h3>
+                        <div className="space-y-2">
+                          <Input
+                            placeholder="Full Name *"
+                            className="h-8 text-xs bg-[#08080c] border-white/15 text-slate-200"
+                            disabled
+                          />
+                          {showEmailField && (
+                            <Input
+                              placeholder={`Email Address ${primaryIdentifier === "email" || primaryIdentifier === "both" ? "*" : "(Optional)"}`}
+                              className="h-8 text-xs bg-[#08080c] border-white/15 text-slate-200"
+                              disabled
+                            />
+                          )}
+                          {showPhoneField && (
+                            <Input
+                              placeholder={`Mobile Number ${primaryIdentifier === "phone" || primaryIdentifier === "both" ? "*" : "(Optional)"}`}
+                              className="h-8 text-xs bg-[#08080c] border-white/15 text-slate-200"
+                              disabled
+                            />
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   /* ── BLUEPRINT DYNAMIC INTERACTIVE PREVIEW ──────────── */
                   <div className="space-y-6 flex-1 flex flex-col justify-between">
@@ -1345,9 +1475,7 @@ export default function BookingFormEditorPage() {
                       {/* Form Header in Preview */}
                       <div className="border-b pb-4 space-y-1">
                         <span className="text-[10px] font-bold uppercase tracking-wider text-primary">
-                          {layoutMode === "editorial_steps"
-                            ? "Editorial Multi-Step Flow"
-                            : layoutMode === "wizard"
+                          {layoutMode === "wizard"
                             ? "Multi-Step Booking Flow"
                             : "Single Page Booking Flow"}
                         </span>
