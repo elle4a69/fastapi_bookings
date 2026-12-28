@@ -19,7 +19,8 @@ import {
   Loader2
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { apiClient, getActiveTenantFromHost, getAdminAccessToken } from "@/lib/api";
+import EditorialStepsBooking from "./editorial-steps-booking";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -186,12 +187,19 @@ export default function PublicBookingPage() {
   const formSlug = getExtractedSlug();
 
   const [loading, setLoading] = useState(true);
+  const [formLoadError, setFormLoadError] = useState<string | null>(null);
   const [formData, setFormData] = useState<any>(null);
+  const [tenantName, setTenantName] = useState<string>("");
+  const [tenantTimezone, setTenantTimezone] = useState<string>("UTC");
+  const [tenantLogoUrl, setTenantLogoUrl] = useState<string | null>(null);
   const [allServices, setAllServices] = useState<ServiceItem[]>([]);
   const [allProviders, setAllProviders] = useState<ProviderItem[]>([]);
   const [allLocations, setAllLocations] = useState<LocationItem[]>([]);
   const [allAddons, setAllAddons] = useState<AddonItem[]>([]);
   const [allProducts, setAllProducts] = useState<ProductItem[]>([]);
+
+  const resolvedTenant = getActiveTenantFromHost() || searchParams.get("tenant");
+  const publicTenantOptions = resolvedTenant ? { headers: { "X-Tenant": resolvedTenant } } : undefined;
 
   // Current Active Tab Index in wizard
   const [activeTabIndex, setActiveTabIndex] = useState(0);
@@ -298,27 +306,51 @@ export default function PublicBookingPage() {
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setFormLoadError(null);
     try {
-      const [bootRes, formPublicRes, sRes, pRes, lRes, formsRes, addRes, prodRes] = await Promise.all([
-        apiClient.get<any>("/api/public/bootstrap").catch(() => null),
-        apiClient.get<any>(`/api/public/booking-forms/${formSlug}`).catch(() => null),
-        apiClient.get<any>("/api/admin/services").catch(() => []),
-        apiClient.get<any>("/api/admin/providers").catch(() => []),
-        apiClient.get<any>("/api/admin/locations").catch(() => []),
-        apiClient.get<any>("/api/admin/booking-forms").catch(() => []),
-        apiClient.get<any>("/api/admin/add-ons").catch(() => []),
-        apiClient.get<any>("/api/admin/products").catch(() => [])
+      const tenantOpts = resolvedTenant ? { headers: { "X-Tenant": resolvedTenant } } : undefined;
+      const hasAdminToken = Boolean(getAdminAccessToken());
+
+      let publicFormStatus: number | null = null;
+      const [bootRes, formPublicRes] = await Promise.all([
+        apiClient.get<any>("/api/public/bootstrap", tenantOpts).catch(() => null),
+        apiClient.get<any>(`/api/public/booking-forms/${encodeURIComponent(formSlug)}`, tenantOpts).catch((err: any) => {
+          publicFormStatus = err?.status ?? 500;
+          return null;
+        }),
       ]);
+
+      let sRes: any = [];
+      let pRes: any = [];
+      let lRes: any = [];
+      let formsRes: any = [];
+      let addRes: any = [];
+      let prodRes: any = [];
+
+      if (hasAdminToken) {
+        [sRes, pRes, lRes, formsRes, addRes, prodRes] = await Promise.all([
+          apiClient.get<any>("/api/admin/services").catch(() => []),
+          apiClient.get<any>("/api/admin/providers").catch(() => []),
+          apiClient.get<any>("/api/admin/locations").catch(() => []),
+          apiClient.get<any>("/api/admin/booking-forms").catch(() => []),
+          apiClient.get<any>("/api/admin/add-ons").catch(() => []),
+          apiClient.get<any>("/api/admin/products").catch(() => []),
+        ]);
+      }
 
       const bootData = bootRes?.data ?? bootRes;
       const publicFormData = formPublicRes?.data?.form ?? formPublicRes?.form ?? null;
 
+      setTenantName(bootData?.tenant?.name || bootData?.company || "");
+      setTenantTimezone(bootData?.tenant?.timezone || bootData?.timezone || "UTC");
+      setTenantLogoUrl(bootData?.tenant?.logo_url ?? null);
+
       let servicesArr = Array.isArray(sRes) ? sRes : (sRes?.data ?? []);
       let providersArr = Array.isArray(pRes) ? pRes : (pRes?.data ?? []);
       let locationsArr = Array.isArray(lRes) ? lRes : (lRes?.data ?? []);
-      let formsArr = Array.isArray(formsRes) ? formsRes : (formsRes?.data ?? []);
+      const formsArr = Array.isArray(formsRes) ? formsRes : (formsRes?.data ?? []);
       let addonsArr = Array.isArray(addRes) ? addRes : (addRes?.data ?? []);
-      let productsArr = Array.isArray(prodRes) ? prodRes : (prodRes?.data ?? []);
+      const productsArr = Array.isArray(prodRes) ? prodRes : (prodRes?.data ?? []);
 
       if (servicesArr.length === 0 && bootData?.services) {
         servicesArr = bootData.services;
@@ -329,6 +361,9 @@ export default function PublicBookingPage() {
       if (locationsArr.length === 0 && bootData?.locations) {
         locationsArr = bootData.locations;
       }
+      if (addonsArr.length === 0 && bootData?.addons) {
+        addonsArr = bootData.addons;
+      }
 
       setAllServices(servicesArr);
       setAllProviders(providersArr);
@@ -337,18 +372,24 @@ export default function PublicBookingPage() {
       setAllProducts(productsArr);
 
       const normalizeSlug = (str: string) => str.toLowerCase().replace(/[^a-z0-9]/g, "");
-      const matchingForms = formsArr.filter((f: any) => 
-        f.slug === formSlug || 
+      const matchingForms = formsArr.filter((f: any) =>
+        f.slug === formSlug ||
         normalizeSlug(f.slug) === normalizeSlug(formSlug)
       );
-      
-      const matched = publicFormData || (matchingForms.length > 0 
+
+      const matched = publicFormData || (matchingForms.length > 0
         ? matchingForms[matchingForms.length - 1]
-        : {
-            name: formSlug === 'quick-consult' ? 'Quick Consult' : 'Standard Booking Intake',
-            slug: formSlug,
-            widget_type: formSlug === 'quick-consult' ? 'modal' : 'full'
-          });
+        : null);
+
+      if (!matched) {
+        setFormData(null);
+        setFormLoadError(
+          publicFormStatus === 404
+            ? `Booking form "${formSlug}" was not found or is currently inactive.`
+            : "Unable to load this booking form. Please verify the link and try again."
+        );
+        return;
+      }
 
       setFormData(matched);
 
@@ -416,7 +457,7 @@ export default function PublicBookingPage() {
     } finally {
       setLoading(false);
     }
-  }, [formSlug, searchParams]);
+  }, [formSlug, resolvedTenant, searchParams]);
 
   useEffect(() => {
     loadData();
@@ -464,7 +505,7 @@ export default function PublicBookingPage() {
           if (selectedPostcode) params.set("client_postcode", selectedPostcode);
         }
 
-        const res = await apiClient.get<any>(`/api/public/availability?${params.toString()}`);
+        const res = await apiClient.get<any>(`/api/public/availability?${params.toString()}`, publicTenantOptions);
         if (cancelled) return;
         const slots: AvailableSlot[] = Array.isArray(res) ? res : (res?.data ?? []);
         setAvailableSlots(slots);
@@ -750,7 +791,7 @@ export default function PublicBookingPage() {
     const timer = setTimeout(async () => {
       setIsSearchingSuburbs(true);
       try {
-        const res: any = await apiClient.get(`/api/public/travel/suburbs?q=${encodeURIComponent(suburbQuery.trim())}`);
+        const res: any = await apiClient.get(`/api/public/travel/suburbs?q=${encodeURIComponent(suburbQuery.trim())}`, publicTenantOptions);
         const items = Array.isArray(res) ? res : res?.data || [];
         setSuburbResults(items);
       } catch (err) {
@@ -778,7 +819,7 @@ export default function PublicBookingPage() {
         provider_id: provId,
         suburb: suburbName,
         postcode: postcode || null,
-      });
+      }, publicTenantOptions);
       const data = res?.data || res;
       setTravelEstimate(data);
     } catch (err: any) {
@@ -800,7 +841,7 @@ export default function PublicBookingPage() {
       const res: any = await apiClient.post("/api/public/travel/quote", {
         provider_id: provId,
         service_address: addr,
-      });
+      }, publicTenantOptions);
       const data = res?.data || res;
       setTravelQuote(data);
     } catch (err: any) {
@@ -880,7 +921,7 @@ export default function PublicBookingPage() {
     setChallenge(null);
     setVerifiedBooking(null);
     try {
-      const response: any = await apiClient.post("/api/public/phone-verification/challenge", context);
+      const response: any = await apiClient.post("/api/public/phone-verification/challenge", context, publicTenantOptions);
       setChallenge({ id: response.data.challenge_id, phone: context.phone, provider: context.provider_id, service: context.service_id });
       setVerificationCode("");
       if (response.data.delivery_status === "unknown") toast.message("We could not confirm delivery. If a code arrives, enter it below.");
@@ -900,7 +941,7 @@ export default function PublicBookingPage() {
       const response: any = await apiClient.post("/api/public/phone-verification/verify", {
         phone: challenge.phone, provider_id: challenge.provider, service_id: challenge.service,
         challenge_id: challenge.id, code: verificationCode,
-      });
+      }, publicTenantOptions);
       setVerifiedBooking({ token: response.data.booking_token, clientId: response.data.client_id,
         phone: challenge.phone, provider: challenge.provider, service: challenge.service });
       setChallenge(null);
@@ -993,7 +1034,12 @@ export default function PublicBookingPage() {
         chargeable_travel_fee: serviceMode === "out_call" ? (travelQuote ? Number(travelQuote.travel_fee) : (travelEstimate ? Number(travelEstimate.travel_fee) : null)) : null,
       };
 
-      const bookingRes: any = await apiClient.post("/api/public/bookings", payload, { headers: { "X-Booking-Verification": verifiedBooking.token } });
+      const bookingRes: any = await apiClient.post("/api/public/bookings", payload, {
+        headers: {
+          "X-Booking-Verification": verifiedBooking.token,
+          ...(resolvedTenant ? { "X-Tenant": resolvedTenant } : {}),
+        },
+      });
 
       setCompletedBooking({
         id: bookingRes?.data?.id || bookingRes?.id,
@@ -1034,7 +1080,47 @@ export default function PublicBookingPage() {
     );
   }
 
+  if (formLoadError || !formData) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-xl border border-rose-500/40 bg-slate-900/90 p-6 text-center space-y-3">
+          <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" />
+          <h1 className="text-base font-bold text-white">Booking Form Unavailable</h1>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {formLoadError || "This booking form could not be found or is inactive."}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   const isIframe = typeof window !== "undefined" && (window.parent !== window || searchParams.get("embed") === "true" || searchParams.get("inline") === "true");
+
+  if (
+    formData?.settings?.layout_mode === "editorial_steps" ||
+    formData?.settings?.layout === "editorial_steps"
+  ) {
+    return (
+      <EditorialStepsBooking
+        formData={formData}
+        formSlug={formSlug}
+        services={allServices}
+        providers={allProviders}
+        locations={allLocations}
+        addons={allAddons}
+        tenantName={tenantName}
+        tenantTimezone={tenantTimezone}
+        tenantLogoUrl={tenantLogoUrl}
+        resolvedTenant={resolvedTenant}
+        isIframe={isIframe}
+        initialServiceId={searchParams.get("service_id")}
+        initialProviderId={searchParams.get("provider_id")}
+        initialLocationId={searchParams.get("location_id")}
+        tenantModules={tenantModules}
+      />
+    );
+  }
+
   const isModalWidget = formData?.widget_type === 'modal';
   const isInlineRender = !isModalWidget || isIframe;
 

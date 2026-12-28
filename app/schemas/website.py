@@ -71,6 +71,7 @@ class PublicWebsiteData(BaseModel):
     tenant_address: Optional[str] = None
     tenant_logo_url: Optional[str] = None
     services: Optional[list[Dict[str, Any]]] = None
+    default_booking_form_slug: Optional[str] = None
 
 
 class PublicWebsiteResponse(BaseModel):

@@ -7,10 +7,8 @@ import {
   Phone,
   Mail,
   Star,
-  CheckCircle2,
   Sparkles,
   ArrowRight,
-  ShieldCheck,
   Heart,
   Award,
   MessageSquare,
@@ -21,13 +19,19 @@ import {
   MessageCircle,
   ChevronDown,
   User,
+  Lock,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { toast } from "sonner";
+import { getActiveTenantFromHost } from "@/lib/api";
+import {
+  EditorialNoirWebsite,
+  buildBookingEmbedUrl,
+  buildSafeCalcomEmbedUrl,
+} from "./editorial-noir-website";
 
 export interface WebsiteThemeColors {
   primary: string;
@@ -97,6 +101,17 @@ export const THEMES: Record<string, WebsiteThemeColors> = {
     bgCard: "#ffffff",
     border: "#e4e4e7",
   },
+  crimson_noir: {
+    primary: "#d2143a",
+    primaryHover: "#840a24",
+    accent: "#2a0a12",
+    accentText: "#ff496c",
+    textPrimary: "#f4f0ef",
+    textMuted: "#aaa4a3",
+    bgSection: "#050505",
+    bgCard: "#0c0c0d",
+    border: "rgba(255, 255, 255, 0.11)",
+  },
 };
 
 export interface WebsiteConfigData {
@@ -104,7 +119,12 @@ export interface WebsiteConfigData {
   theme_id: string;
   custom_colors?: Record<string, string>;
   sections_data: {
+    header?: {
+      show_admin_login?: boolean;
+      admin_login_label?: string;
+    };
     hero?: {
+      eyebrow?: string;
       headline: string;
       subhead: string;
       cta_text: string;
@@ -119,6 +139,16 @@ export interface WebsiteConfigData {
       image_url?: string;
       enabled?: boolean;
     };
+    gallery?: {
+      enabled?: boolean;
+      headline?: string;
+      note?: string;
+      items?: Array<{
+        type: "image" | "video";
+        url: string;
+        alt?: string;
+      }>;
+    };
     services?: {
       headline: string;
       subhead: string;
@@ -131,6 +161,7 @@ export interface WebsiteConfigData {
       subhead: string;
       embedded_style?: "card" | "compact" | "split";
       booking_mode?: "fastapi" | "calcom";
+      booking_form_slug?: string;
       calcom_link?: string;
       calcom_layout?: "month_view" | "week_view" | "column_view";
       enabled?: boolean;
@@ -193,6 +224,7 @@ export interface PublicWebsiteViewProps {
     price?: number;
     image?: string;
   }>;
+  defaultBookingFormSlug?: string | null;
   isInteractivePreview?: boolean;
 }
 
@@ -688,7 +720,14 @@ export function WebsiteChatWidget({
   );
 }
 
-export function PublicWebsiteView({
+export function PublicWebsiteView(props: PublicWebsiteViewProps) {
+  if (props.config?.template_id === "editorial_noir") {
+    return <EditorialNoirWebsite {...props} />;
+  }
+  return <StandardPublicWebsiteView {...props} />;
+}
+
+function StandardPublicWebsiteView({
   config,
   tenantName,
   tenantSubdomain,
@@ -697,6 +736,7 @@ export function PublicWebsiteView({
   tenantAddress,
   tenantLogoUrl,
   services = [],
+  defaultBookingFormSlug = null,
   isInteractivePreview = false,
 }: PublicWebsiteViewProps) {
   const theme = THEMES[config.theme_id] || THEMES.ocean_slate;
@@ -707,59 +747,57 @@ export function PublicWebsiteView({
   const primaryColor = config.custom_colors?.primary || theme.primary;
   const accentColor = config.custom_colors?.accent || theme.accent;
 
-  // Inline booking state
-  const [selectedServiceId, setSelectedServiceId] = useState<string | number>(
-    services.length > 0 ? services[0].id : 1
+  // Embedded booking iframe state
+  const [selectedServiceId, setSelectedServiceId] = useState<string | number | undefined>(
+    undefined
   );
-  const [bookingDate, setBookingDate] = useState<string>(
-    new Date(Date.now() + 86400000).toISOString().split("T")[0]
-  );
-  const [bookingTime, setBookingTime] = useState<string>("10:00");
-  const [guestName, setGuestName] = useState<string>("");
-  const [guestEmail, setGuestEmail] = useState<string>("");
-  const [guestPhone, setGuestPhone] = useState<string>("");
-  const [bookingSubmitted, setBookingSubmitted] = useState<boolean>(false);
+  const bookingIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [bookingIframeHeight, setBookingIframeHeight] = useState<number>(680);
 
-  // Fallback services if none yet in DB
-  const displayServices =
-    services && services.length > 0
-      ? services
-      : [
-          {
-            id: 1,
-            name: "Signature Wellness Session",
-            description: "Full body holistic consultation and treatment designed to alleviate stress and restore balance.",
-            duration: 60,
-            price: 120,
-          },
-          {
-            id: 2,
-            name: "Advanced Restorative Therapy",
-            description: "Deep tissue technique combined with soothing botanical oils and targeted muscle release.",
-            duration: 90,
-            price: 165,
-          },
-          {
-            id: 3,
-            name: "Express Renewal Treatment",
-            description: "Quick 30-minute targeted focus session to refresh your energy and soothe tension.",
-            duration: 30,
-            price: 75,
-          },
-        ];
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) {
+        return;
+      }
+      if (!bookingIframeRef.current || event.source !== bookingIframeRef.current.contentWindow) {
+        return;
+      }
+      if (event.data?.event === "updateWidgetSize") {
+        const rawHeight =
+          typeof event.data.height === "number"
+            ? event.data.height
+            : Number(event.data.height);
+        if (Number.isFinite(rawHeight)) {
+          setBookingIframeHeight(Math.max(320, Math.min(4000, Math.ceil(rawHeight))));
+        }
+      }
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, []);
 
-  const handleQuickBook = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!guestName || !guestEmail) {
-      toast.error("Please enter your name and email to book.");
-      return;
-    }
-    setBookingSubmitted(true);
-    toast.success("Appointment request received! We will confirm shortly via SMS/email.");
-  };
+  const displayServices = services || [];
+
+  const activeBookingSlug =
+    sections.booking?.booking_form_slug?.trim() ||
+    defaultBookingFormSlug?.trim() ||
+    "";
+
+  const bookingEmbedSrc = activeBookingSlug
+    ? buildBookingEmbedUrl(activeBookingSlug, tenantSubdomain, selectedServiceId)
+    : null;
+
+  const safeCalcomEmbedUrl =
+    sections.booking?.booking_mode === "calcom"
+      ? buildSafeCalcomEmbedUrl(
+          sections.booking?.calcom_link,
+          sections.booking?.calcom_layout || "month_view",
+          "light"
+        )
+      : null;
 
   const scrollToBooking = (serviceId?: number | string) => {
-    if (serviceId) {
+    if (serviceId !== undefined) {
       setSelectedServiceId(serviceId);
     }
     const elem = document.getElementById("booking-section");
@@ -886,6 +924,16 @@ export function PublicWebsiteView({
           </nav>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {sections.header?.show_admin_login === true && (
+              <a
+                href="/login"
+                className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors hover:bg-slate-100 min-h-[40px]"
+                style={{ borderColor: theme.border, color: theme.textPrimary }}
+              >
+                <Lock className="h-3.5 w-3.5 opacity-75" />
+                <span>{sections.header?.admin_login_label?.trim() || "Admin Login"}</span>
+              </a>
+            )}
             <Button
               onClick={() => scrollToBooking()}
               className={`font-semibold text-white shadow-md transition-all hover:opacity-90 min-h-[44px] text-xs sm:text-sm px-3 sm:px-4 ${buttonRadius}`}
@@ -1176,177 +1224,60 @@ export function PublicWebsiteView({
 
             {/* Embedded Interactive Booking Card or Cal.com Headless Embed */}
             {sections.booking?.booking_mode === "calcom" ? (
+              safeCalcomEmbedUrl ? (
+                <div
+                  className={`overflow-hidden border shadow-xl bg-white ${cardRadius}`}
+                  style={{ borderColor: theme.border }}
+                >
+                  <div className="px-6 py-4 bg-slate-50 border-b flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                      <span className="text-xs font-semibold text-slate-700 tracking-wide uppercase">
+                        Live Scheduling Engine
+                      </span>
+                    </div>
+                    <span className="text-xs text-slate-400 font-mono">
+                      {sections.booking?.calcom_link || "Cal.com Scheduler"}
+                    </span>
+                  </div>
+                  <div className="w-full min-h-[680px] bg-white">
+                    <iframe
+                      src={safeCalcomEmbedUrl}
+                      width="100%"
+                      height="700"
+                      frameBorder="0"
+                      title="Cal.com Booking Scheduler"
+                      className="w-full min-h-[700px] border-0"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className={`p-8 border bg-slate-50 text-center text-sm text-slate-600 ${cardRadius}`}
+                  style={{ borderColor: theme.border }}
+                >
+                  Online booking scheduler is not configured yet.
+                </div>
+              )
+            ) : bookingEmbedSrc ? (
               <div
                 className={`overflow-hidden border shadow-xl bg-white ${cardRadius}`}
                 style={{ borderColor: theme.border }}
               >
-                <div className="px-6 py-4 bg-slate-50 border-b flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                    <span className="text-xs font-semibold text-slate-700 tracking-wide uppercase">
-                      Live Scheduling Engine
-                    </span>
-                  </div>
-                  <span className="text-xs text-slate-400 font-mono">
-                    {sections.booking?.calcom_link || "Cal.com Scheduler"}
-                  </span>
-                </div>
-                <div className="w-full min-h-[680px] bg-white">
-                  <iframe
-                    src={`https://cal.com/${(sections.booking?.calcom_link || "demo/30min").replace(/^https?:\/\/cal\.com\//, "").trim()}?embed=true&layout=${sections.booking?.calcom_layout || "month_view"}&theme=light`}
-                    width="100%"
-                    height="700"
-                    frameBorder="0"
-                    title="Cal.com Booking Scheduler"
-                    className="w-full min-h-[700px] border-0"
-                  />
-                </div>
+                <iframe
+                  ref={bookingIframeRef}
+                  src={bookingEmbedSrc}
+                  title={`${tenantName} Online Booking`}
+                  className="w-full border-0 block"
+                  style={{ height: `${bookingIframeHeight}px` }}
+                />
               </div>
             ) : (
               <div
-                className={`p-6 sm:p-10 border shadow-xl bg-white ${cardRadius}`}
+                className={`p-8 border bg-slate-50 text-center text-sm text-slate-600 ${cardRadius}`}
                 style={{ borderColor: theme.border }}
               >
-                {bookingSubmitted ? (
-                  <div className="text-center py-12 space-y-4">
-                    <div
-                      className="w-16 h-16 rounded-full flex items-center justify-center mx-auto text-white"
-                      style={{ backgroundColor: primaryColor }}
-                    >
-                      <CheckCircle2 className="h-8 w-8" />
-                    </div>
-                    <h3 className="text-2xl font-bold">Booking Request Received!</h3>
-                    <p className="text-slate-600 max-w-md mx-auto">
-                      Thank you, <strong>{guestName}</strong>. Your session for{" "}
-                      <strong>
-                        {displayServices.find((s) => String(s.id) === String(selectedServiceId))?.name || "Service"}
-                      </strong>{" "}
-                      on <strong>{bookingDate}</strong> at <strong>{bookingTime}</strong> has been received.
-                    </p>
-                    <Button
-                      onClick={() => {
-                        setBookingSubmitted(false);
-                        setGuestName("");
-                      }}
-                      className={`mt-4 ${buttonRadius}`}
-                      style={{ backgroundColor: primaryColor }}
-                    >
-                      Book Another Appointment
-                    </Button>
-                  </div>
-                ) : (
-                  <form onSubmit={handleQuickBook} className="space-y-6">
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                      <div className="space-y-2">
-                        <Label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                          1. Select Service
-                        </Label>
-                        <select
-                          value={selectedServiceId}
-                          onChange={(e) => setSelectedServiceId(e.target.value)}
-                          className="w-full px-3 py-2 border rounded-md text-sm bg-white focus:ring-2 focus:ring-primary focus:outline-none"
-                          style={{ borderColor: theme.border }}
-                        >
-                          {displayServices.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.name} ({s.duration} mins
-                              {s.price ? ` - $${s.price}` : ""})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="space-y-2">
-                        <Label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                          2. Date
-                        </Label>
-                        <Input
-                          type="date"
-                          value={bookingDate}
-                          onChange={(e) => setBookingDate(e.target.value)}
-                          className="text-sm"
-                          required
-                        />
-                      </div>
-
-                      <div className="space-y-2">
-                        <Label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                          3. Time
-                        </Label>
-                        <select
-                          value={bookingTime}
-                          onChange={(e) => setBookingTime(e.target.value)}
-                          className="w-full px-3 py-2 border rounded-md text-sm bg-white focus:ring-2 focus:ring-primary focus:outline-none"
-                          style={{ borderColor: theme.border }}
-                        >
-                          {["09:00", "10:00", "11:30", "13:00", "14:30", "16:00", "17:30"].map((t) => (
-                            <option key={t} value={t}>
-                              {t} (Available)
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="border-t pt-6 grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div className="space-y-1">
-                        <Label htmlFor="guestName" className="text-xs font-medium">
-                          Your Full Name *
-                        </Label>
-                        <Input
-                          id="guestName"
-                          placeholder="Sarah Connor"
-                          required
-                          value={guestName}
-                          onChange={(e) => setGuestName(e.target.value)}
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label htmlFor="guestEmail" className="text-xs font-medium">
-                          Email Address *
-                        </Label>
-                        <Input
-                          id="guestEmail"
-                          type="email"
-                          placeholder="sarah@example.com"
-                          required
-                          value={guestEmail}
-                          onChange={(e) => setGuestEmail(e.target.value)}
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label htmlFor="guestPhone" className="text-xs font-medium">
-                          Phone Number *
-                        </Label>
-                        <Input
-                          id="guestPhone"
-                          type="tel"
-                          placeholder="+1 (555) 000-1234"
-                          required
-                          value={guestPhone}
-                          onChange={(e) => setGuestPhone(e.target.value)}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-4 border-t">
-                      <div className="text-xs text-slate-500 flex items-center gap-1.5">
-                        <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                        Free cancellation up to 24 hours prior.
-                      </div>
-                      <div className="flex items-center gap-3 w-full sm:w-auto">
-                        <Button
-                          type="submit"
-                          size="lg"
-                          className={`w-full sm:w-auto font-semibold text-white shadow-md ${buttonRadius}`}
-                          style={{ backgroundColor: primaryColor }}
-                        >
-                          Confirm Booking Request
-                        </Button>
-                      </div>
-                    </div>
-                  </form>
-                )}
+                Online booking form is not configured yet.
               </div>
             )}
           </div>
@@ -1616,6 +1547,7 @@ export default function PublicWebsitePage() {
   const { subdomain } = useParams<{ subdomain?: string }>();
   const [searchParams] = useSearchParams();
   const isPreview = searchParams.get("preview") === "true";
+  const activeTenant = subdomain || getActiveTenantFromHost();
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -1629,7 +1561,7 @@ export default function PublicWebsitePage() {
 
         const queryStr = isPreview ? "?preview=true" : "";
         const res = await fetch(`/api/public/website${queryStr}`, {
-          headers: subdomain ? { "X-Tenant": subdomain } : {},
+          headers: activeTenant ? { "X-Tenant": activeTenant } : {},
         });
 
         if (!res.ok) {
@@ -1658,7 +1590,7 @@ export default function PublicWebsitePage() {
     }
 
     loadWebsite();
-  }, [subdomain, isPreview]);
+  }, [activeTenant, isPreview]);
 
   if (loading) {
     return (
@@ -1680,7 +1612,15 @@ export default function PublicWebsitePage() {
           </div>
           <h2 className="text-xl font-bold text-slate-900">Website Under Construction</h2>
           <p className="text-sm text-slate-600">{error || "This site is not currently published."}</p>
-          <div className="pt-2">
+          <div className="pt-2 flex items-center justify-center gap-4">
+            <a
+              href="/login"
+              className="inline-flex items-center gap-1.5 text-xs text-slate-700 hover:text-slate-900 underline underline-offset-4 font-semibold"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              Admin Login
+            </a>
+            <span className="text-slate-300">|</span>
             <a
               href="/admin/website"
               className="text-xs text-primary underline underline-offset-4 font-semibold"
@@ -1697,12 +1637,13 @@ export default function PublicWebsitePage() {
     <PublicWebsiteView
       config={siteData.config}
       tenantName={siteData.tenant_name}
-      tenantSubdomain={siteData.tenant_subdomain}
+      tenantSubdomain={siteData.tenant_subdomain || activeTenant || ""}
       tenantEmail={siteData.tenant_email}
       tenantPhone={siteData.tenant_phone}
       tenantAddress={siteData.tenant_address}
       tenantLogoUrl={siteData.tenant_logo_url}
       services={siteData.services || []}
+      defaultBookingFormSlug={siteData.default_booking_form_slug ?? null}
     />
   );
 }

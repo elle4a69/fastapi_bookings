@@ -16,6 +16,7 @@ LayoutMode = Literal[
     "provider_flexible",
     "classes_week",
     "classes_day",
+    "editorial_steps",
 ]
 DatePickerMode = Literal["top_calendar", "inline_calendar"]
 ItemDisplayMode = Literal["grid", "list"]

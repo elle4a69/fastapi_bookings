@@ -57,8 +57,8 @@ frontend/src/pages/admin/
 │   └── webhooks.tsx             # Outbound webhook registrations
 ├── sms/                         # SMS Assistant suite (consolidated messages with context & notes, arrivals, triage, bootcamp, settings)
 ├── audit.tsx                    # System audit trail viewer
-├── booking-form-editor.tsx      # Split-canvas studio with live device viewport preview, layout mode switch & strict tenant module suppression
-├── booking-forms.tsx            # Modern card/table booking forms manager with search/filter, templates, direct links & embed generator
+├── booking-form-editor.tsx      # Split-canvas studio with live device viewport preview, Multi-Step Wizard / Editorial Multi-Step (`editorial_steps`) / Single Page Scroll layout mode switch, Crimson Noir (`crimson_noir`) accent theme & strict tenant module suppression
+├── booking-forms.tsx            # Modern card/table booking forms manager with search/filter, templates (including Editorial Multi-Step with `editorial_steps` + `crimson_noir`), Editorial Steps badges, direct links & embed generator
 ├── bookings.tsx                 # Bookings tabular list with inline admin status selector (PATCH /api/bookings/{id}/admin-status) & Arrived/Completed Total, Net & 40% Net summary bar
 ├── dashboard.tsx                # Configurable operational dashboard with customizable cards and deep module linking
 ├── daily-tally.tsx              # Daily Tally view (/admin/daily-tally) showing arrived bookings with Arrived time, Net, Extras, Gross, 40% Net & fixed bottom totals footer
@@ -137,7 +137,7 @@ When a practitioner logs in who lacks full administrative rights (`isProvider = 
 
 ### 3. Booking Forms Studio & Strict Tenant Module Enforcement
 - **Tenant Entitlement Filtering**: The form designer (`booking-form-editor.tsx`) and forms manager (`booking-forms.tsx`) hook directly into `useTenantModules()`. Any capability disabled in the tenant's package (`locations`, `multiple_providers`, `categories`, `products`, `addons`) is strictly stripped from available form steps, relational pre-selection locks, embed code query filters, and live preview canvases.
-- **Split-Canvas Live Preview**: Designers can toggle between Multi-Step Wizard and Single Page Scroll modes while previewing live responsive layouts across Desktop, Tablet (768px), and Mobile (390px) viewports with instant visual feedback.
+- **Split-Canvas Live Preview**: Designers can toggle between Multi-Step Wizard (`wizard`), Editorial Multi-Step (`editorial_steps`, persisted to both `settings.layout_mode` and `settings.layout` with `crimson_noir` accent support and dispatched to `frontend/src/pages/public/editorial-steps-booking.tsx`), and Single Page Scroll (`single_page`) modes while previewing live responsive layouts across Desktop, Tablet (768px), and Mobile (390px) viewports with instant visual feedback.
 - **Relational Funnel Locks**: Pre-selecting a location, staff member, or service auto-locks that step and causes incoming clients on that public URL to bypass selection steps directly into slot scheduling.
 - **Widget Distribution**: Forms can be copied as 1-click shareable public links (`/book/{slug}`), embedded responsive iframes, or modal button scripts.
 

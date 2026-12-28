@@ -3,7 +3,7 @@ import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "rea
 
 import { navigation } from "@/components/navigation"
 import { AdminLayout } from "@/layouts/admin-layout"
-import { getAdminAccessToken } from "@/lib/api"
+import { getActiveTenantFromHost, getAdminAccessToken } from "@/lib/api"
 import { Toaster } from "@/components/ui/sonner"
 
 // Lazy loaded page components
@@ -162,6 +162,13 @@ function AdminDashboardOrSchedule() {
     return <Navigate to="/admin/my-schedule" replace />
   }
   return <DashboardPage />
+}
+
+function RootRoute() {
+  if (getActiveTenantFromHost()) {
+    return <PublicWebsitePage />
+  }
+  return <Navigate to="/admin" replace />
 }
 
 function App() {
@@ -327,7 +334,7 @@ function App() {
             <Route path="/arrivals" element={<Navigate to="/admin/sms-assistant?tab=arrivals" replace />} />
             <Route path="/403" element={<ErrorPage code="403" title="Permission denied" />} />
             <Route path="/404" element={<ErrorPage code="404" title="Page not found" />} />
-            <Route path="/" element={<Navigate to="/admin" replace />} />
+            <Route path="/" element={<RootRoute />} />
             <Route path="*" element={<Navigate to="/404" replace />} />
           </Routes>
         </Suspense>

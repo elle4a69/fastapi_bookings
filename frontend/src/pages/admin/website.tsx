@@ -90,6 +90,13 @@ const TEMPLATES = [
     description: "Serif accents, warm gold tones, and couture salon aesthetic. Tailored for high-end beauty salons and lash ateliers.",
     image: "https://images.unsplash.com/photo-1560066984-138dadb4c035?w=400&auto=format&fit=crop&q=80",
   },
+  {
+    id: "editorial_noir",
+    name: "Editorial Noir",
+    badge: "Dark Luxury & Editorial",
+    description: "Full-bleed 16:9 hero, crimson accent bar, 3:4 portrait photo/video gallery, and seamless inline booking embed.",
+    image: "https://images.unsplash.com/photo-1519681393784-d120267933ba?w=400&auto=format&fit=crop&q=80",
+  },
 ];
 
 const CURATED_THEMES = [
@@ -98,6 +105,7 @@ const CURATED_THEMES = [
   { id: "rose_gold", name: "Rose Gold", primary: "#be185d", bg: "#fff1f2" },
   { id: "royal_indigo", name: "Royal Indigo", primary: "#4338ca", bg: "#eef2ff" },
   { id: "monochrome", name: "Monochrome", primary: "#18181b", bg: "#fafafa" },
+  { id: "crimson_noir", name: "Crimson Noir", primary: "#d2143a", bg: "#050505" },
 ];
 
 const CURATED_MEDIA_PHOTOS = [
@@ -245,6 +253,16 @@ export default function WebsiteBuilderPage() {
   // Cal.com Integration State
   const [calcomStatus, setCalcomStatus] = useState<any>(null);
   const [calcomEventTypes, setCalcomEventTypes] = useState<any[]>([]);
+  const [bookingForms, setBookingForms] = useState<
+    Array<{
+      id: number;
+      name: string;
+      slug: string;
+      active: boolean;
+      appearance?: Record<string, any>;
+      settings?: Record<string, any>;
+    }>
+  >([]);
 
   // Load Initial Draft & Tenant Info
   useEffect(() => {
@@ -283,6 +301,19 @@ export default function WebsiteBuilderPage() {
           }
         } catch {
           // ignore fallback
+        }
+
+        // Load tenant booking forms for native booking form selector
+        try {
+          const bfRes: any = await apiClient.get("/api/admin/booking-forms");
+          const formsList = Array.isArray(bfRes)
+            ? bfRes
+            : Array.isArray(bfRes?.data)
+            ? bfRes.data
+            : [];
+          setBookingForms(formsList);
+        } catch {
+          // ignore if unavailable
         }
 
         // Load Cal.com integration status & event types
@@ -1183,12 +1214,57 @@ export default function WebsiteBuilderPage() {
                 </div>
 
                 <Accordion type="single" collapsible defaultValue="hero" className="w-full">
+                  {/* HEADER & ADMIN LOGIN ACCORDION */}
+                  <AccordionItem value="header">
+                    <AccordionTrigger className="text-sm font-semibold">
+                      Header &amp; Admin Login
+                    </AccordionTrigger>
+                    <AccordionContent className="space-y-4 pt-2">
+                      <div className="flex items-center justify-between p-3 rounded-lg border bg-slate-50">
+                        <div>
+                          <Label className="text-xs font-semibold">Show Admin Login Button</Label>
+                          <p className="text-[11px] text-slate-500">
+                            Display an optional Admin Login link (/login) in the top-right corner
+                          </p>
+                        </div>
+                        <Switch
+                          checked={config.sections_data?.header?.show_admin_login === true}
+                          onCheckedChange={(checked) =>
+                            updateSection("header", { show_admin_login: checked })
+                          }
+                        />
+                      </div>
+
+                      {config.sections_data?.header?.show_admin_login === true && (
+                        <div className="space-y-1">
+                          <Label className="text-xs">Admin Login Button Label</Label>
+                          <Input
+                            value={config.sections_data?.header?.admin_login_label || ""}
+                            onChange={(e) =>
+                              updateSection("header", { admin_login_label: e.target.value })
+                            }
+                            placeholder="Admin Login"
+                          />
+                        </div>
+                      )}
+                    </AccordionContent>
+                  </AccordionItem>
+
                   {/* HERO ACCORDION */}
                   <AccordionItem value="hero">
                     <AccordionTrigger className="text-sm font-semibold">
                       Hero Section
                     </AccordionTrigger>
                     <AccordionContent className="space-y-4 pt-2">
+                      <div className="space-y-1">
+                        <Label className="text-xs">Eyebrow Label (Optional)</Label>
+                        <Input
+                          value={config.sections_data?.hero?.eyebrow || ""}
+                          onChange={(e) => updateSection("hero", { eyebrow: e.target.value })}
+                          placeholder="e.g. Welcome to our studio"
+                        />
+                      </div>
+
                       <div className="space-y-1">
                         <Label className="text-xs">Headline</Label>
                         <Input
@@ -1297,6 +1373,152 @@ export default function WebsiteBuilderPage() {
                           placeholder="https://..."
                           className="text-xs"
                         />
+                      </div>
+                    </AccordionContent>
+                  </AccordionItem>
+
+                  {/* PORTRAIT GALLERY ACCORDION */}
+                  <AccordionItem value="gallery">
+                    <AccordionTrigger className="text-sm font-semibold">
+                      Portrait Gallery (Photos &amp; Video)
+                    </AccordionTrigger>
+                    <AccordionContent className="space-y-4 pt-2">
+                      <div className="flex items-center justify-between p-3 rounded-lg border bg-slate-50">
+                        <div>
+                          <Label className="text-xs font-semibold">Enable Portrait Gallery</Label>
+                          <p className="text-[11px] text-slate-500">
+                            Show a 3:4 portrait photo/video grid (up to 8 slots)
+                          </p>
+                        </div>
+                        <Switch
+                          checked={config.sections_data?.gallery?.enabled !== false}
+                          onCheckedChange={(checked) =>
+                            updateSection("gallery", { enabled: checked })
+                          }
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <Label className="text-xs">Section Headline</Label>
+                          <Input
+                            value={config.sections_data?.gallery?.headline || ""}
+                            onChange={(e) =>
+                              updateSection("gallery", { headline: e.target.value })
+                            }
+                            placeholder="Selected moments."
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">Right Note</Label>
+                          <Input
+                            value={config.sections_data?.gallery?.note || ""}
+                            onChange={(e) =>
+                              updateSection("gallery", { note: e.target.value })
+                            }
+                            placeholder="Photos & film"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <Label className="text-xs font-semibold text-slate-700">
+                            Media Slots ({(config.sections_data?.gallery?.items || []).length} / 8)
+                          </Label>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={(config.sections_data?.gallery?.items || []).length >= 8}
+                            onClick={() => {
+                              const currentItems = config.sections_data?.gallery?.items || [];
+                              if (currentItems.length >= 8) return;
+                              updateSection("gallery", {
+                                enabled: true,
+                                items: [
+                                  ...currentItems,
+                                  { type: "image", url: "", alt: "" },
+                                ],
+                              });
+                            }}
+                            className="text-xs h-7 flex items-center gap-1"
+                          >
+                            <Plus className="h-3 w-3" />
+                            Add Media Slot
+                          </Button>
+                        </div>
+
+                        {(config.sections_data?.gallery?.items || []).map((item, idx) => (
+                          <div
+                            key={idx}
+                            className="p-3 border rounded-lg bg-slate-50 space-y-2 relative"
+                          >
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                const currentItems = [
+                                  ...(config.sections_data?.gallery?.items || []),
+                                ];
+                                currentItems.splice(idx, 1);
+                                updateSection("gallery", { items: currentItems });
+                              }}
+                              className="absolute top-2 right-2 h-6 w-6 p-0 text-slate-400 hover:text-red-500"
+                              aria-label={`Remove media slot ${idx + 1}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+
+                            <div className="grid grid-cols-3 gap-2 pr-7">
+                              <select
+                                value={item.type || "image"}
+                                onChange={(e) => {
+                                  const currentItems = (
+                                    config.sections_data?.gallery?.items || []
+                                  ).map((g, i) =>
+                                    i === idx
+                                      ? { ...g, type: e.target.value as "image" | "video" }
+                                      : g
+                                  );
+                                  updateSection("gallery", { items: currentItems });
+                                }}
+                                className="text-xs border rounded-md px-2 h-8 bg-white"
+                              >
+                                <option value="image">Photo</option>
+                                <option value="video">Video</option>
+                              </select>
+                              <Input
+                                value={item.alt || ""}
+                                placeholder="Alt text / caption"
+                                onChange={(e) => {
+                                  const currentItems = (
+                                    config.sections_data?.gallery?.items || []
+                                  ).map((g, i) =>
+                                    i === idx ? { ...g, alt: e.target.value } : g
+                                  );
+                                  updateSection("gallery", { items: currentItems });
+                                }}
+                                className="col-span-2 text-xs h-8 bg-white"
+                              />
+                            </div>
+
+                            <Input
+                              value={item.url || ""}
+                              placeholder="https://... or /api/..."
+                              onChange={(e) => {
+                                const currentItems = (
+                                  config.sections_data?.gallery?.items || []
+                                ).map((g, i) =>
+                                  i === idx ? { ...g, url: e.target.value } : g
+                                );
+                                updateSection("gallery", { items: currentItems });
+                              }}
+                              className="text-xs h-8 bg-white"
+                            />
+                          </div>
+                        ))}
                       </div>
                     </AccordionContent>
                   </AccordionItem>
@@ -1414,6 +1636,46 @@ export default function WebsiteBuilderPage() {
                           </button>
                         </div>
                       </div>
+
+                      {(config.sections_data?.booking?.booking_mode || "fastapi") !== "calcom" && (
+                        <div className="space-y-2 p-3 rounded-lg border border-slate-200 bg-slate-50/60">
+                          <div className="flex items-center justify-between">
+                            <Label className="text-xs font-semibold">Booking Form</Label>
+                            <a
+                              href="/admin/booking-forms"
+                              className="text-[11px] font-medium text-primary hover:underline"
+                            >
+                              Manage Booking Forms
+                            </a>
+                          </div>
+                          <select
+                            className="w-full text-xs border rounded-md p-2 bg-white"
+                            value={config.sections_data?.booking?.booking_form_slug || ""}
+                            onChange={(e) =>
+                              updateSection("booking", {
+                                booking_form_slug: e.target.value || undefined,
+                              })
+                            }
+                          >
+                            <option value="">Auto (first active booking form)</option>
+                            {bookingForms.map((form) => {
+                              const layoutMode =
+                                form.settings?.layout_mode || form.settings?.layout;
+                              const meta = layoutMode
+                                ? `/${form.slug} · ${layoutMode}`
+                                : `/${form.slug}`;
+                              return (
+                                <option key={form.id} value={form.slug}>
+                                  {form.name} ({meta}){!form.active ? " [Inactive]" : ""}
+                                </option>
+                              );
+                            })}
+                          </select>
+                          <p className="text-[11px] text-slate-500">
+                            Embeds your live FastAPI booking form inline on your website.
+                          </p>
+                        </div>
+                      )}
 
                       {config.sections_data?.booking?.booking_mode === "calcom" && (
                         <div className="space-y-3 p-3 rounded-lg border border-primary/20 bg-primary/[0.02]">
@@ -1812,6 +2074,7 @@ export default function WebsiteBuilderPage() {
               tenantAddress={tenantInfo.address}
               tenantLogoUrl={tenantInfo.logo_url}
               services={catalogServices}
+              defaultBookingFormSlug={bookingForms.find((f) => f.active)?.slug ?? null}
               isInteractivePreview={true}
             />
           </div>

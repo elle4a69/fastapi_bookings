@@ -159,6 +159,7 @@ const THEME_ACCENTS = [
   { id: "emerald", name: "Emerald Health", hex: "#059669", bgClass: "bg-emerald-600" },
   { id: "rose", name: "Rose Boutique", hex: "#e11d48", bgClass: "bg-rose-600" },
   { id: "amber", name: "Warm Amber", hex: "#d97706", bgClass: "bg-amber-600" },
+  { id: "crimson_noir", name: "Crimson Noir", hex: "#d2143a", bgClass: "bg-[#d2143a]" },
 ];
 
 export default function BookingFormEditorPage() {
@@ -196,7 +197,7 @@ export default function BookingFormEditorPage() {
   const [formDescription, setFormDescription] = useState("");
   const [formActive, setFormActive] = useState(true);
   const [widgetType, setWidgetType] = useState<"full" | "modal" | "inline">("full");
-  const [layoutMode, setLayoutMode] = useState<"wizard" | "single_page">("wizard");
+  const [layoutMode, setLayoutMode] = useState<"wizard" | "single_page" | "editorial_steps">("wizard");
 
   // Step custom labels dictionary: { [moduleId]: { title?: string, subtitle?: string } }
   const [stepCustomLabels, setStepCustomLabels] = useState<Record<string, { title?: string; subtitle?: string }>>({});
@@ -326,7 +327,11 @@ export default function BookingFormEditorPage() {
           }
 
           if (data.settings) {
-            if (data.settings.layout_mode) setLayoutMode(data.settings.layout_mode);
+            if (data.settings.layout_mode) {
+              setLayoutMode(data.settings.layout_mode);
+            } else if (data.settings.layout === "editorial_steps") {
+              setLayoutMode("editorial_steps");
+            }
             if (data.settings.primary_identifier) setPrimaryIdentifier(data.settings.primary_identifier);
             if (data.settings.show_email_field !== undefined) setShowEmailField(data.settings.show_email_field);
             if (data.settings.show_phone_field !== undefined) setShowPhoneField(data.settings.show_phone_field);
@@ -485,6 +490,7 @@ export default function BookingFormEditorPage() {
         },
         settings: {
           layout_mode: layoutMode,
+          ...(layoutMode === "editorial_steps" ? { layout: "editorial_steps" } : {}),
           primary_identifier: primaryIdentifier,
           show_email_field: showEmailField,
           show_phone_field: showPhoneField,
@@ -718,7 +724,7 @@ export default function BookingFormEditorPage() {
                   <Label className="text-xs font-bold text-foreground flex items-center gap-1.5">
                     <Layout className="w-3.5 h-3.5 text-primary" /> Booking Flow Layout Mode
                   </Label>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <button
                       type="button"
                       onClick={() => setLayoutMode("wizard")}
@@ -731,6 +737,21 @@ export default function BookingFormEditorPage() {
                       <p className="text-xs font-bold text-foreground">Multi-Step Wizard</p>
                       <p className="text-[10px] text-muted-foreground mt-0.5">
                         Clean step-by-step cards with progress tracking.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setLayoutMode("editorial_steps")}
+                      className={`p-3 rounded-xl border text-left transition-all ${
+                        layoutMode === "editorial_steps"
+                          ? "border-[#d2143a] bg-[#7a0b2e]/10 ring-1 ring-[#d2143a]"
+                          : "border-border hover:bg-muted/30"
+                      }`}
+                    >
+                      <p className="text-xs font-bold text-foreground">Editorial Multi-Step</p>
+                      <p className="text-[10px] text-muted-foreground mt-0.5">
+                        Dark slate &amp; crimson step flow with live calendar &amp; OTP.
                       </p>
                     </button>
 
@@ -1324,7 +1345,11 @@ export default function BookingFormEditorPage() {
                       {/* Form Header in Preview */}
                       <div className="border-b pb-4 space-y-1">
                         <span className="text-[10px] font-bold uppercase tracking-wider text-primary">
-                          {layoutMode === "wizard" ? "Multi-Step Booking Flow" : "Single Page Booking Flow"}
+                          {layoutMode === "editorial_steps"
+                            ? "Editorial Multi-Step Flow"
+                            : layoutMode === "wizard"
+                            ? "Multi-Step Booking Flow"
+                            : "Single Page Booking Flow"}
                         </span>
                         <h2 className="text-xl font-bold text-foreground">{formName}</h2>
                         {formDescription && (
@@ -1332,8 +1357,8 @@ export default function BookingFormEditorPage() {
                         )}
                       </div>
 
-                      {/* Active Steps Progress Bar in Wizard Mode */}
-                      {layoutMode === "wizard" && (
+                      {/* Active Steps Progress Bar in Wizard / Editorial Mode */}
+                      {layoutMode !== "single_page" && (
                         <div className="space-y-2">
                           <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
                             <span>
@@ -1379,7 +1404,7 @@ export default function BookingFormEditorPage() {
 
                       {/* SIMULATED STEP CONTENT */}
                       <div className="p-4 sm:p-5 rounded-2xl border bg-card/60 shadow-2xs space-y-4">
-                        {layoutMode === "wizard" ? (
+                        {layoutMode !== "single_page" ? (
                           /* Current active wizard step mockup */
                           (() => {
                             const cur = activeStepsForCustomer[previewStepIndex];
@@ -1487,7 +1512,7 @@ export default function BookingFormEditorPage() {
                     </div>
 
                     {/* Preview Wizard Navigation Footer */}
-                    {layoutMode === "wizard" && activeStepsForCustomer.length > 0 && (
+                    {layoutMode !== "single_page" && activeStepsForCustomer.length > 0 && (
                       <div className="flex items-center justify-between border-t pt-3">
                         <Button
                           variant="outline"

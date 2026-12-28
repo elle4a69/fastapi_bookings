@@ -515,3 +515,194 @@ def test_website_chat_session_ownership(client, website_test_env, db_session):
     assert client.get(staff_path, headers=other_headers).status_code == 404
     assert client.post("/api/public/website/chat", json={**continuing, "tenant_id": other.id}, headers={"X-Chat-Session-Token": one["session_token"]}).status_code == 403
     assert client.get(f"/api/public/website/chat/{one['conversation_id']}", headers={"X-Tenant": other.subdomain, "X-Chat-Session-Token": one["session_token"]}).status_code == 404
+
+
+def test_editorial_noir_template_and_default_booking_form_slug(client, website_test_env, db_session):
+    """Verifies editorial_noir, crimson_noir, header/gallery/booking_form_slug persistence and default_booking_form_slug."""
+    from app.models.booking_form import BookingForm
+    from app.schemas.booking_form import DEFAULT_ENABLED_MODULES, DEFAULT_MODULE_ORDER
+
+    tenant = website_test_env["tenant"]
+    admin_headers = website_test_env["headers"]
+    public_headers = {"X-Tenant": tenant.subdomain}
+
+    # Before any booking form exists, preview returns default_booking_form_slug=None
+    preview_empty = client.get("/api/public/website?preview=true", headers=public_headers)
+    assert preview_empty.status_code == status.HTTP_200_OK
+    assert preview_empty.json()["data"]["default_booking_form_slug"] is None
+
+    # Create an inactive form and a soft-deleted form (must be ignored)
+    inactive_form = BookingForm(
+        tenant_id=tenant.id,
+        name="Inactive Form",
+        slug="inactive-form",
+        active=False,
+        module_order=list(DEFAULT_MODULE_ORDER),
+        enabled_modules=dict(DEFAULT_ENABLED_MODULES),
+        predefined_values={},
+    )
+    deleted_form = BookingForm(
+        tenant_id=tenant.id,
+        name="Deleted Form",
+        slug="deleted-form",
+        active=True,
+        deleted_at=datetime.now(timezone.utc),
+        module_order=list(DEFAULT_MODULE_ORDER),
+        enabled_modules=dict(DEFAULT_ENABLED_MODULES),
+        predefined_values={},
+    )
+    first_active = BookingForm(
+        tenant_id=tenant.id,
+        name="Editorial Steps Form",
+        slug="editorial-book",
+        active=True,
+        module_order=list(DEFAULT_MODULE_ORDER),
+        enabled_modules=dict(DEFAULT_ENABLED_MODULES),
+        predefined_values={},
+    )
+    second_active = BookingForm(
+        tenant_id=tenant.id,
+        name="Secondary Form",
+        slug="secondary-book",
+        active=True,
+        module_order=list(DEFAULT_MODULE_ORDER),
+        enabled_modules=dict(DEFAULT_ENABLED_MODULES),
+        predefined_values={},
+    )
+    db_session.add_all([inactive_form, deleted_form, first_active, second_active])
+    db_session.commit()
+
+    # Save Editorial Noir configuration with header, gallery, and explicit booking_form_slug
+    update_payload = {
+        "template_id": "editorial_noir",
+        "theme_id": "crimson_noir",
+        "sections_data": {
+            "header": {
+                "show_admin_login": True,
+                "admin_login_label": "Staff Sign In",
+            },
+            "hero": {
+                "eyebrow": "Private Studio",
+                "headline": "Serenity Wellness",
+                "subhead": "Tailored restorative sessions.",
+                "bg_image_url": "https://images.unsplash.com/photo-1540555700478-4be289fbecef",
+                "enabled": True,
+            },
+            "about": {
+                "headline": "About Us",
+                "story": "Calm, unhurried care.\n\nBook your session below.",
+                "enabled": True,
+            },
+            "gallery": {
+                "enabled": True,
+                "headline": "Selected moments.",
+                "note": "Photos & film",
+                "items": [
+                    {
+                        "type": "image",
+                        "url": "https://images.unsplash.com/photo-1519494026892-80bbd2d6fd0d",
+                        "alt": "Studio interior",
+                    },
+                    {
+                        "type": "video",
+                        "url": "/api/public/media/studio-reel.mp4",
+                        "alt": "Studio film",
+                    },
+                ],
+            },
+            "booking": {
+                "enabled": True,
+                "headline": "Ready when you are.",
+                "subhead": "Choose your treatment and preferred time.",
+                "booking_mode": "fastapi",
+                "booking_form_slug": "editorial-book",
+            },
+        },
+    }
+
+    put_resp = client.put("/api/admin/website", json=update_payload, headers=admin_headers)
+    assert put_resp.status_code == status.HTTP_200_OK
+    saved = put_resp.json()["data"]
+    assert saved["template_id"] == "editorial_noir"
+    assert saved["theme_id"] == "crimson_noir"
+    assert saved["sections_data"]["header"]["show_admin_login"] is True
+    assert len(saved["sections_data"]["gallery"]["items"]) == 2
+    assert saved["sections_data"]["booking"]["booking_form_slug"] == "editorial-book"
+
+    # Publish and verify GET /api/public/website returns default_booking_form_slug + config
+    pub_resp = client.post("/api/admin/website/publish", json={"is_published": True}, headers=admin_headers)
+    assert pub_resp.status_code == status.HTTP_200_OK
+
+    pub_site = client.get("/api/public/website", headers=public_headers)
+    assert pub_site.status_code == status.HTTP_200_OK
+    pub_data = pub_site.json()["data"]
+    assert pub_data["default_booking_form_slug"] == "editorial-book"
+    assert pub_data["config"]["template_id"] == "editorial_noir"
+    assert pub_data["config"]["theme_id"] == "crimson_noir"
+    assert pub_data["config"]["sections_data"]["header"]["show_admin_login"] is True
+    assert pub_data["config"]["sections_data"]["gallery"]["items"][1]["type"] == "video"
+    assert pub_data["config"]["sections_data"]["booking"]["booking_form_slug"] == "editorial-book"
+
+
+def test_website_sanitiser_validates_gallery_video_and_media_urls():
+    """website_sanitiser enforces domain and scheme rules on gallery, video, and media fields."""
+    from app.services.business_assistant.website_sanitiser import (
+        WebsiteContentSafetyError,
+        validate_and_sanitise_website_content,
+    )
+
+    # Valid relative and approved CDN URLs pass
+    valid_payload = {
+        "sections_data": {
+            "gallery": {
+                "items": [
+                    {"type": "image", "url": "https://images.unsplash.com/photo-123", "alt": "Portrait"},
+                    {"type": "video", "url": "/api/public/media/clip.mp4", "alt": "Clip"},
+                ]
+            },
+            "video_url": "https://cdn.fastapibookings.com/tenant/reel.mp4",
+            "media_url": "https://assets.fastapibookings.com/tenant/hero.webp",
+        }
+    }
+    assert validate_and_sanitise_website_content(valid_payload) == valid_payload
+
+    # Untrusted external host in gallery item fails closed
+    with pytest.raises(WebsiteContentSafetyError, match="Unauthorized asset domain"):
+        validate_and_sanitise_website_content(
+            {
+                "sections_data": {
+                    "gallery": {
+                        "items": [
+                            {"type": "image", "url": "https://evil-untrusted.example/pic.jpg"},
+                        ]
+                    }
+                }
+            }
+        )
+
+    # Untrusted external host in video field fails closed
+    with pytest.raises(WebsiteContentSafetyError, match="Unauthorized asset domain"):
+        validate_and_sanitise_website_content(
+            {"sections_data": {"hero": {"video_url": "https://malicious.example/vid.mp4"}}}
+        )
+
+    # Untrusted external host in media field fails closed
+    with pytest.raises(WebsiteContentSafetyError, match="Unauthorized asset domain"):
+        validate_and_sanitise_website_content(
+            {"sections_data": {"about": {"media_url": "https://malicious.example/asset.png"}}}
+        )
+
+    # Dangerous javascript: scheme in gallery item fails closed
+    with pytest.raises(WebsiteContentSafetyError):
+        validate_and_sanitise_website_content(
+            {
+                "sections_data": {
+                    "gallery": {
+                        "items": [
+                            {"type": "video", "url": "javascript:alert(1)"},
+                        ]
+                    }
+                }
+            }
+        )
+

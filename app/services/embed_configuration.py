@@ -26,6 +26,7 @@ THEMES = [
     "tender",
     "default",
     "accessible",
+    "crimson_noir",
 ]
 LAYOUTS = [
     "flexible",
@@ -35,6 +36,7 @@ LAYOUTS = [
     "provider_flexible",
     "classes_week",
     "classes_day",
+    "editorial_steps",
 ]
 DATEPICKERS = ["top_calendar", "inline_calendar"]
 ITEM_DISPLAYS = ["grid", "list"]

@@ -4,7 +4,7 @@
 
 The `frontend/src/pages/admin/website/` directory provides the diffing, staleness detection, rebasing, review drawer UI, and owner-only publication gate for the admin Website Builder and Business Assistant website proposal workflow.
 
-Its scope covers comparing current draft website configurations against proposed AI or manual edits, preventing stale or unauthorized automated publications, rendering a before/after review sheet with revision rollback controls, and executing two-phase owner publication confirmation calls. The main Website Builder editor page and public website renderer live outside this directory (`@/pages/public/website-page`).
+Its scope covers comparing current draft website configurations against proposed AI or manual edits, preventing stale or unauthorized automated publications, rendering a before/after review sheet with revision rollback controls, and executing two-phase owner publication confirmation calls. The main Website Builder editor page (`frontend/src/pages/admin/website.tsx` — supporting `editorial_noir` / `crimson_noir`, Header Admin Login toggle, Hero eyebrow, Portrait Gallery up to 8 photo/video slots, and real Booking Form selector backed by `GET /api/admin/booking-forms`) and public website renderers (`@/pages/public/website-page` and `@/pages/public/editorial-noir-website`) live outside this directory.
 
 ## 2. Architecture & Key Files
 
@@ -23,10 +23,11 @@ Its scope covers comparing current draft website configurations against proposed
   - `../../../lib/api.ts` (`apiClient`, imported with explicit `.ts` extension in `publication-gate.ts` for Node `--experimental-strip-types` test compatibility).
   - `@/pages/public/website-page` (`WebsiteConfigData` type).
   - `@/components/ui/sheet`, `@/components/ui/button`, `@/components/ui/badge`, `@/components/ui/tabs`, `lucide-react`.
-- **Backend Endpoints Consumed (`publication-gate.ts`)**:
+- **Backend Endpoints Consumed (`publication-gate.ts` & `website.tsx`)**:
   - `POST /api/business-assistant/website/proposals/{proposalId}/request-publish` (Phase 1: issues `confirmation_token`).
   - `POST /api/business-assistant/website/proposals/{proposalId}/publish` (Phase 2: submits `{ confirmation_token }` under owner credentials).
   - `POST /api/admin/website/publish` (direct header toggle with `{ is_published: boolean }`).
+  - `GET /api/admin/booking-forms` (populates the native Booking Form `<select>` in `website.tsx` bound to `sections_data.booking.booking_form_slug`).
 
 ## 4. Core Workflows & Contracts
 

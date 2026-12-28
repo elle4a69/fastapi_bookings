@@ -282,6 +282,7 @@ def get_public_website(
     db: Session = Depends(get_db),
 ) -> PublicWebsiteResponse:
     """Public endpoint returning the active website configuration for the current tenant."""
+    from ...models.booking_form import BookingForm
     from ...models.service import Service as ServiceModel
     active_services = (
         db.query(ServiceModel)
@@ -303,6 +304,18 @@ def get_public_website(
         }
         for s in active_services
     ]
+
+    default_booking_form = (
+        db.query(BookingForm.slug)
+        .filter(
+            BookingForm.tenant_id == tenant.id,
+            BookingForm.active.is_(True),
+            BookingForm.deleted_at.is_(None),
+        )
+        .order_by(BookingForm.id.asc())
+        .first()
+    )
+    default_booking_form_slug = default_booking_form[0] if default_booking_form else None
 
     website = db.query(TenantWebsite).filter(TenantWebsite.tenant_id == tenant.id).first()
     if not website:
@@ -329,6 +342,7 @@ def get_public_website(
                     tenant_address=tenant.address,
                     tenant_logo_url=tenant.logo_url,
                     services=services_data,
+                    default_booking_form_slug=default_booking_form_slug,
                 ),
             )
         raise HTTPException(
@@ -353,6 +367,7 @@ def get_public_website(
             tenant_address=tenant.address,
             tenant_logo_url=tenant.logo_url,
             services=services_data,
+            default_booking_form_slug=default_booking_form_slug,
         ),
     )
 

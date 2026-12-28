@@ -138,7 +138,7 @@ export default function BookingForms() {
   const [newFormSlug, setNewFormSlug] = useState("");
   const [newFormDescription, setNewFormDescription] = useState("");
   const [newFormWidgetType, setNewFormWidgetType] = useState<"full" | "modal" | "inline">("full");
-  const [newFormTemplate, setNewFormTemplate] = useState<"standard" | "express" | "consult">("standard");
+  const [newFormTemplate, setNewFormTemplate] = useState<"standard" | "express" | "consult" | "editorial_steps">("standard");
 
   // Filter modules based on active tenant licenses
   const tenantActiveModuleIds = useMemo(() => {
@@ -309,7 +309,12 @@ export default function BookingForms() {
     });
 
     try {
-      const payload = {
+      const settingsPayload =
+        newFormTemplate === "editorial_steps"
+          ? { layout_mode: "editorial_steps", layout: "editorial_steps" }
+          : { layout_mode: newFormTemplate === "express" ? "single_page" : "wizard" };
+
+      const payload: Record<string, any> = {
         name: newFormName.trim(),
         slug: slugToUse,
         description: newFormDescription.trim() || undefined,
@@ -318,9 +323,10 @@ export default function BookingForms() {
         module_order: templateModuleOrder,
         enabled_modules: templateEnabled,
         predefined_values: {},
-        settings: {
-          layout_mode: newFormTemplate === "express" ? "single_page" : "wizard",
-        },
+        settings: settingsPayload,
+        ...(newFormTemplate === "editorial_steps"
+          ? { appearance: { theme: "crimson_noir" } }
+          : {}),
       };
 
       const res: any = await apiClient.post("/api/admin/booking-forms", payload);
@@ -602,6 +608,9 @@ export default function BookingForms() {
                 return found ? found.label : m;
               });
 
+            const isEditorialSteps =
+              form.settings?.layout_mode === "editorial_steps" ||
+              form.settings?.layout === "editorial_steps";
             const isWizard = form.settings?.layout_mode !== "single_page";
 
             return (
@@ -630,8 +639,15 @@ export default function BookingForms() {
                           ? "Modal Popup"
                           : "Inline Embed"}
                       </Badge>
-                      <Badge variant="secondary" className="text-[10px] font-normal text-muted-foreground">
-                        {isWizard ? "Multi-Step" : "Single Page"}
+                      <Badge
+                        variant="secondary"
+                        className={`text-[10px] font-normal ${
+                          isEditorialSteps
+                            ? "bg-[#7a0b2e]/15 text-[#d2143a] border border-[#d2143a]/30 font-semibold"
+                            : "text-muted-foreground"
+                        }`}
+                      >
+                        {isEditorialSteps ? "Editorial Steps" : isWizard ? "Multi-Step" : "Single Page"}
                       </Badge>
                     </div>
 
@@ -919,7 +935,7 @@ export default function BookingForms() {
             {/* Template Selector */}
             <div className="space-y-2">
               <Label className="text-xs font-semibold">Choose a Flow Preset</Label>
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   onClick={() => setNewFormTemplate("standard")}
@@ -932,6 +948,21 @@ export default function BookingForms() {
                   <p className="text-xs font-bold text-foreground">Standard Flow</p>
                   <p className="text-[10px] text-muted-foreground mt-1">
                     Multi-step wizard with all active catalog steps.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setNewFormTemplate("editorial_steps")}
+                  className={`p-3 rounded-xl border text-left transition-all ${
+                    newFormTemplate === "editorial_steps"
+                      ? "border-[#d2143a] bg-[#7a0b2e]/10 ring-1 ring-[#d2143a]"
+                      : "border-border hover:bg-muted/40"
+                  }`}
+                >
+                  <p className="text-xs font-bold text-foreground">Editorial Multi-Step</p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    Dark slate &amp; crimson step flow with calendar and SMS verification.
                   </p>
                 </button>
 

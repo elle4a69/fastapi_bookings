@@ -101,8 +101,8 @@ def _validate_url_safety(
     if not netloc:
         raise WebsiteContentSafetyError(f"Invalid URL '{trimmed}' in field '{field_name}'.")
 
-    # If it's an asset field (e.g. bg_image_url, image_url), check asset domain permissions
-    is_asset_field = any(k in field_name for k in ("image", "bg_image", "logo", "asset", "icon"))
+    # If it's an asset field (e.g. bg_image_url, image_url, gallery/video/media), check asset domain permissions
+    is_asset_field = any(k in field_name for k in ("image", "bg_image", "logo", "asset", "icon", "video", "gallery", "media"))
     if is_asset_field:
         if not any(netloc == domain or netloc.endswith("." + domain) for domain in allowed_domains):
             raise WebsiteContentSafetyError(
