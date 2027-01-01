@@ -209,7 +209,6 @@ def test_r01_cancelled_booking_reminder_suppressed_by_outbox_worker(db_session):
     assert job.status != "SUCCESS"
 
 
-@pytest.mark.xfail(strict=True, reason="Baseline defect R-05 — target Phase 2")
 def test_r05_hobart_morning_reschedule_uses_tenant_local_date_for_itinerary(
     db_session, monkeypatch
 ):

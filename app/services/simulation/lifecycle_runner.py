@@ -47,6 +47,7 @@ from ...models import (
     Tenant,
     User,
 )
+from ...models.appointment_workflow import AppointmentWorkflowCase
 from ...models.simulation import DEFAULT_BEHAVIOR_WEIGHTS
 from ..booking.appointment_workflow_service import process_appointment_workflow_tick
 from ..sms.ai_orchestrator import process_pending_sms_ai_jobs
@@ -602,6 +603,20 @@ def _scenario_for_behavior(
 ) -> Dict[str, Any]:
     has_target = isinstance(target_service, dict) and bool(target_service.get("name"))
     is_hours_away = minutes_until_booking is not None and minutes_until_booking > 30.0
+    if intent == "overrun_delay_reply":
+        scenario: Dict[str, Any] = {
+            "id": "sim_overrun_delay_reply",
+            "title": "Accept Short Provider Delay",
+            "objective": (
+                "Reply warmly and briefly to the provider's short delay update, letting them know "
+                "the slightly later time (or one of the offered times today) works fine for you. "
+                "Keep it casual and concise (1 sentence)."
+            ),
+            "initial_prompt": "No worries at all, that works for me!",
+        }
+        if has_target:
+            scenario["target_service"] = target_service
+        return scenario
     if intent == "reschedule":
         svc_phrase = (
             f"your upcoming {target_service['name']} appointment"
@@ -974,7 +989,9 @@ def _detect_new_booking_for_actor(
         meta.pop("prev_booking_id", None)
         meta.pop("prev_start_time", None)
         meta["rescheduled"] = True
-        actor.metadata_json = meta
+
+    meta["synced_booking_start_time"] = start_utc.isoformat()
+    actor.metadata_json = meta
 
     actor.booking_id = booking.id
     actor.stage = "booking_confirmed"
@@ -1418,6 +1435,91 @@ def _perform_actor_cancellation(
     db.commit()
 
 
+def _has_active_overrun_delay_case(
+    db: Session,
+    *,
+    tenant_id: int,
+    booking_id: Optional[int],
+) -> bool:
+    """Return True if ``booking_id`` has an active ``provider_overrun_delay`` case awaiting a reply."""
+    if booking_id is None:
+        return False
+    case = (
+        db.query(AppointmentWorkflowCase)
+        .filter(
+            AppointmentWorkflowCase.tenant_id == tenant_id,
+            AppointmentWorkflowCase.booking_id == booking_id,
+            AppointmentWorkflowCase.state.in_(["awaiting_client_reply", "negotiating"]),
+            AppointmentWorkflowCase.resolved_at.is_(None),
+        )
+        .first()
+    )
+    if case is None:
+        return False
+    return (case.context_json or {}).get("workflow_kind") == "provider_overrun_delay"
+
+
+def _sync_actor_next_action_for_reschedule(
+    db: Session,
+    session: SimulationSession,
+    actor: SimulationActor,
+    vnow: datetime,
+) -> None:
+    """Shift ``actor.next_action_at`` by the same delta when a linked booking is rescheduled."""
+    if actor.booking_id is None:
+        return
+    booking = (
+        db.query(Booking)
+        .filter(Booking.id == actor.booking_id, Booking.tenant_id == session.tenant_id)
+        .first()
+    )
+    if booking is None or booking.start_time is None:
+        return
+
+    current_start = _as_utc(booking.start_time)
+    meta = dict(actor.metadata_json or {})
+    synced_iso = meta.get("synced_booking_start_time")
+    if not synced_iso:
+        meta["synced_booking_start_time"] = current_start.isoformat()
+        actor.metadata_json = meta
+        db.commit()
+        return
+
+    try:
+        prev_start = _as_utc(datetime.fromisoformat(str(synced_iso)))
+    except ValueError:
+        meta["synced_booking_start_time"] = current_start.isoformat()
+        actor.metadata_json = meta
+        db.commit()
+        return
+
+    if current_start == prev_start:
+        return
+
+    delta = current_start - prev_start
+    if actor.next_action_at is not None:
+        actor.next_action_at = _as_utc(actor.next_action_at) + delta
+    meta["synced_booking_start_time"] = current_start.isoformat()
+    actor.metadata_json = meta
+    record_simulation_event(
+        db,
+        session,
+        category="booking",
+        summary=(
+            f"Synced {actor.display_name} next_action_at by "
+            f"{int(delta.total_seconds() // 60):+d}m after booking shift"
+        ),
+        actor_id=actor.id,
+        details={
+            "booking_id": booking.id,
+            "new_start_time": current_start.isoformat(),
+            "next_action_at": actor.next_action_at.isoformat() if actor.next_action_at else None,
+        },
+        virtual_at=vnow,
+    )
+    db.commit()
+
+
 async def _progress_actors(
     db: Session,
     session: SimulationSession,
@@ -1474,7 +1576,15 @@ async def _progress_actors(
                 continue
 
             if actor.stage in {"booking_confirmed", "reminded", "en_route"}:
-                if actor.behavior_profile in {"late", "very_late"}:
+                _sync_actor_next_action_for_reschedule(db, session, actor, vnow)
+
+                if _has_active_overrun_delay_case(
+                    db, tenant_id=session.tenant_id, booking_id=actor.booking_id
+                ):
+                    await _handle_conversational_reply(
+                        db, session, account, actor, vnow, intent="overrun_delay_reply"
+                    )
+                elif actor.behavior_profile in {"late", "very_late"}:
                     await _handle_conversational_reply(
                         db, session, account, actor, vnow, intent="late_reply"
                     )
@@ -1606,6 +1716,12 @@ async def _progress_actors(
                 continue
 
             if actor.stage == "arrived" and actor.booking_id is not None:
+                if _has_active_overrun_delay_case(
+                    db, tenant_id=session.tenant_id, booking_id=actor.booking_id
+                ):
+                    await _handle_conversational_reply(
+                        db, session, account, actor, vnow, intent="overrun_delay_reply"
+                    )
                 booking = (
                     db.query(Booking)
                     .filter(Booking.id == actor.booking_id, Booking.tenant_id == session.tenant_id)
