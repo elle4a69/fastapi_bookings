@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import math
@@ -65,7 +66,7 @@ from ...models.provider import Provider
 from ...models.schedule import BlockedTime, ProviderSpecialDay, ProviderWorkDay
 from ...models.short_link import ShortLink
 from ...models.sms_account import SmsAccount
-from ...models.sms_arrival import SmsArrivalSession
+from ...models.sms_arrival import SmsArrivalMessage, SmsArrivalSession
 from ...models.sms_conversation import SmsConversation
 from ...models.sms_message import SmsMessage
 from ...models.tenant import Tenant
@@ -96,6 +97,8 @@ LEASE_DURATION_SECONDS = 45
 PRE_OUTREACH_ETA_LOOKBACK_MINUTES = 45
 ETA_OVERDUE_GRACE_MINUTES = 10
 DISCOVERY_NO_SHOW_BUFFER_MINUTES = 5
+OVERRUN_LOOKAHEAD_MINUTES = 30
+MAX_OVERRUN_SHIFT_MINUTES = 30
 
 TERMINAL_BOOKING_STATUSES = {
     BookingStatus.CANCELLED,
@@ -132,8 +135,103 @@ ACTIVE_APPOINTMENT_WORKFLOW_STATES = frozenset(
 
 _HUMAN_TAKEOVER_CONVERSATION_STATES = frozenset({"taken-over", "human_takeover", "needs-review"})
 _ALLOWED_REPLY_INTENTS = frozenset(
-    {"running_late", "accept_alternative", "cancel", "arrived", "unclear"}
+    {
+        "running_late",
+        "accept_alternative",
+        "accept_delay",
+        "decline_delay",
+        "cancel",
+        "arrived",
+        "unclear",
+    }
 )
+_OVERRUN_WORKFLOW_KIND = "provider_overrun_delay"
+_OVERRUN_DISCRETION_FORBIDDEN_PATTERNS = (
+    re.compile(
+        r"\b(?:other|another|previous|prior|current|last|earlier)\s+"
+        r"(?:client|customer|guest|appointment|booking|person|someone|session)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:finishing\s+up|running\s+(?:late|over)|tied\s+up|busy)\s+with\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bwith\s+(?:someone|a\s+client|another)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bclient\s+(?:ran|running)\s+over\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _assert_discreet_overrun_copy(text: str) -> None:
+    """Fail closed if a drafted overrun SMS discloses another client or appointment."""
+    for pattern in _OVERRUN_DISCRETION_FORBIDDEN_PATTERNS:
+        if pattern.search(text or ""):
+            raise AppointmentWorkflowAIError("Draft violated discretion policy.")
+
+
+def _is_overrun_delay_case(case: Optional[AppointmentWorkflowCase]) -> bool:
+    if case is None:
+        return False
+    return (case.context_json or {}).get("workflow_kind") == _OVERRUN_WORKFLOW_KIND
+
+
+def _format_local_time_label(dt: datetime, tenant: Optional[Tenant]) -> str:
+    """Format a UTC datetime in the tenant's local timezone (e.g. '2:15 PM AEST')."""
+    tz = resolve_tenant_timezone(tenant)
+    local_dt = normalize_to_utc(dt).astimezone(tz)
+    clock = local_dt.strftime("%I:%M %p").lstrip("0")
+    tz_abbr = (local_dt.tzname() or "").strip()
+    return f"{clock} {tz_abbr}".strip()
+
+
+def _mirror_workflow_sms_to_arrival_chat(
+    db: Session,
+    *,
+    arrival: SmsArrivalSession,
+    tenant_id: int,
+    body: str,
+    now_utc: datetime,
+) -> SmsArrivalMessage:
+    """Mirror an operational workflow SMS into an active arrival session chat & clear busy-wait timer."""
+    arrival_msg = SmsArrivalMessage(
+        arrival_session_id=arrival.id,
+        tenant_id=tenant_id,
+        sender_type="system",
+        body=body,
+        created_at=now_utc,
+    )
+    db.add(arrival_msg)
+    arrival.deferred_wait_msg_due_at = None
+    arrival.last_activity_at = now_utc
+    db.flush()
+
+    arrival_event_broker.publish_session_event(
+        arrival.id,
+        "arrival_message",
+        {
+            "id": arrival_msg.id,
+            "sender_type": arrival_msg.sender_type,
+            "body": arrival_msg.body,
+            "created_at": arrival_msg.created_at.isoformat(),
+        },
+    )
+    _publish_workflow_tenant_event(
+        db,
+        tenant_id,
+        "arrival_message",
+        {
+            "arrival_session_id": arrival.id,
+            "booking_id": arrival.booking_id,
+            "message_id": arrival_msg.id,
+            "sender_type": arrival_msg.sender_type,
+        },
+    )
+    return arrival_msg
 
 
 class AppointmentWorkflowError(Exception):
@@ -285,6 +383,7 @@ async def _draft_first_person_sms(
     service_name: str,
     appointment_time_label: str,
     minutes_late: Optional[int] = None,
+    delay_minutes: Optional[int] = None,
     followup_number: int = 1,
     new_time_label: Optional[str] = None,
     arrival_link: Optional[str] = None,
@@ -330,6 +429,30 @@ async def _draft_first_person_sms(
             f"{guest_ref} Service: {service_name}. Their requested late arrival time conflicts with my schedule. "
             f"Offer these available times today and ask which one works best: {slot_labels}."
         )
+    elif scenario == "overrun_delay_proposal":
+        delay_mins = max(1, int(delay_minutes or 15))
+        user_prompt = (
+            f"{guest_ref} Service: {service_name}. Original appointment time: {appointment_time_label}. "
+            f"I am running about {delay_mins} minutes behind getting ready and would like to push their "
+            f"appointment back to {new_time_label}. "
+            "Apologise warmly with a natural personal reason like running a little behind getting ready "
+            "or losing track of time getting ready, and ask if the new time works for them. "
+            "CRITICAL DISCRETION RULE: NEVER mention another client, another appointment, a previous booking, "
+            "being with someone, or a schedule conflict with anyone else."
+        )
+    elif scenario == "overrun_offer_alternatives":
+        slot_labels = ", ".join(
+            f"({idx + 1}) {s.get('label', s.get('start_time', ''))}"
+            for idx, s in enumerate(alternative_slots or [])
+        )
+        user_prompt = (
+            f"{guest_ref} Service: {service_name}. Original appointment time: {appointment_time_label}. "
+            "I got held up getting ready and need to adjust their appointment time today. "
+            f"Apologise warmly with a natural personal reason (e.g. running behind getting ready) and offer "
+            f"these available times today, asking which one works best: {slot_labels}. "
+            "CRITICAL DISCRETION RULE: NEVER mention another client, another appointment, a previous booking, "
+            "being with someone, or a schedule conflict with anyone else."
+        )
     else:
         raise AppointmentWorkflowAIError(f"Unsupported SMS drafting scenario '{scenario}'.")
 
@@ -344,6 +467,8 @@ async def _draft_first_person_sms(
     cleaned = raw.strip().strip('"').strip("'").strip()
     if not cleaned:
         raise AppointmentWorkflowAIError("Drafted SMS content was empty.")
+    if scenario in ("overrun_delay_proposal", "overrun_offer_alternatives"):
+        _assert_discreet_overrun_copy(cleaned)
     if arrival_link and scenario == "reschedule_confirmation" and arrival_link not in cleaned:
         cleaned = f"{cleaned} {arrival_link}".strip()
     return cleaned
@@ -355,6 +480,8 @@ async def _classify_client_reply(
     booking_start_iso: str,
     now_iso: str,
     offered_slots: Optional[List[Dict[str, Any]]] = None,
+    proposed_start_iso: Optional[str] = None,
+    workflow_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Classify an inbound client SMS into a strict JSON intent structure via OpenAI.
 
@@ -362,17 +489,26 @@ async def _classify_client_reply(
     """
     slots_desc = json.dumps(offered_slots or [])
     system_prompt = (
-        "You are a strict JSON classifier for a late-client appointment workflow. "
+        "You are a strict JSON classifier for an appointment workflow. "
         "Return ONLY a JSON object with keys: "
-        '"intent" (one of "running_late", "accept_alternative", "cancel", "arrived", "unclear"), '
+        '"intent" (one of "running_late", "accept_alternative", "accept_delay", "decline_delay", "cancel", "arrived", "unclear"), '
         '"eta_minutes" (integer 1..240 or null), '
         '"requested_time_iso" (ISO-8601 UTC string or null), '
         '"chosen_slot_index" (0-based integer index into offered_slots or null), '
-        '"summary" (brief 1-sentence operator summary with NO phone numbers).'
+        '"summary" (brief 1-sentence operator summary with NO phone numbers). '
+        'Use "accept_delay" when workflow_kind is "provider_overrun_delay" and the client agrees to the proposed delayed time. '
+        'Use "decline_delay" when workflow_kind is "provider_overrun_delay" and the client cannot make the proposed delayed time without explicitly cancelling.'
     )
+    extra_lines: List[str] = []
+    if workflow_kind:
+        extra_lines.append(f"Workflow kind: {workflow_kind}")
+    if proposed_start_iso:
+        extra_lines.append(f"Proposed delayed start UTC: {proposed_start_iso}")
+    extra_block = ("\n".join(extra_lines) + "\n") if extra_lines else ""
     user_prompt = (
         f"Current UTC time: {now_iso}\n"
         f"Scheduled appointment start UTC: {booking_start_iso}\n"
+        f"{extra_block}"
         f"Previously offered alternative slots: {slots_desc}\n"
         f"Client SMS reply: {redact_phone_numbers(client_message)}"
     )
@@ -537,7 +673,13 @@ def _workflow_booking_is_unique(db: Session, *, conversation: SmsConversation, b
     return len(rows) == 1 and rows[0][0] == booking.id
 
 
-def _mentions_other_appointment(db: Session, *, body: str, booking: Booking) -> bool:
+def _mentions_other_appointment(
+    db: Session,
+    *,
+    body: str,
+    booking: Booking,
+    case: Optional[AppointmentWorkflowCase] = None,
+) -> bool:
     """Do not treat an explicitly different person or appointment as this case."""
     normalized = (body or "").replace("’", "'").casefold()
     if re.search(r"\b(?:another|other)\s+(?:client|customer|person)|\bsomeone\s+else(?:'s)?\b|\bmy\s+(?:friend|partner|wife|husband|son|daughter)\b|\b[a-z]+'s\s+(?:\d[^,.;!?]*)?(?:appointment|booking)\b", normalized):
@@ -549,7 +691,27 @@ def _mentions_other_appointment(db: Session, *, body: str, booking: Booking) -> 
     patterns = [rf"\b{clock}\s+(?:appointment|booking)\b",
                 rf"\b(?:appointment|booking)\s+(?:at|for)\s+{clock}\b"]
     tenant = db.query(Tenant).filter(Tenant.id == booking.tenant_id).first()
-    local_start = normalize_to_utc(booking.start_time).astimezone(resolve_tenant_timezone(tenant))
+    tenant_tz = resolve_tenant_timezone(tenant)
+    local_start = normalize_to_utc(booking.start_time).astimezone(tenant_tz)
+    allowed_clocks = {(local_start.hour, local_start.minute)}
+    if case is not None:
+        if case.proposed_start_time is not None:
+            local_proposed = normalize_to_utc(case.proposed_start_time).astimezone(tenant_tz)
+            allowed_clocks.add((local_proposed.hour, local_proposed.minute))
+        for slot in (case.offered_slots_json or []):
+            raw_slot_start = slot.get("start_time") if isinstance(slot, dict) else None
+            if not raw_slot_start:
+                continue
+            try:
+                slot_dt = (
+                    datetime.fromisoformat(str(raw_slot_start).replace("Z", "+00:00"))
+                    if isinstance(raw_slot_start, str)
+                    else raw_slot_start
+                )
+                local_slot = normalize_to_utc(slot_dt).astimezone(tenant_tz)
+                allowed_clocks.add((local_slot.hour, local_slot.minute))
+            except (TypeError, ValueError):
+                continue
     for pattern in patterns:
         for match in re.finditer(pattern, normalized):
             raw = re.sub(r"\s+", "", match.group("clock"))
@@ -559,7 +721,7 @@ def _mentions_other_appointment(db: Session, *, body: str, booking: Booking) -> 
             hour, minute = int(hour), int(minute or "0")
             if suffix:
                 hour = hour % 12 + (12 if suffix == "pm" else 0)
-            if (hour, minute) != (local_start.hour, local_start.minute):
+            if (hour, minute) not in allowed_clocks:
                 return True
     return False
 
@@ -1064,17 +1226,26 @@ def _resolve_provider_day_window(
     provider: Provider,
     target_date,
 ) -> Tuple[bool, Optional[datetime], Optional[datetime]]:
-    """Resolve provider working window on ``target_date`` (UTC).
+    """Resolve provider working window on tenant-local ``target_date`` (returned as UTC).
 
-    If explicit ``ProviderSpecialDay`` / ``ProviderWorkDay`` rows exist, enforce them strictly.
-    If no schedule rows exist at all for the tenant/provider, allow full-day UTC window so
-    providers without explicit weekly schedule rows still get same-day alternative slots.
+    If explicit ``ProviderSpecialDay`` / ``ProviderWorkDay`` rows exist, enforce them strictly
+    using the tenant's configured IANA timezone.
+    If no schedule rows exist at all for the tenant/provider, allow full tenant-local day window
+    so providers without explicit weekly schedule rows still get same-day alternative slots.
     """
+    tenant = db.query(Tenant).filter(Tenant.id == provider.tenant_id).first()
+    tenant_tz = resolve_tenant_timezone(tenant)
+    local_date = (
+        normalize_to_utc(target_date).astimezone(tenant_tz).date()
+        if isinstance(target_date, datetime)
+        else target_date
+    )
+
     special_day = (
         db.query(ProviderSpecialDay)
         .filter(
             ProviderSpecialDay.tenant_id == provider.tenant_id,
-            ProviderSpecialDay.date == target_date,
+            ProviderSpecialDay.date == local_date,
             ProviderSpecialDay.provider_id == provider.id,
             ProviderSpecialDay.location_id.is_(None),
         )
@@ -1085,7 +1256,7 @@ def _resolve_provider_day_window(
             db.query(ProviderSpecialDay)
             .filter(
                 ProviderSpecialDay.tenant_id == provider.tenant_id,
-                ProviderSpecialDay.date == target_date,
+                ProviderSpecialDay.date == local_date,
                 ProviderSpecialDay.provider_id.is_(None),
                 ProviderSpecialDay.location_id.is_(None),
             )
@@ -1096,11 +1267,11 @@ def _resolve_provider_day_window(
         if not special_day.is_working or not special_day.start_time or not special_day.end_time:
             return False, None, None
         ws, we = scheduling_service.parse_working_hours(
-            target_date, special_day.start_time, special_day.end_time
+            local_date, special_day.start_time, special_day.end_time, tz=tenant_tz
         )
         return True, normalize_to_utc(ws), normalize_to_utc(we)
 
-    weekday_num = target_date.weekday()
+    weekday_num = local_date.weekday()
     work_day = (
         db.query(ProviderWorkDay)
         .filter(
@@ -1127,7 +1298,7 @@ def _resolve_provider_day_window(
         if not work_day.is_working or not work_day.start_time or not work_day.end_time:
             return False, None, None
         ws, we = scheduling_service.parse_working_hours(
-            target_date, work_day.start_time, work_day.end_time
+            local_date, work_day.start_time, work_day.end_time, tz=tenant_tz
         )
         return True, normalize_to_utc(ws), normalize_to_utc(we)
 
@@ -1148,11 +1319,11 @@ def _resolve_provider_day_window(
         return False, None, None
 
     day_start = datetime(
-        target_date.year, target_date.month, target_date.day, 0, 0, tzinfo=timezone.utc
-    )
+        local_date.year, local_date.month, local_date.day, 0, 0, tzinfo=tenant_tz
+    ).astimezone(timezone.utc)
     day_end = datetime(
-        target_date.year, target_date.month, target_date.day, 23, 45, tzinfo=timezone.utc
-    )
+        local_date.year, local_date.month, local_date.day, 23, 59, 59, tzinfo=tenant_tz
+    ).astimezone(timezone.utc)
     return True, day_start, day_end
 
 
@@ -1290,6 +1461,22 @@ def resolve_case_on_arrival(
     if case is None:
         return None
 
+    # Critical guard: do NOT auto-resolve provider_overrun_delay cases merely because
+    # Client B arrived outside while Client A is still in-room. Only resolve once
+    # Client B has actually received room details.
+    if _is_overrun_delay_case(case):
+        arrival_sess: Optional[SmsArrivalSession] = None
+        if arrival_session_id is not None:
+            arrival_sess = (
+                db.query(SmsArrivalSession)
+                .filter(SmsArrivalSession.id == arrival_session_id)
+                .first()
+            )
+        if arrival_sess is None:
+            arrival_sess = _active_arrival_session(db, booking_id)
+        if arrival_sess is None or arrival_sess.room_details_sent_at is None:
+            return None
+
     case.state = "resolved_arrived"
     case.resolved_at = now_utc
     case.resolution_reason = reason[:64]
@@ -1333,6 +1520,707 @@ def resolve_case_on_arrival(
     )
     db.flush()
     return case
+
+
+def _is_shift_conflict_free(
+    db: Session,
+    *,
+    booking_b: Booking,
+    proposed_start: datetime,
+    proposed_end: datetime,
+    ignore_buffers: bool,
+) -> bool:
+    """Verify whether shifting ``booking_b`` to ``[proposed_start, proposed_end]`` is conflict-free.
+
+    Checks provider working hours (in tenant timezone), active ``BlockedTime`` rows,
+    ``BookingSlotAllocation`` rows (excluding ONLY ``booking_b.id`` — never excluding
+    ``booking_a.id``), and active non-terminal ``Booking`` rows.
+    """
+    start_utc = normalize_to_utc(proposed_start)
+    end_utc = normalize_to_utc(proposed_end)
+    if end_utc <= start_utc:
+        return False
+
+    provider = booking_b.provider or (
+        db.query(Provider)
+        .filter(Provider.id == booking_b.provider_id, Provider.tenant_id == booking_b.tenant_id)
+        .first()
+    )
+    if provider is None:
+        return False
+
+    tenant = db.query(Tenant).filter(Tenant.id == booking_b.tenant_id).first()
+    tenant_tz = resolve_tenant_timezone(tenant)
+    local_target_date = start_utc.astimezone(tenant_tz).date()
+
+    is_working, ws, we = _resolve_provider_day_window(
+        db, provider=provider, target_date=local_target_date
+    )
+    if not is_working or ws is None or we is None:
+        return False
+    if start_utc < normalize_to_utc(ws) or end_utc > normalize_to_utc(we):
+        return False
+
+    blocking_interval = (
+        db.query(BlockedTime.id)
+        .filter(
+            BlockedTime.tenant_id == booking_b.tenant_id,
+            BlockedTime.active.is_(True),
+            or_(
+                BlockedTime.provider_id == booking_b.provider_id,
+                BlockedTime.provider_id.is_(None),
+            ),
+            BlockedTime.start_time < end_utc,
+            BlockedTime.end_time > start_utc,
+        )
+        .first()
+    )
+    if blocking_interval is not None:
+        return False
+
+    raw_mode = getattr(booking_b, "service_mode", None)
+    service_mode_str = getattr(raw_mode, "value", raw_mode) or "in_call"
+    is_outcall = service_mode_str == "out_call"
+    effective_ignore_buffers = bool(ignore_buffers) and not is_outcall
+
+    if effective_ignore_buffers:
+        candidate_slots = slot_allocation_service.generate_slot_timestamps(
+            start_utc,
+            end_utc,
+            buffer_before=0,
+            buffer_after=0,
+            operational_window_start=start_utc,
+            operational_window_end=end_utc,
+        )
+    else:
+        buf_before, buf_after = resolve_effective_buffers(booking_b.service, service_mode_str)
+        candidate_slots = slot_allocation_service.generate_slot_timestamps(
+            start_utc,
+            end_utc,
+            buffer_before=buf_before,
+            buffer_after=buf_after,
+        )
+
+    if candidate_slots:
+        slot_collision = (
+            db.query(BookingSlotAllocation.id)
+            .filter(
+                BookingSlotAllocation.provider_id == booking_b.provider_id,
+                BookingSlotAllocation.booking_id != booking_b.id,
+                BookingSlotAllocation.slot_start.in_(candidate_slots),
+            )
+            .first()
+        )
+        if slot_collision is not None:
+            return False
+
+    booking_collision = (
+        db.query(Booking.id)
+        .filter(
+            Booking.tenant_id == booking_b.tenant_id,
+            Booking.provider_id == booking_b.provider_id,
+            Booking.id != booking_b.id,
+            Booking.status.notin_(TERMINAL_BOOKING_STATUSES),
+            Booking.start_time < end_utc,
+            Booking.end_time > start_utc,
+        )
+        .first()
+    )
+    if booking_collision is not None:
+        return False
+
+    return True
+
+
+def _find_overrun_alternative_slots(
+    db: Session,
+    *,
+    booking: Booking,
+    now_utc: datetime,
+    effective_free_at: datetime,
+    ignore_buffers: bool,
+    max_slots: int = 3,
+) -> List[Dict[str, Any]]:
+    """Find up to ``max_slots`` conflict-free same-day slots strictly at or after ``effective_free_at``."""
+    free_utc = normalize_to_utc(effective_free_at)
+    search_now = max(normalize_to_utc(now_utc), free_utc - timedelta(minutes=15))
+    raw_slots = _find_alternative_slots(
+        db,
+        booking=booking,
+        now_utc=search_now,
+        ignore_buffers=ignore_buffers,
+        max_slots=max_slots + 4,
+    )
+    filtered: List[Dict[str, Any]] = []
+    for slot in raw_slots:
+        try:
+            cand_start = normalize_to_utc(
+                datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00"))
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if cand_start < free_utc:
+            continue
+        filtered.append(
+            {
+                **slot,
+                "index": len(filtered),
+            }
+        )
+        if len(filtered) >= max_slots:
+            break
+    return filtered
+
+
+async def _process_provider_overrun_juggling(
+    db: Session,
+    *,
+    cfg: TenantOperationalSettings,
+    now_utc: datetime,
+    summary: WorkflowCheckSummary,
+    provider_id: Optional[int] = None,
+) -> None:
+    """Detect active in-room overruns (Client A) colliding with upcoming/waiting Client B
+    and proactively juggle Client B with absolute discretion.
+    """
+    from ..sms.arrival_service import _effective_room_end
+
+    t_id = cfg.tenant_id
+    tenant = db.query(Tenant).filter(Tenant.id == t_id).first()
+
+    in_room_query = (
+        db.query(SmsArrivalSession, Booking)
+        .join(Booking, Booking.id == SmsArrivalSession.booking_id)
+        .options(selectinload(Booking.service))
+        .filter(
+            Booking.tenant_id == t_id,
+            Booking.status == BookingStatus.CONFIRMED,
+            SmsArrivalSession.status.notin_(["closed", "expired"]),
+            SmsArrivalSession.closed_at.is_(None),
+            SmsArrivalSession.room_details_sent_at.isnot(None),
+        )
+    )
+    if provider_id is not None:
+        in_room_query = in_room_query.filter(Booking.provider_id == provider_id)
+
+    in_room_sessions = in_room_query.all()
+    if not in_room_sessions:
+        return
+
+    lookahead_cutoff = now_utc + timedelta(minutes=OVERRUN_LOOKAHEAD_MINUTES)
+    ignore_buf = bool(cfg.appointment_ignore_buffer_on_late_reschedule)
+
+    for sess_a, booking_a in in_room_sessions:
+        base_room_end = normalize_to_utc(_effective_room_end(db, sess_a, booking_a))
+        raw_mode_a = getattr(booking_a, "service_mode", None)
+        mode_a = getattr(raw_mode_a, "value", raw_mode_a) or "in_call"
+        _, buf_after_a = resolve_effective_buffers(booking_a.service, mode_a)
+        effective_free_at = base_room_end + timedelta(minutes=buf_after_a)
+        if effective_free_at <= now_utc:
+            continue
+
+        impacted_bookings = (
+            db.query(Booking)
+            .options(
+                selectinload(Booking.client),
+                selectinload(Booking.provider),
+                selectinload(Booking.service),
+            )
+            .filter(
+                Booking.tenant_id == t_id,
+                Booking.provider_id == booking_a.provider_id,
+                Booking.id != booking_a.id,
+                Booking.status == BookingStatus.CONFIRMED,
+                Booking.start_time < effective_free_at,
+                Booking.start_time <= lookahead_cutoff,
+                Booking.end_time > now_utc,
+            )
+            .order_by(Booking.start_time.asc())
+            .all()
+        )
+
+        for booking_b in impacted_bookings:
+            arrival_b = _active_arrival_session(db, booking_b.id)
+            if arrival_b is not None and arrival_b.room_details_sent_at is not None:
+                continue
+
+            booking_b_start = normalize_to_utc(booking_b.start_time)
+            booking_b_end = normalize_to_utc(booking_b.end_time)
+            proposed_start = _ceil_15m(effective_free_at)
+            delay_minutes = int((proposed_start - booking_b_start).total_seconds() // 60)
+            if delay_minutes <= 0:
+                continue
+            proposed_end = proposed_start + (booking_b_end - booking_b_start)
+
+            overrun_hash = hashlib.sha256(
+                f"{t_id}:{booking_a.provider_id}:{booking_a.id}:{booking_b.id}:{booking_b_start.isoformat()}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()[:16]
+            outreach_idem_key = f"overrun_outreach:{overrun_hash}"
+
+            case, created = _get_or_create_case_for_booking(db, booking_b, now_utc)
+            if created:
+                summary.cases_created += 1
+
+            # Respect human-paused or active escalated/failed cases (never clobber)
+            if case.automation_paused:
+                continue
+            if case.state in ("awaiting_user_decision", "failed") and case.resolved_at is None:
+                continue
+
+            # Idempotency check BEFORE reopening or acquiring lease
+            ctx_existing = dict(case.context_json or {})
+            if ctx_existing.get("overrun_outreach_sent_for_start") == booking_b_start.isoformat():
+                continue
+            existing_event = (
+                db.query(AppointmentWorkflowEvent.id)
+                .filter(
+                    AppointmentWorkflowEvent.case_id == case.id,
+                    AppointmentWorkflowEvent.idempotency_key == outreach_idem_key,
+                )
+                .first()
+            )
+            if existing_event is not None:
+                continue
+
+            # Reopen prior resolved / resolved_arrived row cleanly for provider_overrun_delay
+            if case.state in TERMINAL_WORKFLOW_STATES or case.resolved_at is not None:
+                case.state = "monitoring"
+                case.resolved_at = None
+                case.resolution_reason = None
+                case.escalation_reason = None
+                case.requires_user_attention = False
+                case.user_alert_acked_at = None
+                case.monitored_start_time = booking_b_start
+                case.updated_at = now_utc
+
+            db.flush()
+
+            if not _acquire_case_lease(db, case.id, now_utc):
+                continue
+
+            case = (
+                db.query(AppointmentWorkflowCase)
+                .filter(AppointmentWorkflowCase.id == case.id)
+                .first()
+            )
+            booking_b = (
+                db.query(Booking)
+                .options(
+                    selectinload(Booking.client),
+                    selectinload(Booking.provider),
+                    selectinload(Booking.service),
+                )
+                .filter(Booking.id == booking_b.id)
+                .first()
+            )
+            if case is None or booking_b is None:
+                continue
+            arrival_b = _active_arrival_session(db, booking_b.id)
+
+            try:
+                # Re-verify idempotency under lease
+                ctx = dict(case.context_json or {})
+                if ctx.get("overrun_outreach_sent_for_start") == booking_b_start.isoformat():
+                    _clear_case_lease(db, case)
+                    db.commit()
+                    continue
+
+                # Pre-OpenAI target guard: fail closed with zero OpenAI calls if SMS target is disabled/blocked
+                _c, _conv, _acct, guard_reason = _resolve_sms_target(db, case, booking_b)
+                if guard_reason is not None:
+                    ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                    ctx["overrun_delay_minutes"] = delay_minutes
+                    ctx["overrun_fingerprint"] = overrun_hash
+                    ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                    case.context_json = sanitize_mobile_payload(ctx)
+                    if _fail_case_closed(
+                        db,
+                        case=case,
+                        reason_code=guard_reason,
+                        now_utc=now_utc,
+                        idempotency_key=f"overrun_failed:{overrun_hash}:{guard_reason}",
+                        alert_text=(
+                            f"Cannot contact client for booking #{booking_b.id} regarding delay "
+                            f"({guard_reason}). Please handle manually."
+                        ),
+                        extra_meta={"overrun_fingerprint": overrun_hash},
+                    ):
+                        summary.escalated += 1
+                    _clear_case_lease(db, case)
+                    db.commit()
+                    continue
+
+                provider_name, business_name, client_first, service_name = _display_context(
+                    db, booking_b
+                )
+                orig_time_label = _format_local_time_label(booking_b_start, tenant)
+                new_time_label = _format_local_time_label(proposed_start, tenant)
+
+                can_shift_directly = (
+                    delay_minutes <= MAX_OVERRUN_SHIFT_MINUTES
+                    and _is_shift_conflict_free(
+                        db,
+                        booking_b=booking_b,
+                        proposed_start=proposed_start,
+                        proposed_end=proposed_end,
+                        ignore_buffers=ignore_buf,
+                    )
+                )
+
+                if can_shift_directly:
+                    try:
+                        sms_body = await _draft_first_person_sms(
+                            scenario="overrun_delay_proposal",
+                            provider_name=provider_name,
+                            business_name=business_name,
+                            client_first_name=client_first,
+                            service_name=service_name,
+                            appointment_time_label=orig_time_label,
+                            delay_minutes=delay_minutes,
+                            new_time_label=new_time_label,
+                        )
+                    except AppointmentWorkflowAIError:
+                        ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                        ctx["overrun_delay_minutes"] = delay_minutes
+                        ctx["overrun_fingerprint"] = overrun_hash
+                        ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                        case.context_json = sanitize_mobile_payload(ctx)
+                        if _fail_case_closed(
+                            db,
+                            case=case,
+                            reason_code="ai_draft_failed",
+                            now_utc=now_utc,
+                            idempotency_key=f"overrun_ai_fail:{overrun_hash}",
+                            alert_text=(
+                                f"Appointment Assistant could not draft a discreet delay update for "
+                                f"booking #{booking_b.id}. No SMS was sent — please follow up manually."
+                            ),
+                            extra_meta={"overrun_fingerprint": overrun_hash},
+                        ):
+                            summary.escalated += 1
+                        _clear_case_lease(db, case)
+                        db.commit()
+                        continue
+
+                    msg, failure_code = _send_workflow_sms_fail_closed(
+                        db,
+                        case=case,
+                        booking=booking_b,
+                        body=sms_body,
+                        stage_key=f"overrun_delay:{overrun_hash}",
+                        author_type="system",
+                    )
+                    if failure_code is not None or msg is None:
+                        ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                        ctx["overrun_delay_minutes"] = delay_minutes
+                        ctx["overrun_fingerprint"] = overrun_hash
+                        ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                        case.context_json = sanitize_mobile_payload(ctx)
+                        if _fail_case_closed(
+                            db,
+                            case=case,
+                            reason_code=failure_code or "sms_delivery_unavailable",
+                            now_utc=now_utc,
+                            idempotency_key=f"overrun_sms_fail:{overrun_hash}:{failure_code}",
+                            alert_text=(
+                                f"Failed to send delay update SMS for booking #{booking_b.id} "
+                                f"({failure_code or 'sms_delivery_unavailable'}). Please follow up manually."
+                            ),
+                            extra_meta={"overrun_fingerprint": overrun_hash},
+                        ):
+                            summary.escalated += 1
+                    else:
+                        ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                        ctx["overrun_delay_minutes"] = delay_minutes
+                        ctx["overrun_fingerprint"] = overrun_hash
+                        ctx["overrun_outreach_sent_for_start"] = booking_b_start.isoformat()
+                        ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                        case.context_json = sanitize_mobile_payload(ctx)
+                        case.state = "awaiting_client_reply"
+                        case.proposed_start_time = proposed_start
+                        case.proposed_end_time = proposed_end
+                        case.offered_slots_json = None
+                        case.resolved_at = None
+                        case.resolution_reason = None
+                        case.escalation_reason = None
+                        case.requires_user_attention = False
+                        case.monitored_start_time = booking_b_start
+                        case.updated_at = now_utc
+
+                        if arrival_b is not None:
+                            _mirror_workflow_sms_to_arrival_chat(
+                                db,
+                                arrival=arrival_b,
+                                tenant_id=t_id,
+                                body=sms_body,
+                                now_utc=now_utc,
+                            )
+
+                        _record_event_idempotent(
+                            db,
+                            case=case,
+                            event_type="overrun_delay_proposed",
+                            actor_type="system",
+                            idempotency_key=outreach_idem_key,
+                            meta={
+                                "booking_id": booking_b.id,
+                                "sms_message_id": msg.id,
+                                "delay_minutes": delay_minutes,
+                                "proposed_start": proposed_start.isoformat(),
+                                "overrun_fingerprint": overrun_hash,
+                            },
+                        )
+                        _post_assistant_message(
+                            db,
+                            tenant_id=t_id,
+                            provider_id=case.provider_id,
+                            case_id=case.id,
+                            booking_id=booking_b.id,
+                            sender="assistant",
+                            text=(
+                                f"Sent discreet {delay_minutes}-minute delay proposal for booking "
+                                f"#{booking_b.id} (proposing {new_time_label})."
+                            ),
+                            metadata={
+                                "workflow_kind": _OVERRUN_WORKFLOW_KIND,
+                                "proposed_start": proposed_start.isoformat(),
+                            },
+                            requires_alert=False,
+                            emit_sse=False,
+                        )
+                        summary.check_ins_sent += 1
+
+                    _clear_case_lease(db, case)
+                    db.commit()
+                    continue
+
+                # Downstream collision (Client C / BlockedTime / working hours) or delay > 30m
+                alt_slots = _find_overrun_alternative_slots(
+                    db,
+                    booking=booking_b,
+                    now_utc=now_utc,
+                    effective_free_at=effective_free_at,
+                    ignore_buffers=ignore_buf,
+                    max_slots=3,
+                )
+                if alt_slots:
+                    try:
+                        alt_sms = await _draft_first_person_sms(
+                            scenario="overrun_offer_alternatives",
+                            provider_name=provider_name,
+                            business_name=business_name,
+                            client_first_name=client_first,
+                            service_name=service_name,
+                            appointment_time_label=orig_time_label,
+                            delay_minutes=delay_minutes,
+                            alternative_slots=alt_slots,
+                        )
+                    except AppointmentWorkflowAIError:
+                        ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                        ctx["overrun_delay_minutes"] = delay_minutes
+                        ctx["overrun_fingerprint"] = overrun_hash
+                        ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                        case.context_json = sanitize_mobile_payload(ctx)
+                        if _fail_case_closed(
+                            db,
+                            case=case,
+                            reason_code="ai_draft_failed",
+                            now_utc=now_utc,
+                            idempotency_key=f"overrun_alt_ai_fail:{overrun_hash}",
+                            alert_text=(
+                                f"Schedule overrun impacted booking #{booking_b.id}, and AI could not "
+                                "draft discreet alternative times. No SMS was sent — please handle manually."
+                            ),
+                            extra_meta={"overrun_fingerprint": overrun_hash},
+                        ):
+                            summary.escalated += 1
+                        _clear_case_lease(db, case)
+                        db.commit()
+                        continue
+
+                    msg, failure_code = _send_workflow_sms_fail_closed(
+                        db,
+                        case=case,
+                        booking=booking_b,
+                        body=alt_sms,
+                        stage_key=f"overrun_alt:{overrun_hash}",
+                        author_type="system",
+                    )
+                    if failure_code is not None or msg is None:
+                        ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                        ctx["overrun_delay_minutes"] = delay_minutes
+                        ctx["overrun_fingerprint"] = overrun_hash
+                        ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                        case.context_json = sanitize_mobile_payload(ctx)
+                        if _fail_case_closed(
+                            db,
+                            case=case,
+                            reason_code=failure_code or "sms_delivery_unavailable",
+                            now_utc=now_utc,
+                            idempotency_key=f"overrun_alt_sms_fail:{overrun_hash}:{failure_code}",
+                            alert_text=(
+                                f"Failed to send alternative times SMS for booking #{booking_b.id} "
+                                f"({failure_code or 'sms_delivery_unavailable'}). Please follow up manually."
+                            ),
+                            extra_meta={"overrun_fingerprint": overrun_hash},
+                        ):
+                            summary.escalated += 1
+                    else:
+                        ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                        ctx["overrun_delay_minutes"] = delay_minutes
+                        ctx["overrun_fingerprint"] = overrun_hash
+                        ctx["overrun_outreach_sent_for_start"] = booking_b_start.isoformat()
+                        ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                        case.context_json = sanitize_mobile_payload(ctx)
+                        case.state = "negotiating"
+                        case.proposed_start_time = None
+                        case.proposed_end_time = None
+                        case.offered_slots_json = alt_slots
+                        case.resolved_at = None
+                        case.resolution_reason = None
+                        case.monitored_start_time = booking_b_start
+                        case.updated_at = now_utc
+
+                        if arrival_b is not None:
+                            _mirror_workflow_sms_to_arrival_chat(
+                                db,
+                                arrival=arrival_b,
+                                tenant_id=t_id,
+                                body=alt_sms,
+                                now_utc=now_utc,
+                            )
+
+                        should_escalate = bool(cfg.appointment_escalate_on_conflict)
+                        case.requires_user_attention = should_escalate
+                        if should_escalate:
+                            case.user_alert_acked_at = None
+                            case.escalated_at = case.escalated_at or now_utc
+                            case.escalation_reason = "overrun_conflict_alternatives_offered"
+
+                        actions = [
+                            {
+                                "action": "accept_slot",
+                                "slot_index": s["index"],
+                                "label": f"Move to {s['label']}",
+                                "style": "primary",
+                            }
+                            for s in alt_slots
+                        ]
+                        actions.extend(
+                            [
+                                {"action": "cancel_booking", "label": "Cancel Booking", "style": "danger"},
+                                {"action": "dismiss", "label": "Dismiss", "style": "secondary"},
+                            ]
+                        )
+                        _record_event_idempotent(
+                            db,
+                            case=case,
+                            event_type="overrun_alternatives_offered",
+                            actor_type="system",
+                            idempotency_key=outreach_idem_key,
+                            meta={
+                                "booking_id": booking_b.id,
+                                "sms_message_id": msg.id,
+                                "slot_count": len(alt_slots),
+                                "overrun_fingerprint": overrun_hash,
+                            },
+                        )
+                        _post_assistant_message(
+                            db,
+                            tenant_id=t_id,
+                            provider_id=case.provider_id,
+                            case_id=case.id,
+                            booking_id=booking_b.id,
+                            sender="assistant",
+                            text=(
+                                f"Direct delay shift for booking #{booking_b.id} conflicted or exceeded "
+                                f"{MAX_OVERRUN_SHIFT_MINUTES}m. Offered {len(alt_slots)} alternative time(s)."
+                            ),
+                            metadata={
+                                "workflow_kind": _OVERRUN_WORKFLOW_KIND,
+                                "offered_slots": alt_slots,
+                                "actions": actions,
+                            },
+                            requires_alert=should_escalate,
+                            alert_title="Reschedule Conflict — Alternatives Offered",
+                            alert_severity="urgent" if should_escalate else "normal",
+                        )
+                        summary.check_ins_sent += 1
+                        if should_escalate:
+                            summary.escalated += 1
+                else:
+                    # Zero conflict-free slots -> fail closed to operator decision, zero SMS sent
+                    ctx["workflow_kind"] = _OVERRUN_WORKFLOW_KIND
+                    ctx["overrun_delay_minutes"] = delay_minutes
+                    ctx["overrun_fingerprint"] = overrun_hash
+                    ctx["overrun_outreach_sent_for_start"] = booking_b_start.isoformat()
+                    ctx["overrun_effective_free_at"] = effective_free_at.isoformat()
+                    case.context_json = sanitize_mobile_payload(ctx)
+                    case.state = "awaiting_user_decision"
+                    case.proposed_start_time = None
+                    case.proposed_end_time = None
+                    case.offered_slots_json = []
+                    case.resolved_at = None
+                    case.resolution_reason = None
+                    case.requires_user_attention = True
+                    case.user_alert_acked_at = None
+                    case.escalated_at = case.escalated_at or now_utc
+                    case.escalation_reason = "overrun_conflict_no_slots"
+                    case.monitored_start_time = booking_b_start
+                    case.updated_at = now_utc
+
+                    _record_event_idempotent(
+                        db,
+                        case=case,
+                        event_type="overrun_conflict_no_slots",
+                        actor_type="system",
+                        idempotency_key=outreach_idem_key,
+                        meta={
+                            "booking_id": booking_b.id,
+                            "delay_minutes": delay_minutes,
+                            "overrun_fingerprint": overrun_hash,
+                        },
+                    )
+                    _post_assistant_message(
+                        db,
+                        tenant_id=t_id,
+                        provider_id=case.provider_id,
+                        case_id=case.id,
+                        booking_id=booking_b.id,
+                        sender="assistant",
+                        text=(
+                            f"Schedule overrun impacts booking #{booking_b.id}, and no conflict-free "
+                            "same-day slots are available. No SMS was sent — choose an action below."
+                        ),
+                        metadata={
+                            "workflow_kind": _OVERRUN_WORKFLOW_KIND,
+                            "actions": [
+                                {"action": "keep_slot", "label": "Keep Slot", "style": "secondary"},
+                                {"action": "cancel_booking", "label": "Cancel Booking", "style": "danger"},
+                                {"action": "dismiss", "label": "Dismiss", "style": "secondary"},
+                            ],
+                        },
+                        requires_alert=True,
+                        alert_title="Reschedule Conflict — No Slots Available",
+                        alert_severity="urgent",
+                    )
+                    summary.escalated += 1
+
+                _clear_case_lease(db, case)
+                db.commit()
+            except Exception:
+                db.rollback()
+                stale = (
+                    db.query(AppointmentWorkflowCase)
+                    .filter(AppointmentWorkflowCase.id == case.id)
+                    .first()
+                )
+                if stale is not None:
+                    stale.lease_until = None
+                    db.commit()
+                raise
 
 
 async def process_appointment_workflow_tick(
@@ -1408,6 +2296,8 @@ async def process_appointment_workflow_tick(
 
         arrival = _active_arrival_session(db, booking.id)
         if arrival is not None and arrival.arrived_at is not None:
+            if _is_overrun_delay_case(case) and arrival.room_details_sent_at is None:
+                continue
             resolved = resolve_case_on_arrival(
                 db,
                 tenant_id=case.tenant_id,
@@ -1503,6 +2393,15 @@ async def process_appointment_workflow_tick(
             tenant_configs = cfg_query.all()
 
     for cfg in tenant_configs:
+        # Phase B: Proactively detect active in-room overruns before Step 2 late-client scan
+        await _process_provider_overrun_juggling(
+            db,
+            cfg=cfg,
+            now_utc=now_utc,
+            summary=summary,
+            provider_id=provider_id,
+        )
+
         t_id = cfg.tenant_id
         grace_minutes = max(1, int(cfg.appointment_grace_minutes or 5))
         followup_interval = max(1, int(cfg.appointment_followup_interval_minutes or 10))
@@ -1554,6 +2453,11 @@ async def process_appointment_workflow_tick(
             if case.state in ("awaiting_user_decision", "failed"):
                 continue
 
+            # Guard Step 2: never send contradictory late_check_in nudges or mark no-show
+            # while a provider_overrun_delay juggle is active for this booking.
+            if _is_overrun_delay_case(case):
+                continue
+
             booking_start_utc = normalize_to_utc(booking.start_time)
 
             # Detect external manual reschedule: reset monitoring counters
@@ -1593,6 +2497,11 @@ async def process_appointment_workflow_tick(
                 .first()
             )
             if case is None or booking is None or case.state in TERMINAL_WORKFLOW_STATES:
+                continue
+
+            if _is_overrun_delay_case(case):
+                _clear_case_lease(db, case)
+                db.commit()
                 continue
 
             try:
@@ -1965,23 +2874,25 @@ async def _handle_guarded_client_workflow_reply(
         return None
     if not _workflow_booking_is_unique(db, conversation=conversation, booking=booking, now_utc=now_utc):
         raise WorkflowReplyGuardUnavailable("multiple bookings")
-    if _mentions_other_appointment(db, body=raw_body, booking=booking):
+    if _mentions_other_appointment(db, body=raw_body, booking=booking, case=case):
         raise WorkflowReplyGuardUnavailable("another appointment referenced")
     if (case.context_json or {}).get("last_processed_inbound_msg_id") == message_id:
         _queue_unbound_workflow_review(db, tenant_id=tenant_id, conversation_id=conversation_id,
                                        message_id=message_id)
         return case
     # 1. Arrival check first: if client already checked in via Arrival v2, auto-resolve
+    # (EXCEPT for provider_overrun_delay cases while Client B is waiting outside without room details)
     arrival = _active_arrival_session(db, booking.id)
     if arrival is not None and arrival.arrived_at is not None:
-        return resolve_case_on_arrival(
-            db,
-            tenant_id=case.tenant_id,
-            booking_id=booking.id,
-            now=now_utc,
-            reason="client_arrived",
-            arrival_session_id=arrival.id,
-        )
+        if not (_is_overrun_delay_case(case) and arrival.room_details_sent_at is None):
+            return resolve_case_on_arrival(
+                db,
+                tenant_id=case.tenant_id,
+                booking_id=booking.id,
+                now=now_utc,
+                reason="client_arrived",
+                arrival_session_id=arrival.id,
+            )
 
     # 2. Persist phone-scrubbed client reply in context_json (commit before OpenAI)
     scrubbed_reply = redact_phone_numbers(raw_body)
@@ -2016,6 +2927,12 @@ async def _handle_guarded_client_workflow_reply(
     expected_start, expected_end = normalize_to_utc(booking.start_time), normalize_to_utc(booking.end_time)
     expected_case_state = case.state
     offered_slots = list(case.offered_slots_json or [])
+    workflow_kind = (case.context_json or {}).get("workflow_kind")
+    proposed_start_iso = (
+        normalize_to_utc(case.proposed_start_time).isoformat()
+        if case.proposed_start_time is not None
+        else None
+    )
     db.commit()  # Ensure zero DB locks are held during OpenAI HTTP call
 
     # 4. Classify client reply via OpenAI structured JSON (fail closed on error)
@@ -2025,6 +2942,8 @@ async def _handle_guarded_client_workflow_reply(
             booking_start_iso=booking_start_iso,
             now_iso=now_utc.isoformat(),
             offered_slots=offered_slots,
+            proposed_start_iso=proposed_start_iso,
+            workflow_kind=workflow_kind,
         )
     except AppointmentWorkflowAIError:
         conversation = _lock_workflow_reply_guard(db, tenant_id=tenant_id, client_id=client_id, conversation_id=conversation_id, provider_id=provider_id, sms_account_id=sms_account_id, message_id=message_id)
@@ -2182,13 +3101,280 @@ async def _handle_guarded_client_workflow_reply(
         db.flush()
         return case
 
-    if intent in ("running_late", "accept_alternative"):
+    if intent == "decline_delay":
+        orig_start = normalize_to_utc(booking.start_time)
+        orig_end = normalize_to_utc(booking.end_time)
+        ignore_buf = bool(cfg.appointment_ignore_buffer_on_late_reschedule)
+        ctx = dict(case.context_json or {})
+        raw_free_at = ctx.get("overrun_effective_free_at")
+        try:
+            effective_free_at = (
+                normalize_to_utc(datetime.fromisoformat(str(raw_free_at).replace("Z", "+00:00")))
+                if raw_free_at
+                else now_utc
+            )
+        except ValueError:
+            effective_free_at = now_utc
+
+        alt_slots = _find_overrun_alternative_slots(
+            db,
+            booking=booking,
+            now_utc=now_utc,
+            effective_free_at=effective_free_at,
+            ignore_buffers=ignore_buf,
+            max_slots=3,
+        )
+        case.offered_slots_json = alt_slots
+        case.updated_at = now_utc
+        if alt_slots:
+            alt_case_state = case.state
+            tenant_obj = db.query(Tenant).filter(Tenant.id == case.tenant_id).first()
+            orig_time_label = _format_local_time_label(orig_start, tenant_obj)
+            provider_name, business_name, client_first, service_name = _display_context(
+                db, booking
+            )
+            db.commit()  # Commit before OpenAI HTTP call
+            try:
+                alt_sms = await _draft_first_person_sms(
+                    scenario="overrun_offer_alternatives",
+                    provider_name=provider_name,
+                    business_name=business_name,
+                    client_first_name=client_first,
+                    service_name=service_name,
+                    appointment_time_label=orig_time_label,
+                    alternative_slots=alt_slots,
+                )
+            except AppointmentWorkflowAIError:
+                conversation = _lock_workflow_reply_guard(
+                    db,
+                    tenant_id=tenant_id,
+                    client_id=client_id,
+                    conversation_id=conversation_id,
+                    provider_id=provider_id,
+                    sms_account_id=sms_account_id,
+                    message_id=message_id,
+                )
+                case = _guarded_model_failure_case(
+                    db,
+                    conversation=conversation,
+                    case_id=case_id,
+                    booking_id=booking_id,
+                    now_utc=now_utc,
+                    expected_start=orig_start,
+                    expected_end=orig_end,
+                    expected_offers=alt_slots,
+                    expected_state=alt_case_state,
+                )
+                if case is not None:
+                    _fail_case_closed(
+                        db,
+                        case=case,
+                        reason_code="ai_draft_failed",
+                        now_utc=now_utc,
+                        idempotency_key=f"inbound:{message_id}:decline_alt_draft_fail",
+                        alert_text=(
+                            f"Client declined delay for booking #{booking.id}, and AI failed to "
+                            "draft discreet alternative times SMS. Please handle manually."
+                        ),
+                    )
+                    db.flush()
+                return case
+
+            conversation = _lock_workflow_reply_guard(
+                db,
+                tenant_id=tenant_id,
+                client_id=client_id,
+                conversation_id=conversation_id,
+                provider_id=provider_id,
+                sms_account_id=sms_account_id,
+                message_id=message_id,
+            )
+            case = (
+                db.query(AppointmentWorkflowCase)
+                .populate_existing()
+                .filter(AppointmentWorkflowCase.id == case_id)
+                .first()
+            )
+            booking = (
+                db.query(Booking)
+                .populate_existing()
+                .filter(Booking.id == booking_id)
+                .first()
+            )
+            if conversation is not None and case is not None and booking is not None:
+                if (
+                    not _workflow_booking_is_unique(
+                        db, conversation=conversation, booking=booking, now_utc=now_utc
+                    )
+                    or not _workflow_case_is_unique(
+                        db, conversation=conversation, case_id=case_id, booking_id=booking_id
+                    )
+                ):
+                    raise WorkflowReplyGuardUnavailable("multiple bookings")
+            if conversation is None or case is None or booking is None:
+                raise WorkflowReplyGuardUnavailable("booking or workflow removed during draft")
+            if (
+                case.automation_paused
+                or (conversation.state or "").lower() in _HUMAN_TAKEOVER_CONVERSATION_STATES
+            ):
+                return None
+            if (
+                case.state in TERMINAL_WORKFLOW_STATES
+                or booking.status in TERMINAL_BOOKING_STATUSES
+                or normalize_to_utc(booking.start_time) != orig_start
+                or normalize_to_utc(booking.end_time) != orig_end
+                or case.state != alt_case_state
+                or case.booking_id != booking.id
+                or booking.client_id != conversation.client_id
+                or booking.provider_id != conversation.provider_id
+                or list(case.offered_slots_json or []) != alt_slots
+            ):
+                conversation.state = "needs-review"
+                _queue_unbound_workflow_review(
+                    db,
+                    tenant_id=tenant_id,
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                )
+                return None
+
+            msg, fail_code = _send_workflow_sms_fail_closed(
+                db,
+                case=case,
+                booking=booking,
+                body=alt_sms,
+                stage_key=f"overrun_decline_alt:{message_id}",
+                author_type="system",
+            )
+            if fail_code is not None or msg is None:
+                _fail_case_closed(
+                    db,
+                    case=case,
+                    reason_code=fail_code or "sms_delivery_unavailable",
+                    now_utc=now_utc,
+                    idempotency_key=f"inbound:{message_id}:decline_alt_sms_fail",
+                    alert_text=(
+                        f"Client declined delay for booking #{booking.id}: failed to send "
+                        f"alternative slots SMS ({fail_code or 'sms_delivery_unavailable'})."
+                    ),
+                )
+                db.flush()
+                return case
+
+            case.state = "negotiating"
+            case.proposed_start_time = None
+            case.proposed_end_time = None
+            arrival_b = _active_arrival_session(db, booking.id)
+            if arrival_b is not None:
+                _mirror_workflow_sms_to_arrival_chat(
+                    db,
+                    arrival=arrival_b,
+                    tenant_id=case.tenant_id,
+                    body=alt_sms,
+                    now_utc=now_utc,
+                )
+            actions = [
+                {
+                    "action": "accept_slot",
+                    "slot_index": s["index"],
+                    "label": f"Move to {s['label']}",
+                    "style": "primary",
+                }
+                for s in alt_slots
+            ]
+            actions.extend(
+                [
+                    {"action": "cancel_booking", "label": "Cancel Booking", "style": "danger"},
+                    {"action": "dismiss", "label": "Dismiss", "style": "secondary"},
+                ]
+            )
+            should_escalate = bool(cfg.appointment_escalate_on_conflict)
+            case.requires_user_attention = should_escalate
+            if should_escalate:
+                case.user_alert_acked_at = None
+                case.escalated_at = case.escalated_at or now_utc
+                case.escalation_reason = "overrun_delay_declined_alternatives_offered"
+            _record_event_idempotent(
+                db,
+                case=case,
+                event_type="overrun_alternatives_offered",
+                actor_type="system",
+                idempotency_key=f"inbound:{message_id}:decline_alternatives",
+                meta={"sms_message_id": msg.id, "slot_count": len(alt_slots)},
+            )
+            _post_assistant_message(
+                db,
+                tenant_id=case.tenant_id,
+                provider_id=case.provider_id,
+                case_id=case.id,
+                booking_id=booking.id,
+                sender="assistant",
+                text=(
+                    f"Client declined delay for booking #{booking.id}. "
+                    f"Offered {len(alt_slots)} alternative time(s)."
+                ),
+                metadata={"intent": intent, "offered_slots": alt_slots, "actions": actions},
+                requires_alert=should_escalate,
+                alert_title="Reschedule Conflict — Alternatives Offered",
+                alert_severity="urgent" if should_escalate else "normal",
+            )
+            db.flush()
+            return case
+
+        # No alternative slots available -> fail closed to operator decision, zero SMS sent
+        case.state = "awaiting_user_decision"
+        case.requires_user_attention = True
+        case.user_alert_acked_at = None
+        case.escalated_at = case.escalated_at or now_utc
+        case.escalation_reason = "overrun_delay_declined_no_slots"
+        case.updated_at = now_utc
+        _record_event_idempotent(
+            db,
+            case=case,
+            event_type="overrun_delay_declined_no_slots",
+            actor_type="customer",
+            idempotency_key=f"inbound:{message_id}:decline_no_slots",
+            meta={"booking_id": booking.id, "sms_message_id": message_id},
+        )
+        _post_assistant_message(
+            db,
+            tenant_id=case.tenant_id,
+            provider_id=case.provider_id,
+            case_id=case.id,
+            booking_id=booking.id,
+            sender="assistant",
+            text=(
+                f"Client declined the proposed delay for booking #{booking.id} and no "
+                "conflict-free same-day alternatives are available. Choose an action below."
+            ),
+            metadata={
+                "intent": intent,
+                "actions": [
+                    {"action": "keep_slot", "label": "Keep Slot", "style": "secondary"},
+                    {"action": "cancel_booking", "label": "Cancel Booking", "style": "danger"},
+                    {"action": "dismiss", "label": "Dismiss", "style": "secondary"},
+                ],
+            },
+            requires_alert=True,
+            alert_title="Reschedule Conflict — No Slots Available",
+            alert_severity="urgent",
+        )
+        db.flush()
+        return case
+
+    if intent in ("running_late", "accept_alternative", "accept_delay"):
         orig_start = normalize_to_utc(booking.start_time)
         orig_end = normalize_to_utc(booking.end_time)
         duration = orig_end - orig_start
+        is_overrun_case = _is_overrun_delay_case(case)
 
         proposed_start: Optional[datetime] = None
         proposed_end: Optional[datetime] = None
+
+        if intent == "accept_delay":
+            if case.proposed_start_time is not None and case.proposed_end_time is not None:
+                proposed_start = normalize_to_utc(case.proposed_start_time)
+                proposed_end = normalize_to_utc(case.proposed_end_time)
 
         if intent == "accept_alternative" and offered_slots:
             if chosen_slot_index is None and len(offered_slots) > 1:
@@ -2220,7 +3406,7 @@ async def _handle_guarded_client_workflow_reply(
             case.proposed_end_time = proposed_end
 
         if (
-            bool(cfg.appointment_auto_reschedule_enabled)
+            (bool(cfg.appointment_auto_reschedule_enabled) or intent == "accept_delay")
             and proposed_start is not None
             and proposed_end is not None
         ):
@@ -2239,29 +3425,60 @@ async def _handle_guarded_client_workflow_reply(
                 )
             except AppointmentWorkflowConflictError:
                 # Slot conflict -> find up to 3 same-day alternative slots & negotiate
-                alt_slots = _find_alternative_slots(
-                    db,
-                    booking=booking,
-                    now_utc=now_utc,
-                    ignore_buffers=ignore_buf,
-                    max_slots=3,
-                )
+                if is_overrun_case:
+                    raw_free_at = (case.context_json or {}).get("overrun_effective_free_at")
+                    try:
+                        effective_free_at = (
+                            normalize_to_utc(
+                                datetime.fromisoformat(str(raw_free_at).replace("Z", "+00:00"))
+                            )
+                            if raw_free_at
+                            else now_utc
+                        )
+                    except ValueError:
+                        effective_free_at = now_utc
+                    alt_slots = _find_overrun_alternative_slots(
+                        db,
+                        booking=booking,
+                        now_utc=now_utc,
+                        effective_free_at=effective_free_at,
+                        ignore_buffers=ignore_buf,
+                        max_slots=3,
+                    )
+                else:
+                    alt_slots = _find_alternative_slots(
+                        db,
+                        booking=booking,
+                        now_utc=now_utc,
+                        ignore_buffers=ignore_buf,
+                        max_slots=3,
+                    )
                 case.offered_slots_json = alt_slots
                 case.updated_at = now_utc
                 if alt_slots:
                     alt_case_state = case.state
+                    tenant_obj = (
+                        db.query(Tenant).filter(Tenant.id == case.tenant_id).first()
+                        if is_overrun_case
+                        else None
+                    )
+                    orig_time_label = (
+                        _format_local_time_label(orig_start, tenant_obj)
+                        if is_overrun_case
+                        else orig_start.strftime("%H:%M UTC")
+                    )
                     provider_name, business_name, client_first, service_name = _display_context(
                         db, booking
                     )
                     db.commit()  # Commit before OpenAI HTTP call
                     try:
                         alt_sms = await _draft_first_person_sms(
-                            scenario="offer_alternatives",
+                            scenario="overrun_offer_alternatives" if is_overrun_case else "offer_alternatives",
                             provider_name=provider_name,
                             business_name=business_name,
                             client_first_name=client_first,
                             service_name=service_name,
-                            appointment_time_label=orig_start.strftime("%H:%M UTC"),
+                            appointment_time_label=orig_time_label,
                             alternative_slots=alt_slots,
                         )
                     except AppointmentWorkflowAIError:
@@ -2337,6 +3554,16 @@ async def _handle_guarded_client_workflow_reply(
                         return case
 
                     case.state = "negotiating"
+                    if is_overrun_case:
+                        arrival_b = _active_arrival_session(db, booking.id)
+                        if arrival_b is not None:
+                            _mirror_workflow_sms_to_arrival_chat(
+                                db,
+                                arrival=arrival_b,
+                                tenant_id=case.tenant_id,
+                                body=alt_sms,
+                                now_utc=now_utc,
+                            )
                     actions = [
                         {
                             "action": "accept_slot",
@@ -2357,11 +3584,15 @@ async def _handle_guarded_client_workflow_reply(
                     if should_escalate:
                         case.user_alert_acked_at = None
                         case.escalated_at = case.escalated_at or now_utc
-                        case.escalation_reason = "reschedule_conflict_alternatives_offered"
+                        case.escalation_reason = (
+                            "overrun_conflict_alternatives_offered"
+                            if is_overrun_case
+                            else "reschedule_conflict_alternatives_offered"
+                        )
                     _record_event_idempotent(
                         db,
                         case=case,
-                        event_type="alternatives_offered",
+                        event_type="overrun_alternatives_offered" if is_overrun_case else "alternatives_offered",
                         actor_type="system",
                         idempotency_key=f"inbound:{message_id}:alternatives",
                         meta={
@@ -2377,7 +3608,7 @@ async def _handle_guarded_client_workflow_reply(
                         booking_id=booking.id,
                         sender="assistant",
                         text=(
-                            f"Booking #{booking.id} late reschedule conflicted. "
+                            f"Booking #{booking.id} reschedule conflicted. "
                             f"Offered {len(alt_slots)} alternative time(s) to the client."
                         ),
                         metadata={"intent": intent, "offered_slots": alt_slots, "actions": actions},
@@ -2392,11 +3623,15 @@ async def _handle_guarded_client_workflow_reply(
                     case.requires_user_attention = True
                     case.user_alert_acked_at = None
                     case.escalated_at = case.escalated_at or now_utc
-                    case.escalation_reason = "reschedule_conflict_no_slots"
+                    case.escalation_reason = (
+                        "overrun_conflict_no_slots"
+                        if is_overrun_case
+                        else "reschedule_conflict_no_slots"
+                    )
                     _record_event_idempotent(
                         db,
                         case=case,
-                        event_type="reschedule_conflict_no_slots",
+                        event_type="overrun_conflict_no_slots" if is_overrun_case else "reschedule_conflict_no_slots",
                         actor_type="system",
                         idempotency_key=f"inbound:{message_id}:no_slots",
                         meta={"booking_id": booking.id},
@@ -2409,7 +3644,7 @@ async def _handle_guarded_client_workflow_reply(
                         booking_id=booking.id,
                         sender="assistant",
                         text=(
-                            f"Booking #{booking.id} late reschedule conflicted and no same-day "
+                            f"Booking #{booking.id} reschedule conflicted and no same-day "
                             "alternative slots are available. Choose an action below."
                         ),
                         metadata={
@@ -2426,14 +3661,34 @@ async def _handle_guarded_client_workflow_reply(
                     db.flush()
                     return case
 
-            # Autonomous reschedule succeeded! Draft & send confirmation SMS with /a/{code} link
+            # Autonomous reschedule succeeded! Clear overrun flag if applicable, then draft & send confirmation SMS
+            if is_overrun_case:
+                ctx_done = dict(case.context_json or {})
+                ctx_done.pop("workflow_kind", None)
+                ctx_done["overrun_juggle_completed"] = True
+                case.context_json = sanitize_mobile_payload(ctx_done)
+
             arrival_link = _get_active_arrival_link(
                 db, tenant_id=case.tenant_id, booking_id=booking.id
             )
             provider_name, business_name, client_first, service_name = _display_context(
                 db, booking
             )
-            new_time_label = proposed_start.strftime("%H:%M UTC")
+            tenant_obj = (
+                db.query(Tenant).filter(Tenant.id == case.tenant_id).first()
+                if is_overrun_case
+                else None
+            )
+            new_time_label = (
+                _format_local_time_label(proposed_start, tenant_obj)
+                if is_overrun_case
+                else proposed_start.strftime("%H:%M UTC")
+            )
+            orig_time_label = (
+                _format_local_time_label(orig_start, tenant_obj)
+                if is_overrun_case
+                else orig_start.strftime("%H:%M UTC")
+            )
             confirm_case_state = case.state
             confirm_offered_slots = list(case.offered_slots_json or [])
             pending_notice = _post_assistant_message(
@@ -2454,7 +3709,7 @@ async def _handle_guarded_client_workflow_reply(
                     business_name=business_name,
                     client_first_name=client_first,
                     service_name=service_name,
-                    appointment_time_label=orig_start.strftime("%H:%M UTC"),
+                    appointment_time_label=orig_time_label,
                     new_time_label=new_time_label,
                     arrival_link=arrival_link,
                 )
@@ -2536,6 +3791,17 @@ async def _handle_guarded_client_workflow_reply(
                 )
                 db.flush()
                 return case
+
+            if is_overrun_case:
+                arrival_b = _active_arrival_session(db, booking.id)
+                if arrival_b is not None:
+                    _mirror_workflow_sms_to_arrival_chat(
+                        db,
+                        arrival=arrival_b,
+                        tenant_id=case.tenant_id,
+                        body=confirm_sms,
+                        now_utc=now_utc,
+                    )
 
             pending_notice = db.query(AppointmentAssistantMessage).filter(
                 AppointmentAssistantMessage.id == pending_notice_id,
@@ -2739,9 +4005,12 @@ def reschedule_booking_atomically(
             "Requested new time overlaps a provider blocked period."
         )
 
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    tenant_tz = resolve_tenant_timezone(tenant)
     orig_start_utc = normalize_to_utc(booking.start_time)
     orig_end_utc = normalize_to_utc(booking.end_time)
-    orig_date = orig_start_utc.date()
+    orig_local_date = orig_start_utc.astimezone(tenant_tz).date()
+    new_local_date = new_start_utc.astimezone(tenant_tz).date()
     orig_status = booking.status
 
     raw_mode = getattr(booking, "service_mode", None)
@@ -2775,14 +4044,13 @@ def reschedule_booking_atomically(
             scheduling_service.release_resources(db, booking=booking, commit=False)
             scheduling_service.allocate_resources(db, booking=booking, commit=False)
 
-            new_date = new_start_utc.date()
             if not apply_buffer_override:
                 recalculate_provider_itinerary(
-                    db, provider_id=booking.provider_id, target_date=new_date
+                    db, provider_id=booking.provider_id, target_date=new_local_date
                 )
-            if orig_date != new_date:
+            if orig_local_date != new_local_date:
                 recalculate_provider_itinerary(
-                    db, provider_id=booking.provider_id, target_date=orig_date
+                    db, provider_id=booking.provider_id, target_date=orig_local_date
                 )
 
             payload = {
