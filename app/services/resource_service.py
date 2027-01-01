@@ -23,6 +23,42 @@ from ..models import (
 from ..core.state_machine import BookingStatus
 
 
+def lock_resources_for_service(
+    db: Session,
+    *,
+    tenant_id: int,
+    service_id: int,
+    location_id: Optional[int] = None,
+) -> List[Resource]:
+    """Acquire FOR UPDATE locks on active candidate resources in ascending ID order.
+
+    Executed as a standalone query without joinedload outer joins so PostgreSQL
+    FOR UPDATE never fails on nullable outer-joined tables.
+    """
+    required_types = [
+        row[0]
+        for row in (
+            db.query(ServiceResourceRequirement.resource_type)
+            .filter(ServiceResourceRequirement.service_id == service_id)
+            .all()
+        )
+        if row[0] is not None
+    ]
+    if not required_types:
+        return []
+
+    query = db.query(Resource).filter(
+        Resource.tenant_id == tenant_id,
+        Resource.type.in_(required_types),
+        Resource.active.is_(True),
+    )
+    if location_id is not None:
+        query = query.filter(
+            (Resource.location_id.is_(None)) | (Resource.location_id == location_id)
+        )
+    return query.order_by(Resource.id.asc()).with_for_update().all()
+
+
 def find_available_resources(
     db: Session,
     *,
@@ -77,7 +113,7 @@ def find_available_resources(
             used = 0
             for allocation in res.allocations:
                 booking = allocation.booking
-                if booking.status == BookingStatus.CANCELLED:
+                if booking.status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW):
                     continue
                 # Check overlap: booking.start_time < end_time and booking.end_time > start_time
                 if booking.start_time < end_time and booking.end_time > start_time:

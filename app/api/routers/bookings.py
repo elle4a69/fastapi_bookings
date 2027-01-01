@@ -12,6 +12,10 @@ from ...core.pagination import paginate_query, pagination_params
 from ...core.state_machine import BookingStatus, is_valid_transition
 from ...core.capability_validator import validate_booking_service_mode, ServiceModeValidationError
 from ...services import scheduling_service, slot_allocation_service
+from ...services.booking.booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+)
 from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...models.booking import Booking as BookingModel
@@ -44,6 +48,10 @@ _ADMIN_STATUS_TO_BOOKING_STATUS: dict[str, BookingStatus] = {
     "no_show": BookingStatus.NO_SHOW,
     "cancelled": BookingStatus.CANCELLED,
 }
+
+
+def _raise_http_from_command_error(exc: BookingCommandError) -> None:
+    raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 def _enrich_bookings(
@@ -290,92 +298,34 @@ def create_booking(
     except ServiceModeValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    # 7. Atomic Conflict & Buffer Validation
-    buf_before, buf_after = resolve_effective_buffers(service_obj, booking_in.service_mode)
-    padded_start = start_time - timedelta(minutes=buf_before)
-    padded_end = end_time + timedelta(minutes=buf_after)
-
-    active_bookings = (
-        db.query(BookingModel)
-        .filter(
-            BookingModel.provider_id == provider_obj.id,
-            BookingModel.status != BookingStatus.CANCELLED,
-            BookingModel.start_time < padded_end,
-            BookingModel.end_time > padded_start,
-        )
-        .all()
-    )
-
-    for b in active_bookings:
-        b_start = b.start_time.replace(tzinfo=timezone.utc) if b.start_time.tzinfo is None else b.start_time
-        b_end = b.end_time.replace(tzinfo=timezone.utc) if b.end_time.tzinfo is None else b.end_time
-        b_buf_before, b_buf_after = resolve_effective_buffers(
-            b.service, getattr(b, "service_mode", "in_call")
-        )
-        b_blocked_start = b_start - timedelta(minutes=b_buf_before)
-        b_blocked_end = b_end + timedelta(minutes=b_buf_after)
-
-        if b_blocked_start < end_time and b_blocked_end > start_time:
-            if booking_in.idempotency_key and b.idempotency_key == booking_in.idempotency_key:
-                return {"ok": True, "data": b}
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="The requested time slot is no longer available.",
-            )
-
-    # 8. Check BlockedTime
-    blocked_time = (
-        db.query(BlockedTime)
-        .filter(
-            BlockedTime.tenant_id == current_user.tenant_id,
-            BlockedTime.active.is_(True),
-            (BlockedTime.provider_id == provider_obj.id) | (BlockedTime.provider_id.is_(None)),
-            BlockedTime.start_time < end_time,
-            BlockedTime.end_time > start_time,
-        )
-        .first()
-    )
-    if blocked_time:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="The requested time slot is blocked by provider schedule.",
-        )
-
-    # 9. Atomic single-transaction booking, slot allocation, and resource reservation
-    booking_dict = booking_in.model_dump(exclude={"client_email", "client_phone"})
-    booking_dict["start_time"] = start_time
-    booking_dict["end_time"] = end_time
-
-    booking = BookingModel(tenant_id=current_user.tenant_id, **booking_dict)
-    db.add(booking)
-    db.flush()
-
+    # 7. Atomic single-transaction booking, slot allocation, resource reservation, outbox, and itinerary via BookingCommandService
     try:
-        slot_allocation_service.create_allocations_for_booking(
-            db, booking=booking, buffer_before=buf_before, buffer_after=buf_after
+        booking = BookingCommandService.create_booking(
+            db,
+            tenant_id=current_user.tenant_id,
+            client_id=booking_in.client_id,
+            provider_id=booking_in.provider_id,
+            service_id=booking_in.service_id,
+            start_time=start_time,
+            end_time=end_time,
+            location_id=booking_in.location_id,
+            client_name=booking_in.client_name,
+            notes=booking_in.notes,
+            idempotency_key=booking_in.idempotency_key,
+            status=BookingStatus.PENDING,
+            service_mode=booking_in.service_mode,
+            client_suburb=booking_in.client_suburb,
+            client_postcode=booking_in.client_postcode,
+            service_address=booking_in.service_address,
+            chargeable_travel_distance_km=booking_in.chargeable_travel_distance_km,
+            chargeable_travel_fee=booking_in.chargeable_travel_fee,
+            check_blocked_time=True,
+            source="admin_api",
         )
-        scheduling_service.allocate_resources(db, booking=booking, commit=False)
-
-        payload = {
-            "id": booking.id,
-            "client_id": booking.client_id,
-            "provider_id": booking.provider_id,
-            "service_id": booking.service_id,
-            "start_time": booking.start_time.isoformat() if booking.start_time else None,
-            "end_time": booking.end_time.isoformat() if booking.end_time else None,
-            "status": booking.status,
-        }
-        create_outbox_event(db, "booking.created", payload, tenant_id=current_user.tenant_id)
-
-        # Trigger dynamic itinerary recalculation
-        if booking.start_time:
-            recalculate_provider_itinerary(
-                db,
-                provider_id=booking.provider_id,
-                target_date=booking.start_time.date(),
-            )
-
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     except IntegrityError as exc:
         db.rollback()
         if booking_in.idempotency_key:
@@ -395,9 +345,8 @@ def create_booking(
                 detail="The requested time slot or buffer has just been booked. Please select another available time.",
             )
         logger.error(
-            "Unrelated database integrity error during admin booking creation (tenant_id=%s, booking_id=%s): %s",
+            "Unrelated database integrity error during admin booking creation (tenant_id=%s): %s",
             current_user.tenant_id,
-            booking.id,
             exc,
             exc_info=True,
         )
@@ -408,9 +357,8 @@ def create_booking(
     except Exception as exc:
         db.rollback()
         logger.error(
-            "Unexpected error during admin booking creation transaction (tenant_id=%s, booking_id=%s): %s",
+            "Unexpected error during admin booking creation transaction (tenant_id=%s): %s",
             current_user.tenant_id,
-            booking.id,
             exc,
             exc_info=True,
         )
@@ -505,100 +453,22 @@ def update_booking(
         if not loc_check:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Location not found")
 
-    # Lock affected Provider row(s) in deterministic ascending ID order to prevent deadlocks
-    affected_provider_ids = sorted(
-        {pid for pid in (orig_provider_id, update_data.get("provider_id")) if pid is not None}
-    )
-    if affected_provider_ids:
-        (
-            db.query(Provider)
-            .filter(
-                Provider.id.in_(affected_provider_ids),
-                Provider.tenant_id == current_user.tenant_id,
-            )
-            .order_by(Provider.id.asc())
-            .with_for_update()
-            .all()
-        )
-
-    # Validate status transitions if provided
-    if "status" in update_data:
-        new_status = update_data["status"]
-        if not is_valid_transition(booking.status, new_status):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot transition from {booking.status} to {new_status}",
-            )
-
-    reallocation_needed = any(
-        k in update_data for k in ("start_time", "end_time", "provider_id", "service_id", "service_mode")
-    )
-
-    for field, value in update_data.items():
-        setattr(booking, field, value)
-
-    if booking.status == BookingStatus.CANCELLED:
-        slot_allocation_service.release_allocations_for_booking(db, booking.id)
-        scheduling_service.release_resources(db, booking=booking, commit=False)
-    elif reallocation_needed and booking.start_time and booking.end_time:
-        new_start = (
-            booking.start_time.replace(tzinfo=timezone.utc)
-            if booking.start_time.tzinfo is None
-            else booking.start_time.astimezone(timezone.utc)
-        )
-        new_end = (
-            booking.end_time.replace(tzinfo=timezone.utc)
-            if booking.end_time.tzinfo is None
-            else booking.end_time.astimezone(timezone.utc)
-        )
-        if new_end <= new_start:
-            db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="End time must be after start time.",
-            )
-        service_obj = (
-            db.query(Service)
-            .filter(Service.id == booking.service_id, Service.tenant_id == current_user.tenant_id)
-            .first()
-        )
-        buf_before, buf_after = resolve_effective_buffers(
-            service_obj, getattr(booking, "service_mode", "in_call")
-        )
-        try:
-            scheduling_service.release_resources(db, booking=booking, commit=False)
-            slot_allocation_service.reschedule_allocations_for_booking(
-                db,
-                booking=booking,
-                new_start=new_start,
-                new_end=new_end,
-                buffer_before=buf_before,
-                buffer_after=buf_after,
-            )
-            scheduling_service.allocate_resources(db, booking=booking, commit=False)
-        except IntegrityError as exc:
-            db.rollback()
-            if slot_allocation_service.is_slot_allocation_conflict(exc):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="The requested time slot is no longer available. Please select another time.",
-                )
-            raise
-        except HTTPException:
-            db.rollback()
-            raise
-
-    # Recalculate dynamic itinerary if relevant attributes changed
-    if booking.start_time:
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
-    if orig_date and (
-        orig_date != (booking.start_time.date() if booking.start_time else None)
-        or orig_provider_id != booking.provider_id
-    ):
-        recalculate_provider_itinerary(db, provider_id=orig_provider_id, target_date=orig_date)
-
+    scoped_provider_id = current_user.provider_id if current_user.role == "provider" else None
     try:
+        booking = BookingCommandService.update_booking_details(
+            db,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            updates=update_data,
+            expected_version=update_data.get("expected_version"),
+            scoped_provider_id=scoped_provider_id,
+            actor_user_id=current_user.id,
+            source="admin_update",
+        )
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     except IntegrityError as exc:
         db.rollback()
         if slot_allocation_service.is_slot_allocation_conflict(exc):
@@ -606,6 +476,9 @@ def update_booking(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The requested time slot is no longer available. Please select another time.",
             )
+        raise
+    except HTTPException:
+        db.rollback()
         raise
     db.refresh(booking)
     if orig_status != BookingStatus.CONFIRMED and booking.status == BookingStatus.CONFIRMED:
@@ -639,98 +512,23 @@ def update_booking_admin_status(
     current_user=Depends(get_current_admin),
 ) -> dict:
     """Admin-only operational status override mapping directly onto BookingStatus."""
-    booking = (
-        db.query(BookingModel)
-        .filter(
-            BookingModel.id == booking_id,
-            BookingModel.tenant_id == current_user.tenant_id,
-        )
-        .first()
-    )
-    if not booking:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-
-    if booking.provider_id is not None:
-        (
-            db.query(Provider)
-            .filter(
-                Provider.id == booking.provider_id,
-                Provider.tenant_id == current_user.tenant_id,
-            )
-            .with_for_update()
-            .first()
-        )
-
-    orig_status = booking.status
     target_status = _ADMIN_STATUS_TO_BOOKING_STATUS[payload.status]
-    booking.status = target_status
-
     try:
-        db.flush()
-        if target_status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW):
-            slot_allocation_service.release_allocations_for_booking(db, booking.id)
-            scheduling_service.release_resources(db, booking=booking, commit=False)
-        elif orig_status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW) and booking.start_time and booking.end_time:
-            service_obj = (
-                db.query(Service)
-                .filter(
-                    Service.id == booking.service_id,
-                    Service.tenant_id == current_user.tenant_id,
-                )
-                .first()
-            )
-            buf_before, buf_after = resolve_effective_buffers(
-                service_obj, getattr(booking, "service_mode", "in_call")
-            )
-            slot_allocation_service.create_allocations_for_booking(
-                db,
-                booking=booking,
-                buffer_before=buf_before,
-                buffer_after=buf_after,
-            )
-            scheduling_service.allocate_resources(db, booking=booking, commit=False)
-            db.flush()
-    except IntegrityError as exc:
-        db.rollback()
-        err_lower = str(exc).lower()
-        if slot_allocation_service.is_slot_allocation_conflict(exc) or (
-            "provider_id" in err_lower and "start_time" in err_lower
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="The requested time slot is no longer available.",
-            ) from None
-        raise
-    except HTTPException:
-        db.rollback()
-        raise
-
-    if booking.start_time and booking.provider_id is not None:
-        recalculate_provider_itinerary(
+        booking = BookingCommandService.transition_status(
             db,
-            provider_id=booking.provider_id,
-            target_date=booking.start_time.date(),
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            target_status=target_status,
+            expected_version=payload.expected_version,
+            allow_admin_reopen=True,
+            reason=payload.reason or f"admin_status:{payload.status}",
+            actor_user_id=current_user.id,
+            source="admin_status",
         )
-
-    event_payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status,
-        "admin_status": payload.status,
-    }
-    create_outbox_event(
-        db,
-        f"booking.{target_status.value}",
-        event_payload,
-        tenant_id=booking.tenant_id,
-    )
-
-    try:
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     except IntegrityError as exc:
         db.rollback()
         if slot_allocation_service.is_slot_allocation_conflict(exc):
@@ -738,6 +536,9 @@ def update_booking_admin_status(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The requested time slot is no longer available.",
             ) from None
+        raise
+    except HTTPException:
+        db.rollback()
         raise
 
     db.refresh(booking)
@@ -768,30 +569,21 @@ def confirm_booking(
     current_user = Depends(get_current_staff),
 ) -> dict:
     """Confirm a pending booking."""
-    booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
-    if not booking:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if current_user.role == "provider" and booking.provider_id != current_user.provider_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another provider's booking")
-    if not is_valid_transition(booking.status, BookingStatus.CONFIRMED):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid status transition")
-    booking.status = BookingStatus.CONFIRMED
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status
-    }
-    create_outbox_event(db, "booking.confirmed", payload, tenant_id=booking.tenant_id)
-
-    # Trigger dynamic itinerary recalculation
-    if booking.start_time:
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
-
-    db.commit()
+    scoped_provider_id = current_user.provider_id if current_user.role == "provider" else None
+    try:
+        booking = BookingCommandService.transition_status(
+            db,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            target_status=BookingStatus.CONFIRMED,
+            scoped_provider_id=scoped_provider_id,
+            actor_user_id=current_user.id,
+            source="api_confirm",
+        )
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     db.refresh(booking)
     from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
     enqueue_booking_confirmation_sms(db, booking)
@@ -817,25 +609,21 @@ def start_booking(
     current_user = Depends(get_current_staff),
 ) -> dict:
     """Mark a booking as in-progress."""
-    booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
-    if not booking:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if current_user.role == "provider" and booking.provider_id != current_user.provider_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another provider's booking")
-    if not is_valid_transition(booking.status, BookingStatus.IN_PROGRESS):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot transition from {booking.status} to in_progress")
-    booking.status = BookingStatus.IN_PROGRESS
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status
-    }
-    create_outbox_event(db, "booking.in_progress", payload, tenant_id=booking.tenant_id)
-    db.commit()
+    scoped_provider_id = current_user.provider_id if current_user.role == "provider" else None
+    try:
+        booking = BookingCommandService.transition_status(
+            db,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            target_status=BookingStatus.IN_PROGRESS,
+            scoped_provider_id=scoped_provider_id,
+            actor_user_id=current_user.id,
+            source="api_start",
+        )
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     db.refresh(booking)
     return {"ok": True, "data": booking}
 
@@ -849,34 +637,21 @@ def cancel_booking(
     current_user = Depends(get_current_staff),
 ) -> dict:
     """Cancel a booking."""
-    booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
-    if not booking:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if current_user.role == "provider" and booking.provider_id != current_user.provider_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another provider's booking")
-    if not is_valid_transition(booking.status, BookingStatus.CANCELLED):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid status transition")
-    # Update status and release slot allocations and resources
-    booking.status = BookingStatus.CANCELLED
-    db.flush()
-    slot_allocation_service.release_allocations_for_booking(db, booking.id)
-    scheduling_service.release_resources(db, booking=booking, commit=False)
-
-    # Trigger dynamic itinerary recalculation
-    if booking.start_time:
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
-
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status
-    }
-    create_outbox_event(db, "booking.cancelled", payload, tenant_id=booking.tenant_id)
-    db.commit()
+    scoped_provider_id = current_user.provider_id if current_user.role == "provider" else None
+    try:
+        booking = BookingCommandService.transition_status(
+            db,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            target_status=BookingStatus.CANCELLED,
+            scoped_provider_id=scoped_provider_id,
+            actor_user_id=current_user.id,
+            source="api_cancel",
+        )
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     db.refresh(booking)
     arrival_event_broker.publish_tenant_event(
         booking.tenant_id,
@@ -899,27 +674,21 @@ def complete_booking(
     current_user = Depends(get_current_staff),
 ) -> dict:
     """Mark a booking as completed."""
-    booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
-    if not booking:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if current_user.role == "provider" and booking.provider_id != current_user.provider_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another provider's booking")
-    if not is_valid_transition(booking.status, BookingStatus.COMPLETED):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid status transition")
-    booking.status = BookingStatus.COMPLETED
-    # Resources can be considered released at the time the booking is completed
-    scheduling_service.release_resources(db, booking=booking, commit=False)
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status
-    }
-    create_outbox_event(db, "booking.completed", payload, tenant_id=booking.tenant_id)
-    db.commit()
+    scoped_provider_id = current_user.provider_id if current_user.role == "provider" else None
+    try:
+        booking = BookingCommandService.transition_status(
+            db,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            target_status=BookingStatus.COMPLETED,
+            scoped_provider_id=scoped_provider_id,
+            actor_user_id=current_user.id,
+            source="api_complete",
+        )
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     db.refresh(booking)
     return {"ok": True, "data": booking}
 
@@ -932,28 +701,27 @@ def noshow_booking(
     current_user = Depends(get_current_staff),
 ) -> dict:
     """Mark a booking as no‑show."""
-    booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
-    if not booking:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if current_user.role == "provider" and booking.provider_id != current_user.provider_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot modify another provider's booking")
-    if not is_valid_transition(booking.status, BookingStatus.NO_SHOW):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid status transition")
-    booking.status = BookingStatus.NO_SHOW
-    # Release resources on no-show to free up capacity
-    scheduling_service.release_resources(db, booking=booking, commit=False)
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status
-    }
-    create_outbox_event(db, "booking.no_show", payload, tenant_id=booking.tenant_id)
-    db.commit()
+    scoped_provider_id = current_user.provider_id if current_user.role == "provider" else None
+    try:
+        booking = BookingCommandService.transition_status(
+            db,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
+            target_status=BookingStatus.NO_SHOW,
+            scoped_provider_id=scoped_provider_id,
+            actor_user_id=current_user.id,
+            source="api_noshow",
+        )
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     db.refresh(booking)
+    arrival_event_broker.publish_tenant_event(
+        booking.tenant_id,
+        "calendar_refresh",
+        {"booking_id": booking.id},
+    )
     background_tasks.add_task(
         run_booking_google_calendar_sync_in_background,
         booking.id,
@@ -976,52 +744,33 @@ def reschedule_booking(
     Allows admin rescheduling from PENDING, CONFIRMED, or RESCHEDULED without a
     30-minute lockout, preserving CONFIRMED (or PENDING if still PENDING).
     """
-    booking = db.query(BookingModel).filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id).first()
-    if not booking:
+    existing = (
+        db.query(BookingModel)
+        .filter(BookingModel.id == booking_id, BookingModel.tenant_id == current_user.tenant_id)
+        .first()
+    )
+    if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
-    if booking.status not in {BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.RESCHEDULED}:
+    if existing.status not in {BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.RESCHEDULED}:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid status transition")
 
-    # Preserve CONFIRMED (or PENDING if still PENDING) and atomically update slot allocations and resources
-    orig_date = booking.start_time.date() if booking.start_time else None
-    booking.status = (
-        BookingStatus.PENDING
-        if booking.status == BookingStatus.PENDING
-        else BookingStatus.CONFIRMED
-    )
-    buf_before, buf_after = resolve_effective_buffers(
-        booking.service, getattr(booking, "service_mode", "in_call")
-    )
-
     try:
-        slot_allocation_service.reschedule_allocations_for_booking(
+        booking = BookingCommandService.reschedule_booking(
             db,
-            booking=booking,
+            tenant_id=current_user.tenant_id,
+            booking_id=booking_id,
             new_start=reschedule_in.new_start,
             new_end=reschedule_in.new_end,
-            buffer_before=buf_before,
-            buffer_after=buf_after,
+            expected_version=reschedule_in.expected_version,
+            preserve_confirmed_or_pending=True,
+            check_blocked_time=True,
+            actor_user_id=current_user.id,
+            source="admin_reschedule",
         )
-        scheduling_service.release_resources(db, booking=booking, commit=False)
-        scheduling_service.allocate_resources(db, booking=booking, commit=False)
-
-        # Trigger dynamic itinerary recalculation
-        new_date = reschedule_in.new_start.date()
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=new_date)
-        if orig_date and orig_date != new_date:
-            recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=orig_date)
-
-        payload = {
-            "id": booking.id,
-            "client_id": booking.client_id,
-            "provider_id": booking.provider_id,
-            "service_id": booking.service_id,
-            "start_time": booking.start_time.isoformat() if booking.start_time else None,
-            "end_time": booking.end_time.isoformat() if booking.end_time else None,
-            "status": booking.status,
-        }
-        create_outbox_event(db, "booking.rescheduled", payload, tenant_id=current_user.tenant_id)
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        _raise_http_from_command_error(exc)
     except IntegrityError as exc:
         db.rollback()
         if slot_allocation_service.is_slot_allocation_conflict(exc):
@@ -1032,7 +781,7 @@ def reschedule_booking(
         logger.error(
             "Unrelated database integrity error during booking reschedule (tenant_id=%s, booking_id=%s): %s",
             current_user.tenant_id,
-            booking.id,
+            booking_id,
             exc,
             exc_info=True,
         )
@@ -1045,7 +794,7 @@ def reschedule_booking(
         logger.error(
             "Unexpected error during booking reschedule transaction (tenant_id=%s, booking_id=%s): %s",
             current_user.tenant_id,
-            booking.id,
+            booking_id,
             exc,
             exc_info=True,
         )

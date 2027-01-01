@@ -1,0 +1,80 @@
+# Booking Engine & Lifecycle Upgrade (`docs/booking_upgrade/`)
+
+## 1. Purpose & Scope
+
+This module documents the architecture, baseline state, requirements traceability, open owner policy decisions, and phased implementation plans for the **FastAPI Bookings Master Upgrade**.
+
+**In Scope:**
+- Consolidating all booking creation, rescheduling, status-transition, and cancellation writers onto a canonical `BookingCommandService` with deterministic lock ordering (`Provider -> Resource(s) -> Booking`), optimistic concurrency (`version`), and unified state-machine enforcement (`app/core/state_machine.py`).
+- Reconciling `BookingSlotAllocation`, `BookingResourceAllocation`, `AppointmentWorkflowCase`, `SmsArrivalSession`, `OutboxEvent`, and itinerary recalculation inside a single database transaction.
+- Hardening worker topology (`app/worker.py`, `docker-compose.prod.yml`, `app/main.py` lifespan loops), outbox dispatch, SMS/arrival pipelines, and PostgreSQL concurrency verification.
+- Tracking remediation items `R-01` through `R-18`, acceptance tests `T-01` through `T-60`, and Spec Sections 2–13 across Phases 1–8.
+
+**Out of Scope:**
+- Modifying Chatwoot as a booking source of truth (FastAPI Bookings remains authoritative).
+- Unapproved payment/refund provider integrations or live customer SMS dispatch during testing.
+- Broadening legacy reference ports beyond the approved Business Assistant allowlist.
+
+## 2. Architecture & Key Files
+
+| Document | Responsibility |
+| :--- | :--- |
+| [README.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/README.md) | Rule 10 living-documentation entrypoint for the booking upgrade programme. |
+| [CURRENT_STATE_AND_CALL_GRAPH.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/CURRENT_STATE_AND_CALL_GRAPH.md) | Verified baseline (`main` @ `4a9682c4128f3fc559708bb02b50c957f690bdae`, Alembic `r3b4c5d6e723`), worker topology, 9 booking writers, and SMS/arrival/outbox call graphs. |
+| [RTM_AND_REMEDIATION_REGISTER.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/RTM_AND_REMEDIATION_REGISTER.md) | Traceability matrix mapping Spec Sections 2–13, `R-01`–`R-18`, and `T-01`–`T-60` to code, target phases (1–8), and verification methods. |
+| [POLICY_DECISION_LOG.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/POLICY_DECISION_LOG.md) | Register of the 10 owner policy decisions (Spec Section 18.1) currently `OPEN — AWAITING OWNER CONFIRMATION`. |
+| [PHASE1_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE1_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 1: additive Alembic migration, `BookingCommandService`, writer migration sequence, allowlist, and rollback plan. |
+| [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
+
+## 3. Setup, Configuration & Dependencies
+
+- **Python Runtime**: `.venv\Scripts\python.exe` (FastAPI, SQLAlchemy, Alembic, Pytest).
+- **Database Engines**:
+  - Production (`docker-compose.prod.yml`): PostgreSQL 16 + `pgvector` (`pgvector/pgvector:pg16`) and Redis 7 (`redis:7-alpine`).
+  - Local Test Harness (`tests/conftest.py`): Isolated per-process SQLite database (`sqlite:///.../application.db`).
+- **Alembic Baseline**: Head revision `r3b4c5d6e723` (`outbox_safety_remediation`, `webhook_safety_remediation`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
+- **Key Environment Variables**: `DATABASE_URL`, `ASYNC_DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `OUTBOX_MAX_RETRIES`, `OUTBOX_POLL_INTERVAL`, `OUTBOX_SHUTDOWN_GRACE_SECONDS`, `CURATOR_WORKER_ENABLED`.
+
+## 4. Core Workflows & Contracts
+
+1. **Booking Lifecycle Mutation Contract (Target Phase 1)**:
+   - Every booking write enters through `BookingCommandService` (`app/services/booking/booking_command_service.py`).
+   - Deterministic lock order: `Provider` (`FOR UPDATE`, ascending `id`) -> `Resource` rows (`FOR UPDATE`, ascending `id`) -> `Booking` (`FOR UPDATE`).
+   - Optimistic concurrency: optional/required `expected_version` check against `bookings.version`, returning HTTP `409 Conflict` on mismatch.
+   - State transitions validated exclusively via `app/core/state_machine.py:is_valid_transition`.
+   - Atomic transaction reconciles `BookingSlotAllocation`, `BookingResourceAllocation`, `AppointmentWorkflowCase`, `SmsArrivalSession`, `OutboxEvent`, and provider itinerary before `commit()`.
+2. **Outbound & Arrival Dispatch**:
+   - Domain events (`booking.*`) enqueue `OutboxEvent` and `WebhookDelivery` snapshots via `app/services/outbox_service.py:create_outbox_event`.
+   - SMS notifications enqueue `SmsMessage` + `SmsOutboundJob` via `app/services/sms/outbound_service.py:enqueue_outbound_message_transactional` and are dispatched by `sms-worker`.
+
+## 5. Data Safety & Isolation
+
+- **Multi-Tenant Isolation**: Every booking, provider, resource, slot allocation, arrival session, and outbox query must filter by `tenant_id` (and `provider_id` where role-scoped).
+- **Concurrency & Idempotency**:
+  - Slot double-booking is prevented by `Provider` row lock plus `BookingSlotAllocation` unique constraint (`uq_provider_slot_allocation`) and `bookings` partial unique index (`uq_active_bookings`).
+  - Idempotency keys (`uq_tenant_booking_idempotency`, `uq_outbox_events_idempotency_key`, `SmsMessage.client_request_id`) prevent duplicate mutations on retries.
+- **PII & Secrets**: Worker logs scrub PII via `app/services/curation/pii_scrubber.py:scrub_pii`. Outbox error codes are structural uppercase tokens (`ck_outbox_events_error_code`).
+
+## 6. Known Issues, Edge Cases & Outstanding Work
+
+- **9 Fragmented Booking Writers (Migrated in Phase 1B)**: All 9 booking writers (`app/services/sms/booking_facade.py`, `app/api/routers/bookings.py`, `app/api/routers/public_bookings.py`, `app/api/routers/booking_forms.py`, `app/api/routers/client_portal.py`, `app/api/routers/public_arrival.py`, `app/services/booking/appointment_workflow_service.py`, `app/services/booking/conversational_booking_service.py`, and `app/api/routers/checkout.py`) have been migrated to delegate core booking mutations to `BookingCommandService`, resolving `R-09` (no-show slot release and workflow/arrival reconciliation) and `checkout_commit` slot/outbox parity.
+- **Shared Resource Race**: `app/services/resource_service.py:allocate_resources` does not lock `Resource` rows (`FOR UPDATE`), allowing concurrent bookings across different providers to over-allocate shared rooms/equipment.
+- **Worker Topology Gaps**: `docker-compose.prod.yml` omits a `generic` outbox worker container (`python -m app.worker generic`), and `app/main.py:229-240` starts `start_arrival_alert_worker_loop` inside every Uvicorn worker (`--workers 4`).
+- **SQLite-Only Test Harness**: `tests/conftest.py` tests against SQLite only; PostgreSQL-specific `FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`, and partial unique indexes require dedicated PostgreSQL CI/verification.
+- **Open Policy Decisions**: 10 owner decisions in `POLICY_DECISION_LOG.md` await confirmation before Phase 2+ behavioral defaults are locked.
+
+## 7. Verification & Testing Commands
+
+```powershell
+# Verify Rule 10 living documentation compliance for this module
+.\.venv\Scripts\python.exe scripts/verify_living_docs.py --path docs/booking_upgrade/README.md
+
+# Verify Alembic head and migration tree
+.\.venv\Scripts\python.exe -m alembic heads
+
+# Run core booking & concurrency tests
+.\.venv\Scripts\python.exe -m pytest tests/test_concurrency.py tests/test_bookings.py -v
+
+# Run SMS & arrival lifecycle tests
+.\.venv\Scripts\python.exe -m pytest tests/test_sms_booking_notifications.py tests/test_public_arrival.py -v
+```

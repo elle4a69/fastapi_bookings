@@ -36,6 +36,16 @@ from .itinerary_service import (
     get_provider_itinerary_conflicts,
     resolve_provider_shift,
 )
+from .booking_command_service import (
+    BookingCommandService,
+    BookingCommandError,
+    BookingNotFoundError,
+    BookingPermissionError,
+    BookingValidationError,
+    BookingStateTransitionError,
+    BookingConflictError,
+    BookingVersionConflictError,
+)
 
 __all__ = [
     "OperationalWindow",
@@ -60,4 +70,12 @@ __all__ = [
     "recalculate_provider_itinerary",
     "get_provider_itinerary_conflicts",
     "resolve_provider_shift",
+    "BookingCommandService",
+    "BookingCommandError",
+    "BookingNotFoundError",
+    "BookingPermissionError",
+    "BookingValidationError",
+    "BookingStateTransitionError",
+    "BookingConflictError",
+    "BookingVersionConflictError",
 ]

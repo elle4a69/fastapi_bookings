@@ -20,6 +20,10 @@ from ...models import Service, Provider, Client, Location, BlockedTime, Reserved
 from ...models.booking import Booking as BookingModel
 from ...schemas.booking import BookingCreate, BookingResponse
 from ...services import scheduling_service, slot_allocation_service
+from ...services.booking.booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+)
 from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...services.outbox_service import create_outbox_event
@@ -160,56 +164,7 @@ def create_public_booking(
         if not location_obj:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Location not found")
 
-    # 7. Atomic Conflict & Buffer Validation
-    buf_before, buf_after = resolve_effective_buffers(service_obj, booking_in.service_mode or "in_call")
-    padded_start = start_time - timedelta(minutes=buf_before)
-    padded_end = end_time + timedelta(minutes=buf_after)
-
-    active_bookings = (
-        db.query(BookingModel)
-        .filter(
-            BookingModel.provider_id == provider_obj.id,
-            BookingModel.status != BookingStatus.CANCELLED,
-            BookingModel.start_time < padded_end,
-            BookingModel.end_time > padded_start,
-        )
-        .all()
-    )
-
-    for b in active_bookings:
-        b_start = b.start_time.replace(tzinfo=timezone.utc) if b.start_time.tzinfo is None else b.start_time
-        b_end = b.end_time.replace(tzinfo=timezone.utc) if b.end_time.tzinfo is None else b.end_time
-        b_buf_before, b_buf_after = resolve_effective_buffers(b.service, getattr(b, "service_mode", "in_call"))
-        b_blocked_start = b_start - timedelta(minutes=b_buf_before)
-        b_blocked_end = b_end + timedelta(minutes=b_buf_after)
-
-        if b_blocked_start < end_time and b_blocked_end > start_time:
-            if booking_in.idempotency_key and b.idempotency_key == booking_in.idempotency_key:
-                return {"ok": True, "data": b}
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="The requested time slot is no longer available. Please choose another time.",
-            )
-
-    # 8. Check BlockedTime and ReservedTime
-    blocked_time = (
-        db.query(BlockedTime)
-        .filter(
-            BlockedTime.tenant_id == tenant.id,
-            BlockedTime.active.is_(True),
-            (BlockedTime.provider_id == provider_obj.id) | (BlockedTime.provider_id.is_(None)),
-            BlockedTime.start_time < end_time,
-            BlockedTime.end_time > start_time,
-        )
-        .first()
-    )
-    if blocked_time:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="The requested time slot is blocked by provider schedule.",
-        )
-
-    # 9. Verify resource availability
+    # 7. Verify resource availability
     resources = scheduling_service.find_available_resources(
         db,
         service=service_obj,
@@ -224,50 +179,34 @@ def create_public_booking(
             detail="Required resources are not available for this time slot.",
         )
 
-    # 10. Atomic single-transaction booking, slot allocation, and resource reservation
-    booking_data = booking_in.model_dump(exclude={"client_email", "client_phone"})
-    booking_data["client_id"] = client_obj.id
-    booking_data["status"] = BookingStatus.PENDING
-    booking_data["tenant_id"] = tenant.id
-    booking_data["start_time"] = start_time
-    booking_data["end_time"] = end_time
-
-    booking = BookingModel(**booking_data)
-    db.add(booking)
-    db.flush()
-
+    # 8. Atomic single-transaction booking, slot allocation, resource reservation, outbox, and itinerary via BookingCommandService
     try:
-        # Create durable slot allocations with database-level unique constraint on (provider_id, slot_start)
-        slot_allocation_service.create_allocations_for_booking(
-            db, booking=booking, buffer_before=buf_before, buffer_after=buf_after
+        booking = BookingCommandService.create_booking(
+            db,
+            tenant_id=tenant.id,
+            client_id=client_obj.id,
+            provider_id=booking_in.provider_id,
+            service_id=booking_in.service_id,
+            start_time=start_time,
+            end_time=end_time,
+            location_id=booking_in.location_id,
+            client_name=booking_in.client_name,
+            notes=booking_in.notes,
+            idempotency_key=booking_in.idempotency_key,
+            status=BookingStatus.PENDING,
+            service_mode=booking_in.service_mode,
+            client_suburb=booking_in.client_suburb,
+            client_postcode=booking_in.client_postcode,
+            service_address=booking_in.service_address,
+            chargeable_travel_distance_km=booking_in.chargeable_travel_distance_km,
+            chargeable_travel_fee=booking_in.chargeable_travel_fee,
+            check_blocked_time=True,
+            source="public_api",
         )
-        db.flush()
-
-        # Allocate required resources
-        scheduling_service.allocate_resources(db, booking=booking, commit=False)
-
-        # Enqueue transactional outbox event
-        payload = {
-            "id": booking.id,
-            "client_id": booking.client_id,
-            "provider_id": booking.provider_id,
-            "service_id": booking.service_id,
-            "start_time": booking.start_time.isoformat() if booking.start_time else None,
-            "end_time": booking.end_time.isoformat() if booking.end_time else None,
-            "status": booking.status,
-        }
-        create_outbox_event(db, "booking.created", payload, tenant_id=tenant.id)
-
-        # Trigger dynamic itinerary recalculation
-        if booking.start_time:
-            recalculate_provider_itinerary(
-                db,
-                provider_id=booking.provider_id,
-                target_date=booking.start_time.date(),
-            )
-
-        # Commit entire atomic transaction
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except IntegrityError as exc:
         db.rollback()
         if booking_in.idempotency_key:
@@ -287,9 +226,8 @@ def create_public_booking(
                 detail="The requested time slot or buffer has just been booked. Please select another available time.",
             )
         logger.error(
-            "Unrelated database integrity error during public booking creation (tenant_id=%s, booking_id=%s): %s",
+            "Unrelated database integrity error during public booking creation (tenant_id=%s): %s",
             tenant.id,
-            booking.id,
             exc,
             exc_info=True,
         )
@@ -300,9 +238,8 @@ def create_public_booking(
     except Exception as exc:
         db.rollback()
         logger.error(
-            "Unexpected error during public booking creation transaction (tenant_id=%s, booking_id=%s): %s",
+            "Unexpected error during public booking creation transaction (tenant_id=%s): %s",
             tenant.id,
-            booking.id,
             exc,
             exc_info=True,
         )

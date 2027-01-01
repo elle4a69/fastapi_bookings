@@ -24,6 +24,10 @@ from ...core.security import create_access_token
 from ...core.state_machine import BookingStatus, is_valid_transition
 from ...db.database import get_db
 from ...services import slot_allocation_service, scheduling_service
+from ...services.booking.booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+)
 from ...services.scheduling_utils import resolve_effective_buffers
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.arrival_event_broker import arrival_event_broker
@@ -279,12 +283,7 @@ def client_reschedule_booking(
             detail="The requested time slot conflicts with an existing provider booking.",
         )
 
-    old_date = booking.start_time.date()
-    before, after = resolve_effective_buffers(booking.service, booking.service_mode)
     try:
-        scheduling_service.release_resources(db, booking=booking, commit=False)
-        db.flush()
-        db.expire(booking, ["resource_allocations"])
         slots = scheduling_service.compute_availability(
             db, service=booking.service, provider=provider, location=booking.location,
             start_time=new_start, end_time=new_end,
@@ -297,20 +296,19 @@ def client_reschedule_booking(
         if not any(datetime.fromisoformat(slot["start_time"]) == new_start and
                    datetime.fromisoformat(slot["end_time"]) == new_end for slot in slots):
             raise HTTPException(status_code=409, detail="The requested time is not available")
-        slot_allocation_service.reschedule_allocations_for_booking(
-            db, booking=booking, new_start=new_start, new_end=new_end,
-            buffer_before=before, buffer_after=after,
+        booking = BookingCommandService.reschedule_booking(
+            db,
+            tenant_id=tenant.id,
+            booking_id=booking.id,
+            new_start=new_start,
+            new_end=new_end,
+            preserve_confirmed_or_pending=True,
+            source="client_portal",
         )
-        scheduling_service.allocate_resources(db, booking=booking, commit=False)
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=new_start.date())
-        if old_date != new_start.date():
-            recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=old_date)
-        create_outbox_event(db, "booking.rescheduled", {
-            "id": booking.id, "client_id": booking.client_id, "provider_id": booking.provider_id,
-            "service_id": booking.service_id, "start_time": booking.start_time.isoformat(),
-            "end_time": booking.end_time.isoformat(), "status": booking.status,
-        }, tenant_id=tenant.id)
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except IntegrityError as exc:
         db.rollback()
         if slot_allocation_service.is_slot_allocation_conflict(exc):
@@ -385,26 +383,24 @@ def client_cancel_booking(
     if booking.provider_id != original_provider_id or booking.client_id != client.id or booking.tenant_id != tenant.id:
         raise HTTPException(status_code=409, detail="Booking changed; please retry")
 
-    if not is_valid_transition(booking.status, BookingStatus.CANCELLED):
-        raise HTTPException(status_code=400, detail="Invalid status transition")
-    booking.status = BookingStatus.CANCELLED
-    booking.updated_at = datetime.now(timezone.utc)
-    if payload and payload.reason:
-        reason_line = f"Client cancellation reason: {payload.reason.strip()}"
-        booking.notes = f"{booking.notes}\n{reason_line}" if booking.notes else reason_line
-
+    cancel_reason = payload.reason.strip() if payload and payload.reason else None
     try:
-        db.flush()
-        slot_allocation_service.release_allocations_for_booking(db, booking.id)
-        scheduling_service.release_resources(db, booking=booking, commit=False)
-        if booking.start_time:
-            recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
-        create_outbox_event(db, "booking.cancelled", {
-            "id": booking.id, "client_id": booking.client_id, "provider_id": booking.provider_id,
-            "service_id": booking.service_id, "start_time": booking.start_time.isoformat(),
-            "end_time": booking.end_time.isoformat(), "status": booking.status,
-        }, tenant_id=tenant.id)
+        booking = BookingCommandService.transition_status(
+            db,
+            tenant_id=tenant.id,
+            booking_id=booking.id,
+            target_status=BookingStatus.CANCELLED,
+            reason=cancel_reason,
+            source="client_portal",
+        )
+        if cancel_reason:
+            reason_line = f"Client cancellation reason: {cancel_reason}"
+            booking.notes = f"{booking.notes}\n{reason_line}" if booking.notes else reason_line
+            db.flush()
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except Exception:
         db.rollback()
         raise

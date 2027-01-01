@@ -58,6 +58,7 @@ class BookingUpdate(BaseModel):
     chargeable_travel_fee: Optional[Decimal] = None
     has_itinerary_conflict: Optional[bool] = None
     itinerary_conflict: Optional[str] = None
+    expected_version: Optional[int] = Field(None, description="Optional optimistic concurrency version")
 
 
 class BookingClientInfo(BaseModel):
@@ -89,6 +90,13 @@ class BookingLocationInfo(BaseModel):
 class BookingInDBBase(BookingBase):
     id: int
     status: BookingStatus
+    version: int = 1
+    actual_arrival_time: Optional[datetime] = None
+    actual_start_time: Optional[datetime] = None
+    actual_end_time: Optional[datetime] = None
+    cancelled_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    no_show_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
     model_config = ConfigDict(from_attributes=True)
@@ -111,6 +119,14 @@ BookingAdminStatus = Literal["scheduled", "arrived", "not_arrived", "no_show", "
 
 class BookingAdminStatusUpdate(BaseModel):
     status: BookingAdminStatus
+    expected_version: Optional[int] = Field(None, description="Optional optimistic concurrency version")
+    reason: Optional[str] = Field(None, description="Optional audit reason for status override/reopen")
+
+
+class BookingStatusUpdate(BaseModel):
+    status: BookingStatus
+    expected_version: Optional[int] = Field(None, description="Optional optimistic concurrency version")
+    reason: Optional[str] = Field(None, description="Optional audit reason")
 
 
 class BookingListResponse(BaseModel):
@@ -132,3 +148,4 @@ class ErrorResponse(BaseModel):
 class BookingReschedule(BaseModel):
     new_start: datetime = Field(..., description="New start time of the appointment")
     new_end: datetime = Field(..., description="New end time of the appointment")
+    expected_version: Optional[int] = Field(None, description="Optional optimistic concurrency version")

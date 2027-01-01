@@ -642,23 +642,30 @@ def checkout_commit(
             detail="Slot is no longer available. Please contact management to reschedule or get a refund."
         )
 
-    # 5. Create Booking and Invoice atomically
-    booking = BookingModel(
-        tenant_id=tenant.id,
-        client_id=payload.client_id,
-        provider_id=payload.provider_id,
-        service_id=payload.service_id,
-        location_id=payload.location_id,
-        start_time=payload.start_time,
-        end_time=payload.end_time,
-        status=BookingStatus.CONFIRMED,
-        notes=payload.notes,
-        idempotency_key=payload.idempotency_key
+    # 5. Create Booking (with slot/resource allocations, outbox, itinerary) and Invoice atomically
+    from ...services.booking.booking_command_service import (
+        BookingCommandError,
+        BookingCommandService,
     )
-    db.add(booking)
-    db.flush()
 
-    scheduling_service.allocate_resources(db, booking=booking, commit=False)
+    try:
+        booking = BookingCommandService.create_booking(
+            db,
+            tenant_id=tenant.id,
+            client_id=payload.client_id,
+            provider_id=payload.provider_id,
+            service_id=payload.service_id,
+            start_time=payload.start_time,
+            end_time=payload.end_time,
+            location_id=payload.location_id,
+            notes=payload.notes,
+            idempotency_key=payload.idempotency_key,
+            status=BookingStatus.CONFIRMED,
+            source="checkout_commit",
+        )
+    except BookingCommandError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     amount_paid = float(service_obj.deposit_amount or service_obj.price or 0.0)
     invoice = Invoice(

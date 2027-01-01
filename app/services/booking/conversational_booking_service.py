@@ -46,6 +46,11 @@ from ...models import (
     Tenant,
 )
 from .. import scheduling_service, slot_allocation_service
+from .booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+    BookingConflictError,
+)
 from ..scheduling_utils import resolve_effective_buffers, resolve_tenant_timezone
 from ..outbox_service import create_outbox_event
 from ..sms.arrival_event_broker import arrival_event_broker
@@ -861,58 +866,24 @@ def confirm_sms_booking_proposal(
             "error": conflict_reason,
         }
 
-    buf_before, buf_after = resolve_effective_buffers(
-        service_obj, proposal.service_mode or "in_call"
-    )
-
-    booking = Booking(
-        tenant_id=tenant_id,
-        client_id=client_obj.id,
-        client_name=proposal.client_name,
-        provider_id=provider_obj.id,
-        service_id=service_obj.id,
-        location_id=location_obj.id if location_obj else None,
-        start_time=start_time_utc,
-        end_time=end_time_utc,
-        status=BookingStatus.CONFIRMED,
-        service_mode=proposal.service_mode,
-        service_address=proposal.service_address,
-        notes=proposal.notes,
-        idempotency_key=idempotency_key,
-    )
-    db.add(booking)
-    db.flush()
-
     try:
-        slot_allocation_service.create_allocations_for_booking(
+        booking = BookingCommandService.create_booking(
             db,
-            booking=booking,
-            buffer_before=buf_before,
-            buffer_after=buf_after,
+            tenant_id=tenant_id,
+            client_id=client_obj.id,
+            provider_id=provider_obj.id,
+            service_id=service_obj.id,
+            start_time=start_time_utc,
+            end_time=end_time_utc,
+            location_id=location_obj.id if location_obj else None,
+            client_name=proposal.client_name,
+            notes=proposal.notes,
+            idempotency_key=idempotency_key,
+            status=BookingStatus.CONFIRMED,
+            service_mode=proposal.service_mode or "in_call",
+            service_address=proposal.service_address,
+            source="sms_conversational",
         )
-        db.flush()
-
-        scheduling_service.allocate_resources(db, booking=booking, commit=False)
-
-        outbox_payload = {
-            "id": booking.id,
-            "client_id": booking.client_id,
-            "provider_id": booking.provider_id,
-            "service_id": booking.service_id,
-            "start_time": booking.start_time.isoformat() if booking.start_time else None,
-            "end_time": booking.end_time.isoformat() if booking.end_time else None,
-            "status": booking.status.value if hasattr(booking.status, "value") else str(booking.status),
-        }
-        create_outbox_event(db, "booking.created", outbox_payload, tenant_id=tenant_id)
-
-        if booking.start_time:
-            tenant_tz = resolve_tenant_timezone(tenant)
-            booking_local_date = _ensure_utc(booking.start_time).astimezone(tenant_tz).date()
-            recalculate_provider_itinerary(
-                db,
-                provider_id=booking.provider_id,
-                target_date=booking_local_date,
-            )
 
         proposal.status = "confirmed"
         proposal.booking_id = booking.id
@@ -937,6 +908,40 @@ def confirm_sms_booking_proposal(
             )
         )
         db.commit()
+    except BookingConflictError:
+        db.rollback()
+        locked_prop = (
+            db.query(SmsBookingProposal)
+            .filter(
+                SmsBookingProposal.id == proposal_id,
+                SmsBookingProposal.tenant_id == tenant_id,
+            )
+            .first()
+        )
+        if locked_prop:
+            locked_prop.status = "conflict"
+            locked_prop.updated_at = tenant_now(tenant_id, db)
+            db.add(
+                SmsConversationEvent(
+                    tenant_id=tenant_id,
+                    conversation_id=conversation_id,
+                    type="booking_proposal_conflict",
+                    meta={"proposal_id": locked_prop.id},
+                )
+            )
+            db.commit()
+        return {
+            "success": False,
+            "status": "conflict",
+            "error": "The proposed time slot has just been booked. Please choose another available time.",
+        }
+    except BookingCommandError as exc:
+        db.rollback()
+        return {
+            "success": False,
+            "status": "error",
+            "error": str(exc),
+        }
     except IntegrityError as exc:
         db.rollback()
         existing_after = (

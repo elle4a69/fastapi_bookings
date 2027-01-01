@@ -28,6 +28,10 @@ from ...schemas.booking_form import (
 )
 from ...schemas.booking import BookingResponse
 from ...services import scheduling_service, slot_allocation_service
+from ...services.booking.booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+)
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...services.calendar.google_calendar_service import run_booking_google_calendar_sync_in_background
 from ...services.outbox_service import create_outbox_event
@@ -562,40 +566,25 @@ def create_widget_booking(
         for slot in checked
     ):
         raise HTTPException(status_code=409, detail="Selected slot is no longer available")
-    booking = Booking(
-        tenant_id=tenant.id,
-        client_id=client.id,
-        client_name=payload.client_name,
-        service_id=context["service_id"],
-        provider_id=provider.id,
-        location_id=context["location_id"],
-        start_time=start_time,
-        end_time=end_time,
-        notes=payload.notes,
-        status=BookingStatus.PENDING,
-    )
-    db.add(booking)
     try:
-        db.flush()
-        before, after = resolve_effective_buffers(booking.service, booking.service_mode)
-        slot_allocation_service.create_allocations_for_booking(
-            db, booking=booking, buffer_before=before, buffer_after=after,
+        booking = BookingCommandService.create_booking(
+            db,
+            tenant_id=tenant.id,
+            client_id=client.id,
+            provider_id=provider.id,
+            service_id=context["service_id"],
+            start_time=start_time,
+            end_time=end_time,
+            location_id=context["location_id"],
+            client_name=payload.client_name,
+            notes=payload.notes,
+            status=BookingStatus.PENDING,
+            source="booking_form_widget",
         )
-        db.flush()
-        scheduling_service.allocate_resources(db, booking=booking, commit=False)
-        create_outbox_event(
-            db, "booking.created", {
-                "id": booking.id,
-                "client_id": booking.client_id,
-                "provider_id": booking.provider_id,
-                "service_id": booking.service_id,
-                "start_time": booking.start_time.isoformat(),
-                "end_time": booking.end_time.isoformat(),
-                "status": booking.status,
-            }, tenant_id=tenant.id,
-        )
-        recalculate_provider_itinerary(db, provider_id=booking.provider_id, target_date=booking.start_time.date())
         db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except HTTPException as exc:
         db.rollback()
         raise exc

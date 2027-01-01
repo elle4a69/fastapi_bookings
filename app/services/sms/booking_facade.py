@@ -6,14 +6,17 @@ from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 
 from ...core.clock import tenant_now
+from ...core.state_machine import BookingStatus
 from ...models.provider import Provider
 from ...models.service import Service
 from ...models.client import Client
 from ...models.booking import Booking
 from ...models.location import Location
 from ...models.tenant import Tenant
-from ...services.scheduling_service import compute_availability, allocate_resources, release_resources
-from ...services.outbox_service import create_outbox_event
+from ...services.booking.booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+)
 from ...services.sms.transports.base import normalize_sms_destination
 
 logger = logging.getLogger(__name__)
@@ -311,45 +314,33 @@ def create_booking(
     service = db.query(Service).filter(Service.id == service_id).first()
     if not service:
         raise ValueError("Service not found.")
-    
+
     end_time = start_time + timedelta(minutes=service.duration)
 
-    # 3. Create Booking
-    booking = Booking(
-        tenant_id=tenant_id,
-        client_id=client.id,
-        client_name=client_name,
-        provider_id=provider_id,
-        service_id=service_id,
-        start_time=start_time,
-        end_time=end_time,
-        status="confirmed",
-        idempotency_key=idempotency_key
-    )
-    db.add(booking)
-    db.flush()
-
-    # 4. Allocate resources
+    # 3. Delegate atomic booking creation, slot/resource allocation, outbox, and itinerary to BookingCommandService
     try:
-        allocate_resources(db, booking=booking, commit=False)
-    except Exception as e:
+        booking = BookingCommandService.create_booking(
+            db,
+            tenant_id=tenant_id,
+            client_id=client.id,
+            provider_id=provider_id,
+            service_id=service_id,
+            start_time=start_time,
+            end_time=end_time,
+            client_name=client_name,
+            idempotency_key=idempotency_key,
+            status=BookingStatus.CONFIRMED,
+            source="sms_facade",
+        )
+        db.commit()
+    except BookingCommandError as exc:
         db.rollback()
-        raise ValueError(f"Failed to allocate resources: {e}")
+        raise ValueError(str(exc)) from exc
+    except Exception as exc:
+        db.rollback()
+        raise ValueError(f"Failed to create booking: {exc}") from exc
 
-    # 5. Create outbox event (triggers confirmation notifications)
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat(),
-        "end_time": booking.end_time.isoformat(),
-        "status": "confirmed"
-    }
-    create_outbox_event(db, "booking.created", payload, tenant_id=tenant_id)
-    
-    db.commit()
-    return {"booking_id": booking.id, "status": "confirmed", "duplicate": False}
+    return {"booking_id": booking.id, "status": booking.status.value, "duplicate": False}
 
 def cancel_booking(
     db: Session,
@@ -363,33 +354,27 @@ def cancel_booking(
         Booking.id == booking_id,
         Booking.tenant_id == tenant_id
     ).first()
-    
+
     if not booking:
         raise ValueError("Booking not found.")
 
-    if booking.status.value == "cancelled":
+    if booking.status == BookingStatus.CANCELLED or getattr(booking.status, "value", booking.status) == "cancelled":
         return {"booking_id": booking.id, "status": "cancelled", "duplicate": True}
 
-    booking.status = "cancelled"
-    
-    # Release resources
     try:
-        release_resources(db, booking=booking, commit=False)
-    except Exception as e:
-        logger.warning(f"Error releasing resources for booking {booking_id}: {e}")
+        BookingCommandService.transition_status(
+            db,
+            tenant_id=tenant_id,
+            booking_id=booking_id,
+            target_status=BookingStatus.CANCELLED,
+            reason=reason,
+            source="sms_facade",
+        )
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        raise ValueError(str(exc)) from exc
 
-    # Outbox event
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "status": "cancelled",
-        "reason": reason
-    }
-    create_outbox_event(db, "booking.cancelled", payload, tenant_id=tenant_id)
-    
-    db.commit()
     return {"booking_id": booking.id, "status": "cancelled", "duplicate": False}
 
 def amend_booking(
@@ -404,49 +389,37 @@ def amend_booking(
         Booking.id == booking_id,
         Booking.tenant_id == tenant_id
     ).first()
-    
+
     if not booking:
         raise ValueError("Booking not found.")
 
-    if booking.status.value == "cancelled":
+    if booking.status == BookingStatus.CANCELLED or getattr(booking.status, "value", booking.status) == "cancelled":
         raise ValueError("Cannot reschedule a cancelled booking.")
 
     # Idempotency check
     if booking.start_time == start_time:
         return {"booking_id": booking.id, "status": booking.status.value, "duplicate": True}
 
-    # Release existing resources first
-    try:
-        release_resources(db, booking=booking, commit=False)
-    except Exception as e:
-        logger.warning(f"Error releasing resources for booking {booking_id}: {e}")
-
-    # Calculate new end_time
     service = booking.service
     end_time = start_time + timedelta(minutes=service.duration)
-    
-    booking.start_time = start_time
-    booking.end_time = end_time
-    booking.idempotency_key = idempotency_key
 
-    # Re-allocate resources for new window
     try:
-        allocate_resources(db, booking=booking, commit=False)
-    except Exception as e:
+        updated = BookingCommandService.reschedule_booking(
+            db,
+            tenant_id=tenant_id,
+            booking_id=booking_id,
+            new_start=start_time,
+            new_end=end_time,
+            preserve_confirmed_or_pending=False,
+            target_status=booking.status,
+            source="sms_facade",
+        )
+        if idempotency_key is not None:
+            updated.idempotency_key = idempotency_key
+            db.flush()
+        db.commit()
+    except BookingCommandError as exc:
         db.rollback()
-        raise ValueError(f"Failed to allocate resources for the new slot: {e}")
+        raise ValueError(str(exc)) from exc
 
-    # Create outbox event
-    payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat(),
-        "end_time": booking.end_time.isoformat(),
-        "status": booking.status.value
-    }
-    create_outbox_event(db, "booking.updated", payload, tenant_id=tenant_id)
-    
-    db.commit()
-    return {"booking_id": booking.id, "status": booking.status.value, "duplicate": False}
+    return {"booking_id": updated.id, "status": updated.status.value, "duplicate": False}

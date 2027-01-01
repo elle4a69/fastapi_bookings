@@ -47,6 +47,10 @@ from ...services.booking.appointment_workflow_service import (
     AppointmentWorkflowValidationError,
     reschedule_booking_atomically,
 )
+from ...services.booking.booking_command_service import (
+    BookingCommandError,
+    BookingCommandService,
+)
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.arrival_event_broker import arrival_event_broker
@@ -689,51 +693,24 @@ async def post_public_arrival_cancel(
         )
 
     booking = scoped.booking
-    # Lock Provider row (matches bookings.py concurrency pattern)
-    db.query(Provider).filter(
-        Provider.id == booking.provider_id,
-        Provider.tenant_id == booking.tenant_id,
-    ).with_for_update().first()
-
-    if not is_valid_transition(booking.status, BookingStatus.CANCELLED):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Booking cannot be cancelled in its current status.",
-        )
-
-    booking.status = BookingStatus.CANCELLED
-    db.flush()
-    slot_allocation_service.release_allocations_for_booking(db, booking.id)
-    scheduling_service.release_resources(db, booking=booking, commit=False)
-    if booking.start_time is not None:
-        recalculate_provider_itinerary(
+    try:
+        booking = BookingCommandService.transition_status(
             db,
-            provider_id=booking.provider_id,
-            target_date=_as_utc(booking.start_time).date(),
+            tenant_id=booking.tenant_id,
+            booking_id=booking.id,
+            target_status=BookingStatus.CANCELLED,
+            reason="cancelled_by_customer",
+            source="public_arrival",
         )
-
-    close_arrival_session(
-        db,
-        tenant_id=booking.tenant_id,
-        arrival_id=scoped.session.id,
-        actor_user_id=None,
-        now=now,
-    )
-
-    outbox_payload = {
-        "id": booking.id,
-        "client_id": booking.client_id,
-        "provider_id": booking.provider_id,
-        "service_id": booking.service_id,
-        "start_time": booking.start_time.isoformat() if booking.start_time else None,
-        "end_time": booking.end_time.isoformat() if booking.end_time else None,
-        "status": booking.status.value,
-        "cancelled_by": "customer",
-    }
-    create_outbox_event(
-        db, "booking.cancelled", outbox_payload, tenant_id=booking.tenant_id
-    )
-    db.commit()
+        db.commit()
+    except BookingCommandError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT
+            if exc.status_code == 400
+            else exc.status_code,
+            detail=str(exc),
+        ) from None
 
     arrival_event_broker.publish_tenant_event(
         booking.tenant_id,

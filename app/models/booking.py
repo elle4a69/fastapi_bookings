@@ -67,6 +67,15 @@ class Booking(Base):
     # Port 2B: Client self-service reschedule limit counter
     reschedule_count = Column(Integer, default=0, nullable=False, server_default=text("0"))
 
+    # Optimistic concurrency & lifecycle timestamps
+    version = Column(Integer, nullable=False, default=1, server_default=text("1"))
+    actual_arrival_time = Column(DateTime(timezone=True), nullable=True)
+    actual_start_time = Column(DateTime(timezone=True), nullable=True)
+    actual_end_time = Column(DateTime(timezone=True), nullable=True)
+    cancelled_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    no_show_at = Column(DateTime(timezone=True), nullable=True)
+
     @property
     def itinerary_conflict_reason(self) -> Optional[str]:
         return self.itinerary_conflict

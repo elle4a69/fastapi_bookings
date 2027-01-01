@@ -168,7 +168,7 @@ def _resolve_surrounding_bookings(
         db.query(Booking)
         .filter(
             Booking.provider_id == provider_id,
-            Booking.status != BookingStatus.CANCELLED,
+            Booking.status.notin_([BookingStatus.CANCELLED, BookingStatus.NO_SHOW]),
             Booking.start_time >= day_start,
             Booking.start_time <= day_end,
         )
@@ -345,7 +345,7 @@ def audit_and_repair_slot_allocations(
                s.buffer_before, s.buffer_after, b.service_mode
         FROM bookings b
         LEFT JOIN services s ON b.service_id = s.id
-        WHERE CAST(b.status AS VARCHAR) NOT IN ('CANCELLED', 'cancelled')
+        WHERE CAST(b.status AS VARCHAR) NOT IN ('CANCELLED', 'cancelled', 'NO_SHOW', 'no_show')
         ORDER BY b.id ASC
         """
     )

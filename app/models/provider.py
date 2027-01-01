@@ -6,7 +6,7 @@ working hours, breaks and are linked to bookings.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, Numeric, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, Numeric, String, Text, text
 from sqlalchemy.orm import relationship
 
 from ..db.database import Base
@@ -48,6 +48,7 @@ class Provider(Base):
     fixed_travel_fee = Column(Numeric(10, 2), default=0.00, nullable=False)
     travel_distance_tiers = Column(JSON, nullable=True)
     turnaround_buffer_mins = Column(Integer, default=15, nullable=False)
+    schedule_version = Column(Integer, nullable=False, default=1, server_default=text("1"))
 
     # Relationships
     tenant = relationship("Tenant")
