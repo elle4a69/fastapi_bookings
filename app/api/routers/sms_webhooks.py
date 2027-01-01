@@ -164,6 +164,14 @@ async def delivery_receipt_webhook(
             created_at=datetime.now(timezone.utc)
         )
         db.add(receipt)
+        from ...services.sms.outbox_worker import reconcile_workflow_confirmation_notice
+        reconcile_workflow_confirmation_notice(
+            db,
+            message,
+            status=update.status,
+            reason=update.error_message,
+            now=datetime.now(timezone.utc),
+        )
         db.commit()
         
         return {"status": "success", "message_id": message.id, "new_status": update.status}

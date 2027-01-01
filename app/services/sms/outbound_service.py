@@ -351,6 +351,12 @@ def enqueue_outbound_message_transactional(
     allow_opted_out_confirmation: bool = False,
     ai_metadata: Optional[dict[str, Any]] = None,
     commit_metering: bool = True,
+    correlation_id: Optional[str] = None,
+    intent_type: Optional[str] = None,
+    expected_booking_id: Optional[int] = None,
+    expected_booking_version: Optional[int] = None,
+    expected_booking_status: Optional[str] = None,
+    expected_booking_start_at: Optional[datetime] = None,
 ) -> SmsMessage:
     """Creates an SmsMessage and enqueues a delivery job in one transaction."""
     if account is not None and (
@@ -494,6 +500,12 @@ def enqueue_outbound_message_transactional(
             sms_account_id=account.id if account else None,
             status="PENDING",
             retry_count=0,
+            correlation_id=correlation_id,
+            intent_type=intent_type,
+            expected_booking_id=expected_booking_id,
+            expected_booking_version=expected_booking_version,
+            expected_booking_status=expected_booking_status,
+            expected_booking_start_at=expected_booking_start_at,
             created_at=now_utc,
         )
         db.add(job)

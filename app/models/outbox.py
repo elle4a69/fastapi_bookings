@@ -108,6 +108,7 @@ class OutboxEvent(Base):
     next_attempt_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=True)
     dispatch_started_at = Column(DateTime(timezone=True), nullable=True)
     provider_delivery_id = Column(String(128), nullable=True)
+    correlation_id = Column(String(64), nullable=True)
     terminal_at = Column(DateTime(timezone=True), nullable=True)
 
     def __repr__(self) -> str:

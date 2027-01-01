@@ -322,6 +322,9 @@ def create_booking(
             check_blocked_time=True,
             source="admin_api",
         )
+        if booking.status == BookingStatus.CONFIRMED:
+            from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+            enqueue_booking_confirmation_sms(db, booking, commit=False, raise_on_error=True)
         db.commit()
     except BookingCommandError as exc:
         db.rollback()
@@ -365,9 +368,6 @@ def create_booking(
         raise
 
     db.refresh(booking)
-    if booking.status == BookingStatus.CONFIRMED:
-        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
-        enqueue_booking_confirmation_sms(db, booking)
     arrival_event_broker.publish_tenant_event(
         booking.tenant_id,
         "new_booking",
@@ -465,6 +465,9 @@ def update_booking(
             actor_user_id=current_user.id,
             source="admin_update",
         )
+        if orig_status != BookingStatus.CONFIRMED and booking.status == BookingStatus.CONFIRMED:
+            from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+            enqueue_booking_confirmation_sms(db, booking, commit=False, raise_on_error=True)
         db.commit()
     except BookingCommandError as exc:
         db.rollback()
@@ -480,10 +483,10 @@ def update_booking(
     except HTTPException:
         db.rollback()
         raise
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(booking)
-    if orig_status != BookingStatus.CONFIRMED and booking.status == BookingStatus.CONFIRMED:
-        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
-        enqueue_booking_confirmation_sms(db, booking)
     arrival_event_broker.publish_tenant_event(
         booking.tenant_id,
         "calendar_refresh",
@@ -580,13 +583,16 @@ def confirm_booking(
             actor_user_id=current_user.id,
             source="api_confirm",
         )
+        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+        enqueue_booking_confirmation_sms(db, booking, commit=False, raise_on_error=True)
         db.commit()
     except BookingCommandError as exc:
         db.rollback()
         _raise_http_from_command_error(exc)
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(booking)
-    from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
-    enqueue_booking_confirmation_sms(db, booking)
     arrival_event_broker.publish_tenant_event(
         booking.tenant_id,
         "calendar_refresh",

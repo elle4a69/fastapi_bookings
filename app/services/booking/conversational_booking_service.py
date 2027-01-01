@@ -907,6 +907,11 @@ def confirm_sms_booking_proposal(
                 },
             )
         )
+        from ..sms.booking_notification_service import enqueue_booking_confirmation_sms
+
+        confirmation_sms_result = enqueue_booking_confirmation_sms(
+            db, booking, commit=False, raise_on_error=True
+        )
         db.commit()
     except BookingConflictError:
         db.rollback()
@@ -1012,10 +1017,8 @@ def confirm_sms_booking_proposal(
         "calendar_refresh",
         {"booking_id": booking.id},
     )
-    from ..sms.booking_notification_service import enqueue_booking_confirmation_sms
     from ..calendar.google_calendar_service import safe_sync_booking_to_google_calendar
 
-    confirmation_sms_result = enqueue_booking_confirmation_sms(db, booking)
     safe_sync_booking_to_google_calendar(db, booking, action="upsert")
     return {
         "success": True,

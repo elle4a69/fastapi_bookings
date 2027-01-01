@@ -134,7 +134,6 @@ def _admin_headers(tenant: Tenant, user: User) -> dict[str, str]:
     }
 
 
-@pytest.mark.xfail(strict=True, reason="Baseline defect R-01 — target Phase 1")
 def test_r01_cancelled_booking_reminder_suppressed_by_outbox_worker(db_session):
     """R-01: Queued reminder SMS must NOT be dispatched after booking is cancelled."""
     env = _seed_base_tenant(db_session, subdomain="p0-r01")
@@ -309,7 +308,6 @@ def test_r06_reschedule_ignore_buffers_incall_reconciles_new_date_itinerary(
     assert date(2026, 12, 15) in recorded_dates
 
 
-@pytest.mark.xfail(strict=True, reason="Baseline defect R-08 — target Phase 1")
 def test_r08_booking_confirmation_sms_failure_does_not_silently_commit_and_swallow(
     db_session, client
 ):
@@ -327,48 +325,44 @@ def test_r08_booking_confirmation_sms_failure_does_not_silently_commit_and_swall
     db_session.add(rule)
     db_session.commit()
 
-    start = datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc)
+    start = (datetime.now(timezone.utc) + timedelta(days=2)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
     end = start + timedelta(minutes=60)
     headers = _admin_headers(env["tenant"], env["admin"])
+
+    resp_create = client.post(
+        "/api/bookings",
+        headers=headers,
+        json={
+            "client_id": env["client"].id,
+            "provider_id": env["provider"].id,
+            "service_id": env["service"].id,
+            "start_time": start.isoformat(),
+            "end_time": end.isoformat(),
+            "service_mode": "in_call",
+        },
+    )
+    assert resp_create.status_code == 200
+    booking_id = resp_create.json()["data"]["id"]
 
     with patch(
         "app.services.sms.booking_notification_service.enqueue_outbound_message_transactional",
         side_effect=RuntimeError("simulated outbox failure"),
     ):
-        resp = client.post(
-            "/api/bookings",
-            headers=headers,
-            json={
-                "client_id": env["client"].id,
-                "provider_id": env["provider"].id,
-                "service_id": env["service"].id,
-                "start_time": start.isoformat(),
-                "end_time": end.isoformat(),
-                "status": "confirmed",
-                "service_mode": "in_call",
-            },
-        )
+        with pytest.raises(RuntimeError, match="simulated outbox failure"):
+            client.post(f"/api/bookings/{booking_id}/confirm", headers=headers)
 
-    bookings_count = db_session.query(Booking).filter_by(tenant_id=env["tenant"].id).count()
+    booking = db_session.query(Booking).filter_by(id=booking_id).one()
+    db_session.refresh(booking)
     sms_jobs_count = db_session.query(SmsOutboundJob).filter_by(tenant_id=env["tenant"].id).count()
     notif_logs_count = db_session.query(NotificationLog).count()
-    retry_outbox_count = (
-        db_session.query(OutboxEvent)
-        .filter(
-            OutboxEvent.tenant_id == env["tenant"].id,
-            OutboxEvent.event_type != "booking.created",
-        )
-        .count()
-    )
 
-    # Desired invariant: either request failed atomically (no committed booking) OR
-    # a durable SMS/notification/outbox follow-up record exists instead of silent swallow.
-    assert (
-        (resp.status_code >= 500 and bookings_count == 0)
-        or sms_jobs_count > 0
-        or notif_logs_count > 0
-        or retry_outbox_count > 0
-    )
+    # Desired invariant: confirmation failure rolls back atomically (booking stays PENDING,
+    # no partial notification or SMS job committed).
+    assert booking.status == BookingStatus.PENDING
+    assert sms_jobs_count == 0
+    assert notif_logs_count == 0
 
 
 def test_r09_noshow_releases_slot_allocations_and_reconciles_workflow_and_arrival(

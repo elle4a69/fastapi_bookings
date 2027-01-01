@@ -1073,6 +1073,12 @@ def _send_workflow_sms_fail_closed(
         return None, reason_code or "sms_delivery_unavailable"
 
     client_request_id = f"appt-wf:{case.id}:{stage_key}"
+    intent_type = (
+        "reschedule_confirmation"
+        if stage_key.startswith("reschedule_confirm:")
+        else "workflow_nudge"
+    )
+    raw_booking_status = getattr(booking.status, "value", booking.status)
     try:
         msg = enqueue_outbound_message_transactional(
             db=db,
@@ -1083,6 +1089,11 @@ def _send_workflow_sms_fail_closed(
             author_id=actor_user_id,
             status="queued",
             client_request_id=client_request_id,
+            intent_type=intent_type,
+            expected_booking_id=booking.id,
+            expected_booking_version=booking.version,
+            expected_booking_status=str(raw_booking_status or "").strip().upper() or None,
+            expected_booking_start_at=booking.start_time,
             **({"commit_metering":False} if _workflow_guard_active(db) else {}),
         )
         if msg is None or (msg.status or "").lower() not in {"queued", "sent", "delivered"}:
@@ -3699,7 +3710,11 @@ async def _handle_guarded_client_workflow_reply(
             confirm_case_state = case.state
             confirm_offered_slots = list(case.offered_slots_json or [])
             pending_notice = _post_assistant_message(
-                db, tenant_id=tenant_id, provider_id=provider_id, booking_id=booking_id,
+                db,
+                tenant_id=tenant_id,
+                provider_id=provider_id,
+                case_id=case.id if case is not None else None,
+                booking_id=booking_id,
                 text=(f"Booking #{booking_id} was rescheduled to {new_time_label}. "
                       "Customer confirmation is pending; please check if it is not sent."),
                 metadata={"kind": "reschedule_confirmation_pending"},

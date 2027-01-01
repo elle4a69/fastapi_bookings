@@ -22,6 +22,7 @@ behind a single, strictly FLUSH-ONLY transactional boundary:
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -468,7 +469,7 @@ class BookingCommandService:
                 end_utc=end_utc,
             )
 
-        mode_str = service_mode.value if isinstance(service_mode, ServiceMode) else str(service_mode)
+        mode_str = service_mode.value if isinstance(service_mode, Enum) else str(service_mode)
         if ignore_buffers:
             buf_before, buf_after = 0, 0
         else:
@@ -957,7 +958,7 @@ class BookingCommandService:
         for field, value in clean_updates.items():
             if field in ("start_time", "end_time") and value is not None:
                 value = normalize_to_utc(value)
-            elif field == "service_mode" and isinstance(value, ServiceMode):
+            elif field == "service_mode" and isinstance(value, Enum):
                 value = value.value
             setattr(booking, field, value)
 

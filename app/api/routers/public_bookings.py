@@ -203,6 +203,9 @@ def create_public_booking(
             check_blocked_time=True,
             source="public_api",
         )
+        if booking.status == BookingStatus.CONFIRMED:
+            from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
+            enqueue_booking_confirmation_sms(db, booking, commit=False, raise_on_error=True)
         db.commit()
     except BookingCommandError as exc:
         db.rollback()
@@ -246,9 +249,6 @@ def create_public_booking(
         raise
 
     db.refresh(booking)
-    if booking.status == BookingStatus.CONFIRMED:
-        from ...services.sms.booking_notification_service import enqueue_booking_confirmation_sms
-        enqueue_booking_confirmation_sms(db, booking)
     arrival_event_broker.publish_tenant_event(
         tenant.id,
         "new_booking",

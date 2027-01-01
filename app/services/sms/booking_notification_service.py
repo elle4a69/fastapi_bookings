@@ -452,6 +452,7 @@ def enqueue_booking_confirmation_sms(
     *,
     now: Optional[datetime] = None,
     commit: bool = True,
+    raise_on_error: bool = False,
 ) -> Dict[str, Any]:
     """Enqueue an opt-in confirmation SMS with an encrypted `/a/{code}` arrival short link."""
     from ...core.clock import tenant_now
@@ -549,9 +550,12 @@ def enqueue_booking_confirmation_sms(
             provider=account.transport_type,
             dedupe_key=dedupe_key,
         )
-        with db.begin_nested():
-            db.add(log_entry)
-            db.flush()
+        try:
+            with db.begin_nested():
+                db.add(log_entry)
+                db.flush()
+        except IntegrityError:
+            return {"enqueued": False, "reason": "already_sent", "dedupe_key": dedupe_key}
 
         sms_message = enqueue_outbound_message_transactional(
             db=db,
@@ -562,14 +566,17 @@ def enqueue_booking_confirmation_sms(
             status="queued",
             client_request_id=dedupe_key,
             commit_metering=False,
+            intent_type="booking_confirmation",
+            expected_booking_id=booking.id,
+            expected_booking_version=booking.version,
+            expected_booking_status=_booking_status_value(booking).upper(),
+            expected_booking_start_at=booking.start_time,
             ai_metadata={
                 "notification_type": "booking_confirmation",
                 "booking_id": booking.id,
                 "rule_id": rule.id,
             },
         )
-    except IntegrityError:
-        return {"enqueued": False, "reason": "already_sent", "dedupe_key": dedupe_key}
     except Exception as exc:
         if commit:
             db.rollback()
@@ -578,6 +585,8 @@ def enqueue_booking_confirmation_sms(
                 synchronize_session=False
             )
             db.flush()
+        if raise_on_error:
+            raise
         logger.warning(
             "Failed to enqueue booking confirmation SMS for booking %s: %s",
             booking.id,
@@ -760,6 +769,11 @@ def process_due_booking_reminders(
                     author_type="system",
                     status="queued",
                     client_request_id=dedupe_key,
+                    intent_type="booking_reminder",
+                    expected_booking_id=booking.id,
+                    expected_booking_version=booking.version,
+                    expected_booking_status=_booking_status_value(booking).upper(),
+                    expected_booking_start_at=booking.start_time,
                     ai_metadata={
                         "notification_type": "booking_reminder",
                         "booking_id": booking.id,

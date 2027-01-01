@@ -24,6 +24,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [RTM_AND_REMEDIATION_REGISTER.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/RTM_AND_REMEDIATION_REGISTER.md) | Traceability matrix mapping Spec Sections 2–13, `R-01`–`R-18`, and `T-01`–`T-60` to code, target phases (1–8), and verification methods. |
 | [POLICY_DECISION_LOG.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/POLICY_DECISION_LOG.md) | Register of the 10 owner policy decisions (Spec Section 18.1) currently `OPEN — AWAITING OWNER CONFIRMATION`. |
 | [PHASE1_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE1_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 1: additive Alembic migration, `BookingCommandService`, writer migration sequence, allowlist, and rollback plan. |
+| [PHASE2_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 2: Alembic `t5d6e7f8a925`, `communication_arbiter.py`, transactional confirmation SMS (`R-08`), delivery-aware alert closure (`R-12`), and outbox parity (`R-18`). |
+| [PHASE2_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 2. |
 | [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
 
 ## 3. Setup, Configuration & Dependencies
@@ -32,7 +34,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 - **Database Engines**:
   - Production (`docker-compose.prod.yml`): PostgreSQL 16 + `pgvector` (`pgvector/pgvector:pg16`) and Redis 7 (`redis:7-alpine`).
   - Local Test Harness (`tests/conftest.py`): Isolated per-process SQLite database (`sqlite:///.../application.db`).
-- **Alembic Baseline**: Head revision `r3b4c5d6e723` (`outbox_safety_remediation`, `webhook_safety_remediation`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
+- **Alembic Baseline**: Head revision `t5d6e7f8a925` (`outbox_safety_remediation`, `webhook_safety_remediation`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
 - **Key Environment Variables**: `DATABASE_URL`, `ASYNC_DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `OUTBOX_MAX_RETRIES`, `OUTBOX_POLL_INTERVAL`, `OUTBOX_SHUTDOWN_GRACE_SECONDS`, `CURATOR_WORKER_ENABLED`.
 
 ## 4. Core Workflows & Contracts
@@ -45,7 +47,7 @@ This module documents the architecture, baseline state, requirements traceabilit
    - Atomic transaction reconciles `BookingSlotAllocation`, `BookingResourceAllocation`, `AppointmentWorkflowCase`, `SmsArrivalSession`, `OutboxEvent`, and provider itinerary before `commit()`.
 2. **Outbound & Arrival Dispatch**:
    - Domain events (`booking.*`) enqueue `OutboxEvent` and `WebhookDelivery` snapshots via `app/services/outbox_service.py:create_outbox_event`.
-   - SMS notifications enqueue `SmsMessage` + `SmsOutboundJob` via `app/services/sms/outbound_service.py:enqueue_outbound_message_transactional` and are dispatched by `sms-worker`.
+   - SMS notifications enqueue `SmsMessage` + `SmsOutboundJob` via `app/services/sms/outbound_service.py:enqueue_outbound_message_transactional` (atomically inside booking transactions with `commit=False, raise_on_error=True` for confirmation SMS), are gated at dispatch time by `app/services/sms/communication_arbiter.py:evaluate_outbound_dispatch`, and are dispatched by `sms-worker` with `next_attempt_at` / `lease_expires_at` parity and `reconcile_workflow_confirmation_notice` alert closure.
 
 ## 5. Data Safety & Isolation
 
