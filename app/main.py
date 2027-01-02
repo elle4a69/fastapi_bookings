@@ -162,6 +162,7 @@ from .api.routers import (
     operational_settings,
     google_calendar,
     simulation,
+    booking_operations,
 )
 from .services.business_assistant.gpt_live.router import router as gpt_live_router
 from .api.routers.voice import router as voice_router
@@ -686,6 +687,7 @@ app.include_router(short_links.router)
 app.include_router(mobile_app.router)
 app.include_router(operational_settings.router)
 app.include_router(simulation.router)
+app.include_router(booking_operations.router)
 
 # Codex Control Centre Admin Routers
 app.include_router(

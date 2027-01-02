@@ -28,6 +28,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [PHASE2_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 2. |
 | [PHASE3_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE3_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 3: Alembic `u6e7f8a9b026`, tenant-local date resolution (`R-05`), persisted `ignore_buffers` (`R-06`), read-only `schedule_projection_service.py` (`R-10`), `WEB_ARRIVAL_ALERT_LOOP_ENABLED` + `generic-outbox-worker` (`R-14`), and savepoint-safe `NO_SHOW`-excluding itinerary recalculation (`R-16`). |
 | [PHASE3_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE3_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 3. |
+| [PHASE4_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE4_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 4: Alembic `v7f8a9b0c127`, versioned `BookingOperationsPolicy`, multi-booking `DisruptionCase` engine, read-only preview, swap-safe commit, and `/api/admin/booking-operations/*` router. |
+| [PHASE4_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE4_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 4. |
 | [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
 
 ## 3. Setup, Configuration & Dependencies
@@ -36,7 +38,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 - **Database Engines**:
   - Production (`docker-compose.prod.yml`): PostgreSQL 16 + `pgvector` (`pgvector/pgvector:pg16`) and Redis 7 (`redis:7-alpine`).
   - Local Test Harness (`tests/conftest.py`): Isolated per-process SQLite database (`sqlite:///.../application.db`).
-- **Alembic Baseline**: Head revision `u6e7f8a9b026` (`R-06`/`R-10` `bookings` `ignore_buffers` and `forecast_*` columns off `t5d6e7f8a925`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
+- **Alembic Baseline**: Head revision `v7f8a9b0c127` (`booking_operations_policies`, `disruption_cases`, `disruption_participants`, `disruption_plans` off `u6e7f8a9b026`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
 - **Key Environment Variables**: `DATABASE_URL`, `ASYNC_DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `OUTBOX_MAX_RETRIES`, `OUTBOX_POLL_INTERVAL`, `OUTBOX_SHUTDOWN_GRACE_SECONDS`, `CURATOR_WORKER_ENABLED`, `WEB_ARRIVAL_ALERT_LOOP_ENABLED` (default `False`).
 
 ## 4. Core Workflows & Contracts

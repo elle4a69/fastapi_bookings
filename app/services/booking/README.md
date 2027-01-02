@@ -31,6 +31,8 @@ app/services/booking/
 ├── schedule_projection_service.py # Strictly read-only minute-level forecast projection & impact solver (R-10)
 ├── appointment_workflow_service.py # Autonomous appointment monitoring, ETA parsing, fail-closed SMS escalation & atomic reschedule
 ├── booking_command_service.py   # Canonical flush-only booking command service (Phase 1A/1B/3)
+├── operations_policy_service.py # Versioned tenant/provider booking operations policy service (Phase 4)
+├── disruption_engine.py         # Multi-booking disruption engine & atomic swap-safe commit (Phase 4)
 └── README.md                    # Living architectural documentation
 ```
 
@@ -50,6 +52,8 @@ app/services/booking/
 - [`handle_client_workflow_reply`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Async fail-closed OpenAI structured JSON reply classifier (`running_late | accept_alternative | accept_delay | decline_delay | cancel | arrived | unclear`), allowing proposed/offered slot clock times in `_mentions_other_appointment`, autonomous reschedule with `/a/{code}` confirmation SMS and arrival-chat mirroring, `_find_alternative_slots` conflict negotiation, and 1-tap operator escalations.
 - [`has_active_appointment_workflow_case`](file:///f:/Projects/fastapi_bookings/app/services/booking/appointment_workflow_service.py): Hard-stop guard queried by SMS inbound and AI orchestration pipelines to suppress autonomous AI replies while an active appointment workflow case is open.
 - [`confirm_sms_booking_proposal`](file:///f:/Projects/fastapi_bookings/app/services/booking/conversational_booking_service.py): Atomically confirms an `SmsBookingProposal` into a `Booking` + `OutboxEvent("booking.created")` (supports `require_cross_turn=False` for single-step live autopilot booking after live availability tool verification), enforces tenant-configured `min_booking_notice_minutes` via `get_min_booking_notice_minutes` (matching `propose_sms_booking`), widens `_check_slot_conflicts` SQL pre-filtering by ±120 minutes and checks symmetric padded buffer overlap (`b_blocked_start < padded_end and b_blocked_end > padded_start`), converts `booking.start_time` to the tenant-local calendar date when calling `recalculate_provider_itinerary`, invokes `enqueue_booking_confirmation_sms(db, booking)`, triggers non-blocking outbound Google Calendar sync (`safe_sync_booking_to_google_calendar`), and returns `confirmation_sms_enqueued` so `ai_orchestrator.py` short-circuits duplicate LLM replies only when a confirmation SMS was actually enqueued.
+- [`get_effective_policy`](file:///f:/Projects/fastapi_bookings/app/services/booking/operations_policy_service.py) & [`upsert_policy`](file:///f:/Projects/fastapi_bookings/app/services/booking/operations_policy_service.py): Versioned operations policy resolution (`provider_override` -> `tenant_default` -> `stack_default` with 21 conservative defaults) and strict validated upsert with monotonic `policy_version` and `OutboxEvent`.
+- [`detect_or_update_disruption`](file:///f:/Projects/fastapi_bookings/app/services/booking/disruption_engine.py), [`evaluate_and_rank_candidate_plans`](file:///f:/Projects/fastapi_bookings/app/services/booking/disruption_engine.py), [`preview_disruption_impact`](file:///f:/Projects/fastapi_bookings/app/services/booking/disruption_engine.py), & [`commit_disruption_plan`](file:///f:/Projects/fastapi_bookings/app/services/booking/disruption_engine.py): Multi-booking disruption engine (Alembic `v7f8a9b0c127`) enforcing a single active `DisruptionCase` per `(tenant_id, provider_id, target_local_date)`, deterministic lexicographic plan scoring, strictly read-only simulation on detached copies, and swap-safe Release-All -> Reallocate-All atomic commits under sorted `Provider -> Resource -> Case/Bookings` locks.
 
 ---
 
@@ -146,9 +150,9 @@ To evaluate candidate start $T_{start}$:
 
 ## 7. Verification & Testing Commands
 
-Run Phase 3 & Phase 4 schedule, itinerary, projection, and conflict sentinel test suites:
+Run Phase 3 & Phase 4 schedule, itinerary, projection, disruption engine, and conflict sentinel test suites:
 ```bash
-.\.venv\Scripts\python.exe -m pytest tests/test_phase3_schedule_itinerary.py tests/test_phase0_baseline_reproductions.py tests/test_dynamic_itinerary_phase4.py tests/test_itinerary_incall_conflicts.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_phase4_disruption_engine.py tests/test_phase3_schedule_itinerary.py tests/test_phase0_baseline_reproductions.py tests/test_dynamic_itinerary_phase4.py tests/test_itinerary_incall_conflicts.py -v
 ```
 
 Run full operational window, Batch B1 availability/calendar, Phase B overlap juggling, and routing regression suite:
