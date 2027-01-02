@@ -55,6 +55,70 @@ def _resolve_provider_timezone(db: Session, provider: Provider) -> timezone | Zo
     return resolve_tenant_timezone(tenant)
 
 
+def resolve_tenant_local_date(db: Session, tenant_id: int, dt: datetime) -> date:
+    """Resolve a datetime to the tenant's local calendar date (falling back to UTC)."""
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    tz = resolve_tenant_timezone(tenant)
+    return normalize_to_utc(dt).astimezone(tz).date()
+
+
+def resolve_provider_base_location(provider: Provider) -> str:
+    """Resolve a provider's base origin address from location, tenant, or in-call address."""
+    prov_loc_address = None
+    if hasattr(provider, "locations") and provider.locations:
+        first_loc = provider.locations[0]
+        prov_loc_address = getattr(first_loc, "address", None) or (
+            getattr(first_loc.location, "address", None) if hasattr(first_loc, "location") else None
+        )
+    elif hasattr(provider, "location") and provider.location:
+        prov_loc_address = getattr(provider.location, "address", None)
+    elif hasattr(provider, "location_providers") and provider.location_providers:
+        first_lp = provider.location_providers[0]
+        if hasattr(first_lp, "location") and first_lp.location:
+            prov_loc_address = getattr(first_lp.location, "address", None)
+
+    return str(
+        prov_loc_address
+        or (getattr(provider.tenant, "address", None) if getattr(provider, "tenant", None) else None)
+        or getattr(provider, "in_call_address", None)
+        or "Sydney CBD"
+    )
+
+
+def _sync_allocations_with_savepoint(
+    db: Session,
+    booking: Booking,
+    provider: Provider,
+    d_date_str: str,
+    operational_window_start: datetime,
+    operational_window_end: datetime,
+    conflicts: List[ItineraryConflict],
+) -> int:
+    """Synchronize slot allocations inside a savepoint so collisions never rollback caller work."""
+    try:
+        with db.begin_nested():
+            return _synchronize_booking_slot_allocations(
+                db, booking, operational_window_start, operational_window_end
+            )
+    except IntegrityError as exc:
+        if not is_slot_allocation_conflict(exc):
+            raise
+        booking.has_itinerary_conflict = True
+        booking.itinerary_conflict = "Itinerary conflict: slot allocation unique constraint collision"
+        conflicts.append(
+            ItineraryConflict(
+                booking_id=booking.id,
+                provider_id=provider.id,
+                target_date=d_date_str,
+                conflict_type="SLOT_COLLISION",
+                reason=booking.itinerary_conflict,
+                required_start=operational_window_start,
+                available_start=None,
+            )
+        )
+        return 0
+
+
 def resolve_provider_shift(
     db: Session,
     provider: Provider,
@@ -244,7 +308,7 @@ def recalculate_provider_itinerary(
         db.query(Booking)
         .filter(
             Booking.provider_id == provider_id,
-            Booking.status != BookingStatus.CANCELLED,
+            Booking.status.notin_([BookingStatus.CANCELLED, BookingStatus.NO_SHOW]),
             Booking.start_time >= day_start,
             Booking.start_time <= day_end,
         )
@@ -252,32 +316,20 @@ def recalculate_provider_itinerary(
         .all()
     )
 
-    # Exclude any booking marked cancelled in current transaction/session
+    # Exclude any booking marked cancelled or no-show in current transaction/session
     active_bookings = [
         b for b in active_bookings
-        if b.status not in (BookingStatus.CANCELLED, "CANCELLED", "cancelled")
+        if b.status not in (
+            BookingStatus.CANCELLED,
+            "CANCELLED",
+            "cancelled",
+            BookingStatus.NO_SHOW,
+            "NO_SHOW",
+            "no_show",
+        )
     ]
 
-    # Resolve base origin from provider's location address, then tenant address
-    prov_loc_address = None
-    if hasattr(provider, "locations") and provider.locations:
-        first_loc = provider.locations[0]
-        prov_loc_address = getattr(first_loc, "address", None) or (
-            getattr(first_loc.location, "address", None) if hasattr(first_loc, "location") else None
-        )
-    elif hasattr(provider, "location") and provider.location:
-        prov_loc_address = getattr(provider.location, "address", None)
-    elif hasattr(provider, "location_providers") and provider.location_providers:
-        first_lp = provider.location_providers[0]
-        if hasattr(first_lp, "location") and first_lp.location:
-            prov_loc_address = getattr(first_lp.location, "address", None)
-
-    base_loc = (
-        prov_loc_address
-        or (getattr(provider.tenant, "address", None) if getattr(provider, "tenant", None) else None)
-        or getattr(provider, "in_call_address", None)
-        or "Sydney CBD"
-    )
+    base_loc = resolve_provider_base_location(provider)
 
     itinerary_legs: List[ItineraryLeg] = []
     conflicts: List[ItineraryConflict] = []
@@ -378,27 +430,15 @@ def recalculate_provider_itinerary(
                 # Feasible: clear conflict and synchronize slot allocations
                 booking.has_itinerary_conflict = False
                 booking.itinerary_conflict = None
-                try:
-                    count = _synchronize_booking_slot_allocations(
-                        db, booking, operational_window_start, operational_window_end
-                    )
-                    total_allocations_synced += count
-                except IntegrityError as exc:
-                    if is_slot_allocation_conflict(exc):
-                        db.rollback()
-                        booking.has_itinerary_conflict = True
-                        booking.itinerary_conflict = "Itinerary conflict: slot allocation unique constraint collision"
-                        conflicts.append(
-                            ItineraryConflict(
-                                booking_id=booking.id,
-                                provider_id=provider.id,
-                                target_date=d_date_str,
-                                conflict_type="SLOT_COLLISION",
-                                reason=booking.itinerary_conflict,
-                                required_start=operational_window_start,
-                                available_start=None,
-                            )
-                        )
+                total_allocations_synced += _sync_allocations_with_savepoint(
+                    db,
+                    booking,
+                    provider,
+                    d_date_str,
+                    operational_window_start,
+                    operational_window_end,
+                    conflicts,
+                )
 
             # Record detailed chronological legs
             if inbound_mins > 0:
@@ -477,7 +517,10 @@ def recalculate_provider_itinerary(
         else:
             # In-Call Appointment (100% backward-compatible)
             in_call_loc = getattr(provider, "in_call_address", None) or str(base_loc)
-            pre_buf, post_buf = resolve_effective_buffers(booking.service, "in_call")
+            if getattr(booking, "ignore_buffers", False):
+                pre_buf, post_buf = 0, 0
+            else:
+                pre_buf, post_buf = resolve_effective_buffers(booking.service, "in_call")
             operational_window_start = b_start_utc - timedelta(minutes=pre_buf)
             operational_window_end = b_end_utc + timedelta(minutes=post_buf)
 
@@ -522,10 +565,15 @@ def recalculate_provider_itinerary(
             else:
                 booking.has_itinerary_conflict = False
                 booking.itinerary_conflict = None
-                count = _synchronize_booking_slot_allocations(
-                    db, booking, operational_window_start, operational_window_end
+                total_allocations_synced += _sync_allocations_with_savepoint(
+                    db,
+                    booking,
+                    provider,
+                    d_date_str,
+                    operational_window_start,
+                    operational_window_end,
+                    conflicts,
                 )
-                total_allocations_synced += count
 
             if pre_buf > 0:
                 itinerary_legs.append(
@@ -600,9 +648,18 @@ def get_provider_itinerary_conflicts(
     date_to: Optional[date | datetime] = None,
 ) -> List[ItineraryConflict]:
     """Retrieve all flagged itinerary conflicts across bookings matching filters."""
+    tenant_tz: timezone | ZoneInfo = timezone.utc
+    if tenant_id is not None:
+        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        tenant_tz = resolve_tenant_timezone(tenant)
+    elif provider_id is not None:
+        provider = db.query(Provider).filter(Provider.id == provider_id).first()
+        if provider is not None:
+            tenant_tz = _resolve_provider_timezone(db, provider)
+
     query = db.query(Booking).filter(
         Booking.has_itinerary_conflict.is_(True),
-        Booking.status != BookingStatus.CANCELLED,
+        Booking.status.notin_([BookingStatus.CANCELLED, BookingStatus.NO_SHOW]),
     )
 
     if tenant_id is not None:
@@ -610,19 +667,31 @@ def get_provider_itinerary_conflicts(
     if provider_id is not None:
         query = query.filter(Booking.provider_id == provider_id)
     if date_from is not None:
-        d_from = date_from.date() if isinstance(date_from, datetime) else date_from
-        start_utc = datetime.combine(d_from, time.min).replace(tzinfo=timezone.utc)
+        d_from = (
+            normalize_to_utc(date_from).astimezone(tenant_tz).date()
+            if isinstance(date_from, datetime)
+            else date_from
+        )
+        start_utc = datetime.combine(d_from, time.min, tzinfo=tenant_tz).astimezone(timezone.utc)
         query = query.filter(Booking.start_time >= start_utc)
     if date_to is not None:
-        d_to = date_to.date() if isinstance(date_to, datetime) else date_to
-        end_utc = datetime.combine(d_to, time.max).replace(tzinfo=timezone.utc)
+        d_to = (
+            normalize_to_utc(date_to).astimezone(tenant_tz).date()
+            if isinstance(date_to, datetime)
+            else date_to
+        )
+        end_utc = datetime.combine(d_to, time.max, tzinfo=tenant_tz).astimezone(timezone.utc)
         query = query.filter(Booking.start_time <= end_utc)
 
     flagged_bookings = query.order_by(Booking.start_time.asc()).all()
 
     conflicts: List[ItineraryConflict] = []
     for b in flagged_bookings:
-        b_date = normalize_to_utc(b.start_time).date().isoformat()
+        b_date = (
+            resolve_tenant_local_date(db, b.tenant_id, b.start_time).isoformat()
+            if getattr(b, "tenant_id", None) is not None
+            else normalize_to_utc(b.start_time).astimezone(tenant_tz).date().isoformat()
+        )
         conflicts.append(
             ItineraryConflict(
                 booking_id=b.id,

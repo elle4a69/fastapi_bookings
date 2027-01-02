@@ -35,9 +35,12 @@ from .itinerary_service import (
     recalculate_provider_itinerary,
     get_provider_itinerary_conflicts,
     resolve_provider_shift,
+    resolve_tenant_local_date,
+    resolve_provider_base_location,
 )
 from .booking_command_service import (
     BookingCommandService,
+    BookingMutationResult,
     BookingCommandError,
     BookingNotFoundError,
     BookingPermissionError,
@@ -45,6 +48,13 @@ from .booking_command_service import (
     BookingStateTransitionError,
     BookingConflictError,
     BookingVersionConflictError,
+)
+from .schedule_projection_service import (
+    ProjectedAppointment,
+    ScheduleProjection,
+    BookingImpactSimulation,
+    project_provider_schedule,
+    simulate_booking_impact,
 )
 
 __all__ = [
@@ -70,7 +80,10 @@ __all__ = [
     "recalculate_provider_itinerary",
     "get_provider_itinerary_conflicts",
     "resolve_provider_shift",
+    "resolve_tenant_local_date",
+    "resolve_provider_base_location",
     "BookingCommandService",
+    "BookingMutationResult",
     "BookingCommandError",
     "BookingNotFoundError",
     "BookingPermissionError",
@@ -78,4 +91,9 @@ __all__ = [
     "BookingStateTransitionError",
     "BookingConflictError",
     "BookingVersionConflictError",
+    "ProjectedAppointment",
+    "ScheduleProjection",
+    "BookingImpactSimulation",
+    "project_provider_schedule",
+    "simulate_booking_impact",
 ]

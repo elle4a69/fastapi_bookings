@@ -21,11 +21,12 @@ behind a single, strictly FLUSH-ONLY transactional boundary:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import json
 import logging
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
@@ -41,11 +42,12 @@ from ...models.schedule import BlockedTime
 from ...models.service import Service
 from ...models.sms_arrival import SmsArrivalSession
 from ...models.tenant import Tenant
+from ...schemas.itinerary import ItineraryConflict
 from .. import resource_service
 from ..outbox_service import create_outbox_event
 from ..scheduling_utils import resolve_effective_buffers, resolve_tenant_timezone
-from . import slot_allocation_service
-from .itinerary_service import recalculate_provider_itinerary
+from . import itinerary_service, slot_allocation_service
+from .itinerary_service import resolve_tenant_local_date
 from .operational_window import normalize_to_utc
 
 logger = logging.getLogger(__name__)
@@ -122,6 +124,18 @@ class BookingConflictError(BookingCommandError):
 
 class BookingVersionConflictError(BookingCommandError):
     status_code: int = 409
+
+
+@dataclass
+class BookingMutationResult:
+    """Result returned by BookingCommandService when return_result=True."""
+
+    booking: Booking
+    itinerary_conflicts: List[ItineraryConflict] = field(default_factory=list)
+
+    @property
+    def has_itinerary_conflicts(self) -> bool:
+        return bool(self.itinerary_conflicts)
 
 
 def _lock_providers(
@@ -362,32 +376,28 @@ def _reconcile_reschedule_side_effects(
             sess.last_activity_at = now_utc
 
 
-def _local_date(db: Session, tenant_id: int, dt: Optional[datetime]) -> Optional[date]:
-    if dt is None:
-        return None
-    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-    tz = resolve_tenant_timezone(tenant)
-    return normalize_to_utc(dt).astimezone(tz).date()
-
-
 def _recalculate_affected_itineraries(
     db: Session,
     *,
     tenant_id: int,
     pairs: Iterable[Tuple[Optional[int], Optional[datetime]]],
-) -> None:
+    recalculate_fn: Optional[Callable[..., Any]] = None,
+) -> List[ItineraryConflict]:
+    recalc = recalculate_fn or itinerary_service.recalculate_provider_itinerary
     seen: Set[Tuple[int, date]] = set()
+    conflicts: List[ItineraryConflict] = []
     for pid, dt in pairs:
         if pid is None or dt is None:
             continue
-        target_d = _local_date(db, tenant_id, dt)
-        if target_d is None:
-            continue
+        target_d = resolve_tenant_local_date(db, tenant_id, dt)
         key = (int(pid), target_d)
         if key in seen:
             continue
         seen.add(key)
-        recalculate_provider_itinerary(db, provider_id=int(pid), target_date=target_d)
+        res = recalc(db, provider_id=int(pid), target_date=target_d)
+        if res and res.conflicts:
+            conflicts.extend(res.conflicts)
+    return conflicts
 
 
 class BookingCommandService:
@@ -419,7 +429,8 @@ class BookingCommandService:
         check_blocked_time: bool = True,
         ignore_buffers: bool = False,
         source: str = "api",
-    ) -> Booking:
+        return_result: bool = False,
+    ) -> Union[Booking, BookingMutationResult]:
         """Create a booking with provider/resource locks, slot/resource allocation, and events (flush-only)."""
         _assert_provider_scope(provider_id, scoped_provider_id)
 
@@ -439,7 +450,7 @@ class BookingCommandService:
             )
             if existing is not None:
                 _assert_provider_scope(existing.provider_id, scoped_provider_id)
-                return existing
+                return BookingMutationResult(booking=existing) if return_result else existing
 
         providers = _lock_providers(db, tenant_id=tenant_id, provider_ids=[provider_id])
         if provider_id not in providers:
@@ -470,7 +481,9 @@ class BookingCommandService:
             )
 
         mode_str = service_mode.value if isinstance(service_mode, Enum) else str(service_mode)
-        if ignore_buffers:
+        is_outcall = mode_str == ServiceMode.OUT_CALL.value
+        apply_ignore_buffers = bool(ignore_buffers) and not is_outcall
+        if apply_ignore_buffers:
             buf_before, buf_after = 0, 0
         else:
             buf_before, buf_after = resolve_effective_buffers(service_obj, mode_str)
@@ -494,6 +507,7 @@ class BookingCommandService:
             service_address=service_address,
             chargeable_travel_distance_km=chargeable_travel_distance_km,
             chargeable_travel_fee=chargeable_travel_fee,
+            ignore_buffers=apply_ignore_buffers,
             version=1,
         )
         db.add(booking)
@@ -534,12 +548,14 @@ class BookingCommandService:
             _build_outbox_payload(booking),
             tenant_id=tenant_id,
         )
-        _recalculate_affected_itineraries(
+        conflicts = _recalculate_affected_itineraries(
             db,
             tenant_id=tenant_id,
             pairs=[(booking.provider_id, booking.start_time)],
         )
         db.flush()
+        if return_result:
+            return BookingMutationResult(booking=booking, itinerary_conflicts=conflicts)
         return booking
 
     @staticmethod
@@ -555,7 +571,8 @@ class BookingCommandService:
         reason: Optional[str] = None,
         actor_user_id: Optional[int] = None,
         source: str = "api",
-    ) -> Booking:
+        return_result: bool = False,
+    ) -> Union[Booking, BookingMutationResult]:
         """Transition a booking's status under locks, enforcing state machine & PD-01/PD-03 (flush-only)."""
         initial = (
             db.query(Booking)
@@ -646,9 +663,11 @@ class BookingCommandService:
                     .filter(Service.id == booking.service_id, Service.tenant_id == tenant_id)
                     .first()
                 )
-                buf_before, buf_after = resolve_effective_buffers(
-                    service_obj, getattr(booking, "service_mode", ServiceMode.IN_CALL.value)
-                )
+                mode_str = getattr(booking, "service_mode", ServiceMode.IN_CALL.value)
+                if getattr(booking, "ignore_buffers", False) and mode_str != ServiceMode.OUT_CALL.value:
+                    buf_before, buf_after = 0, 0
+                else:
+                    buf_before, buf_after = resolve_effective_buffers(service_obj, mode_str)
                 slot_allocation_service.create_allocations_for_booking(
                     db,
                     booking=booking,
@@ -699,7 +718,7 @@ class BookingCommandService:
             tenant_id=tenant_id,
         )
 
-        _recalculate_affected_itineraries(
+        conflicts = _recalculate_affected_itineraries(
             db,
             tenant_id=tenant_id,
             pairs=[(booking.provider_id, booking.start_time)],
@@ -707,6 +726,8 @@ class BookingCommandService:
         if target_status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW):
             slot_allocation_service.release_allocations_for_booking(db, booking.id)
         db.flush()
+        if return_result:
+            return BookingMutationResult(booking=booking, itinerary_conflicts=conflicts)
         return booking
 
     @staticmethod
@@ -725,7 +746,9 @@ class BookingCommandService:
         ignore_buffers: bool = False,
         actor_user_id: Optional[int] = None,
         source: str = "api",
-    ) -> Booking:
+        return_result: bool = False,
+        recalculate_itinerary_fn: Optional[Callable[..., Any]] = None,
+    ) -> Union[Booking, BookingMutationResult]:
         """Reschedule a non-terminal booking under locks and reconcile slots/resources/timers (flush-only)."""
         new_start_utc = normalize_to_utc(new_start)
         new_end_utc = normalize_to_utc(new_end)
@@ -798,12 +821,16 @@ class BookingCommandService:
             .filter(Service.id == booking.service_id, Service.tenant_id == tenant_id)
             .first()
         )
-        if ignore_buffers:
+        raw_mode = getattr(booking, "service_mode", ServiceMode.IN_CALL.value)
+        mode_str = getattr(raw_mode, "value", raw_mode) or ServiceMode.IN_CALL.value
+        is_outcall = mode_str == ServiceMode.OUT_CALL.value
+        apply_ignore_buffers = bool(ignore_buffers) and not is_outcall
+        booking.ignore_buffers = apply_ignore_buffers
+
+        if apply_ignore_buffers:
             buf_before, buf_after = 0, 0
         else:
-            buf_before, buf_after = resolve_effective_buffers(
-                service_obj, getattr(booking, "service_mode", ServiceMode.IN_CALL.value)
-            )
+            buf_before, buf_after = resolve_effective_buffers(service_obj, mode_str)
 
         reschedule_kwargs: Dict[str, Any] = {
             "booking": booking,
@@ -812,7 +839,7 @@ class BookingCommandService:
             "buffer_before": buf_before,
             "buffer_after": buf_after,
         }
-        if ignore_buffers:
+        if apply_ignore_buffers:
             reschedule_kwargs["operational_window_start"] = new_start_utc
             reschedule_kwargs["operational_window_end"] = new_end_utc
 
@@ -866,15 +893,18 @@ class BookingCommandService:
             tenant_id=tenant_id,
         )
 
-        _recalculate_affected_itineraries(
+        conflicts = _recalculate_affected_itineraries(
             db,
             tenant_id=tenant_id,
             pairs=[
                 (booking.provider_id, new_start_utc),
                 (booking.provider_id, orig_start),
             ],
+            recalculate_fn=recalculate_itinerary_fn,
         )
         db.flush()
+        if return_result:
+            return BookingMutationResult(booking=booking, itinerary_conflicts=conflicts)
         return booking
 
     @staticmethod
@@ -888,7 +918,8 @@ class BookingCommandService:
         scoped_provider_id: Optional[int] = None,
         actor_user_id: Optional[int] = None,
         source: str = "api",
-    ) -> Booking:
+        return_result: bool = False,
+    ) -> Union[Booking, BookingMutationResult]:
         """Update booking attributes (and optionally reschedule/reallocate/transition) under locks (flush-only)."""
         clean_updates = {k: v for k, v in updates.items() if k != "expected_version"}
 
@@ -962,6 +993,9 @@ class BookingCommandService:
                 value = value.value
             setattr(booking, field, value)
 
+        if getattr(booking, "service_mode", ServiceMode.IN_CALL.value) == ServiceMode.OUT_CALL.value:
+            booking.ignore_buffers = False
+
         now_utc = tenant_now(tenant_id, db)
         if new_status is not None and new_status != orig_status:
             _apply_lifecycle_timestamps(booking, new_status, now_utc)
@@ -1002,9 +1036,11 @@ class BookingCommandService:
                 )
                 if service_obj is None:
                     raise BookingNotFoundError("Service not found in tenant.")
-                buf_before, buf_after = resolve_effective_buffers(
-                    service_obj, getattr(booking, "service_mode", ServiceMode.IN_CALL.value)
-                )
+                mode_str = getattr(booking, "service_mode", ServiceMode.IN_CALL.value)
+                if getattr(booking, "ignore_buffers", False) and mode_str != ServiceMode.OUT_CALL.value:
+                    buf_before, buf_after = 0, 0
+                else:
+                    buf_before, buf_after = resolve_effective_buffers(service_obj, mode_str)
                 resource_service.release_resources(db, booking=booking, commit=False)
                 slot_allocation_service.reschedule_allocations_for_booking(
                     db,
@@ -1058,7 +1094,7 @@ class BookingCommandService:
             tenant_id=tenant_id,
         )
 
-        _recalculate_affected_itineraries(
+        conflicts = _recalculate_affected_itineraries(
             db,
             tenant_id=tenant_id,
             pairs=[
@@ -1069,4 +1105,6 @@ class BookingCommandService:
         if booking.status in (BookingStatus.CANCELLED, BookingStatus.NO_SHOW):
             slot_allocation_service.release_allocations_for_booking(db, booking.id)
         db.flush()
+        if return_result:
+            return BookingMutationResult(booking=booking, itinerary_conflicts=conflicts)
         return booking

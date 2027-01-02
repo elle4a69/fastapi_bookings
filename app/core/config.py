@@ -337,6 +337,10 @@ class Settings(BaseSettings):
     # Curator Worker Settings
     CURATOR_WORKER_ENABLED: bool = Field(True, description="Enable background curator worker")
     CURATOR_WORKER_INTERVAL_SECONDS: float = Field(5.0, description="Curator worker polling interval in seconds")
+    WEB_ARRIVAL_ALERT_LOOP_ENABLED: bool = Field(
+        False,
+        description="Enable the background arrival alert chime loop inside web processes. Keep False in multi-worker production where sms-worker owns arrival alerts.",
+    )
 
     # Sandbox Lifecycle Simulation Runner Settings
     SIMULATION_RUNNER_ENABLED: bool = Field(

@@ -258,7 +258,6 @@ def test_r05_hobart_morning_reschedule_uses_tenant_local_date_for_itinerary(
     assert date(2026, 12, 15) in recorded_dates
 
 
-@pytest.mark.xfail(strict=True, reason="Baseline defect R-06 — target Phase 2")
 def test_r06_reschedule_ignore_buffers_incall_reconciles_new_date_itinerary(
     db_session, monkeypatch
 ):
@@ -440,7 +439,6 @@ def test_r09_noshow_releases_slot_allocations_and_reconciles_workflow_and_arriva
     assert arrival_sess.status in {"closed", "expired"} or arrival_sess.closed_at is not None
 
 
-@pytest.mark.xfail(strict=True, reason="Baseline defect R-16 — target Phase 2")
 def test_r16_itinerary_integrity_error_does_not_rollback_caller_transaction(
     db_session, monkeypatch
 ):

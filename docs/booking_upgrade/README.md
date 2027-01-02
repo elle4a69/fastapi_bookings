@@ -26,6 +26,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [PHASE1_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE1_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 1: additive Alembic migration, `BookingCommandService`, writer migration sequence, allowlist, and rollback plan. |
 | [PHASE2_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 2: Alembic `t5d6e7f8a925`, `communication_arbiter.py`, transactional confirmation SMS (`R-08`), delivery-aware alert closure (`R-12`), and outbox parity (`R-18`). |
 | [PHASE2_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 2. |
+| [PHASE3_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE3_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 3: Alembic `u6e7f8a9b026`, tenant-local date resolution (`R-05`), persisted `ignore_buffers` (`R-06`), read-only `schedule_projection_service.py` (`R-10`), `WEB_ARRIVAL_ALERT_LOOP_ENABLED` + `generic-outbox-worker` (`R-14`), and savepoint-safe `NO_SHOW`-excluding itinerary recalculation (`R-16`). |
+| [PHASE3_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE3_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 3. |
 | [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
 
 ## 3. Setup, Configuration & Dependencies
@@ -34,8 +36,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 - **Database Engines**:
   - Production (`docker-compose.prod.yml`): PostgreSQL 16 + `pgvector` (`pgvector/pgvector:pg16`) and Redis 7 (`redis:7-alpine`).
   - Local Test Harness (`tests/conftest.py`): Isolated per-process SQLite database (`sqlite:///.../application.db`).
-- **Alembic Baseline**: Head revision `t5d6e7f8a925` (`outbox_safety_remediation`, `webhook_safety_remediation`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
-- **Key Environment Variables**: `DATABASE_URL`, `ASYNC_DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `OUTBOX_MAX_RETRIES`, `OUTBOX_POLL_INTERVAL`, `OUTBOX_SHUTDOWN_GRACE_SECONDS`, `CURATOR_WORKER_ENABLED`.
+- **Alembic Baseline**: Head revision `u6e7f8a9b026` (`R-06`/`R-10` `bookings` `ignore_buffers` and `forecast_*` columns off `t5d6e7f8a925`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
+- **Key Environment Variables**: `DATABASE_URL`, `ASYNC_DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `OUTBOX_MAX_RETRIES`, `OUTBOX_POLL_INTERVAL`, `OUTBOX_SHUTDOWN_GRACE_SECONDS`, `CURATOR_WORKER_ENABLED`, `WEB_ARRIVAL_ALERT_LOOP_ENABLED` (default `False`).
 
 ## 4. Core Workflows & Contracts
 
@@ -61,7 +63,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 
 - **9 Fragmented Booking Writers (Migrated in Phase 1B)**: All 9 booking writers (`app/services/sms/booking_facade.py`, `app/api/routers/bookings.py`, `app/api/routers/public_bookings.py`, `app/api/routers/booking_forms.py`, `app/api/routers/client_portal.py`, `app/api/routers/public_arrival.py`, `app/services/booking/appointment_workflow_service.py`, `app/services/booking/conversational_booking_service.py`, and `app/api/routers/checkout.py`) have been migrated to delegate core booking mutations to `BookingCommandService`, resolving `R-09` (no-show slot release and workflow/arrival reconciliation) and `checkout_commit` slot/outbox parity.
 - **Shared Resource Race**: `app/services/resource_service.py:allocate_resources` does not lock `Resource` rows (`FOR UPDATE`), allowing concurrent bookings across different providers to over-allocate shared rooms/equipment.
-- **Worker Topology Gaps**: `docker-compose.prod.yml` omits a `generic` outbox worker container (`python -m app.worker generic`), and `app/main.py:229-240` starts `start_arrival_alert_worker_loop` inside every Uvicorn worker (`--workers 4`).
+- **Worker Topology Gaps (Resolved in Phase 3 - `R-14`)**: `docker-compose.prod.yml` now includes `generic-outbox-worker` (`python -m app.worker generic`), and `app/main.py` gates `start_arrival_alert_worker_loop` behind `settings.WEB_ARRIVAL_ALERT_LOOP_ENABLED` (default `False`).
 - **SQLite-Only Test Harness**: `tests/conftest.py` tests against SQLite only; PostgreSQL-specific `FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`, and partial unique indexes require dedicated PostgreSQL CI/verification.
 - **Open Policy Decisions**: 10 owner decisions in `POLICY_DECISION_LOG.md` await confirmation before Phase 2+ behavioral defaults are locked.
 

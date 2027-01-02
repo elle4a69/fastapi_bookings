@@ -64,6 +64,12 @@ class Booking(Base):
     has_itinerary_conflict = Column(Boolean, default=False, nullable=False, server_default=text("false"))
     itinerary_conflict = Column(Text, nullable=True)
 
+    # Phase 3: Buffer Override & Minute-Level Forecast Fields
+    ignore_buffers = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    forecast_arrival_time = Column(DateTime(timezone=True), nullable=True)
+    forecast_start_time = Column(DateTime(timezone=True), nullable=True)
+    forecast_end_time = Column(DateTime(timezone=True), nullable=True)
+
     # Port 2B: Client self-service reschedule limit counter
     reschedule_count = Column(Integer, default=0, nullable=False, server_default=text("0"))
 

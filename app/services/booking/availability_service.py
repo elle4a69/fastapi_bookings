@@ -310,7 +310,7 @@ def get_available_slots(
     tenant_tz = resolve_tenant_timezone(tenant)
 
     if isinstance(date, datetime):
-        target_local_date = date.date()
+        target_local_date = normalize_to_utc(date).astimezone(tenant_tz).date()
     else:
         target_local_date = date
 

@@ -226,18 +226,19 @@ async def app_lifespan(app: FastAPI):
         except Exception as exc:
             logging.getLogger(__name__).error("Failed starting ArrivalEventBroker Redis subscriber: %s", exc)
 
-        try:
-            from .services.sms.arrival_service import start_arrival_alert_worker_loop
-            arrival_alert_stop_event = asyncio.Event()
-            arrival_alert_worker_task = asyncio.create_task(
-                start_arrival_alert_worker_loop(
-                    interval_seconds=60.0,
-                    stop_event=arrival_alert_stop_event,
+        if settings.WEB_ARRIVAL_ALERT_LOOP_ENABLED:
+            try:
+                from .services.sms.arrival_service import start_arrival_alert_worker_loop
+                arrival_alert_stop_event = asyncio.Event()
+                arrival_alert_worker_task = asyncio.create_task(
+                    start_arrival_alert_worker_loop(
+                        interval_seconds=60.0,
+                        stop_event=arrival_alert_stop_event,
+                    )
                 )
-            )
-            logging.getLogger(__name__).info("Arrival alert chime worker task started")
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Failed starting arrival alert worker: %s", exc)
+                logging.getLogger(__name__).info("Arrival alert chime worker task started")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Failed starting arrival alert worker: %s", exc)
 
         if settings.CURATOR_WORKER_ENABLED:
             try:

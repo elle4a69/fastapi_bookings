@@ -142,14 +142,14 @@ When `location_id` is supplied to availability queries (`GET /availability` or `
 
 - **Tenant and Provider Scoping**: Work schedules and slot allocations are strictly scoped to the active `tenant_id` and `provider_id`. Slot conflicts cannot leak across providers or tenants.
 - **Cross-Tenant Location & Provider Boundaries**: Providers cannot be associated with locations from other tenants (`LocationProvider` validation strictly enforces `provider.tenant_id == location.tenant_id`).
-- **UTC Time Normalization**: All timestamps are normalized to UTC via `normalize_to_utc()` before insertion into `booking_slot_allocations`, eliminating timezone drift and daylight savings boundary bugs.
+- **UTC Time Normalization & Tenant-Local Dates**: All timestamps are normalized to UTC via `normalize_to_utc()` before insertion into `booking_slot_allocations`, and `datetime` inputs to `get_available_slots` are converted to the tenant's local calendar date via `normalize_to_utc(date).astimezone(tenant_tz).date()` before building day boundaries.
 - **Privacy in Concurrency Collisions**: When a conflict occurs, error details do not reveal the identity, phone number, or notes of the client who won the slot; only generic collision feedback is returned.
 
 ---
 
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
-- **Historical Booking Migration**: Existing bookings created before discrete slot allocations must be backfilled using the slot audit/repair facility (`SlotAllocationAuditResult`).
+- **Historical Booking Migration**: Existing bookings created before discrete slot allocations must be backfilled using the slot audit/repair facility (`SlotAllocationAuditResult`). Follow-up: `audit_and_repair_slot_allocations` should also honor `Booking.ignore_buffers` on `in_call` bookings.
 - **Distributed Clocks**: Cal.com integration depends on accurate clock synchronization (NTP) to ensure timezone conversions align with local clinic hours.
 
 ---

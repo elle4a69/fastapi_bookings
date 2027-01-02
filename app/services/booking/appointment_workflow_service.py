@@ -4023,85 +4023,23 @@ def reschedule_booking_atomically(
 
     try:
         with db.begin_nested():
-            if not apply_buffer_override:
-                booking = BookingCommandService.reschedule_booking(
-                    db,
-                    tenant_id=tenant_id,
-                    booking_id=booking_id,
-                    new_start=new_start_utc,
-                    new_end=new_end_utc,
-                    scoped_provider_id=provider_id,
-                    preserve_confirmed_or_pending=False,
-                    target_status=BookingStatus.CONFIRMED,
-                    check_blocked_time=True,
-                    ignore_buffers=False,
-                    actor_user_id=actor_user_id,
-                    source=f"workflow_{actor_type}",
-                )
-                recalculate_provider_itinerary(
-                    db, provider_id=booking.provider_id, target_date=new_local_date
-                )
-                if orig_local_date != new_local_date:
-                    recalculate_provider_itinerary(
-                        db, provider_id=booking.provider_id, target_date=orig_local_date
-                    )
-            else:
-                blocking_interval = (
-                    db.query(BlockedTime)
-                    .filter(
-                        BlockedTime.tenant_id == tenant_id,
-                        BlockedTime.active.is_(True),
-                        or_(
-                            BlockedTime.provider_id == booking.provider_id,
-                            BlockedTime.provider_id.is_(None),
-                        ),
-                        BlockedTime.start_time < new_end_utc,
-                        BlockedTime.end_time > new_start_utc,
-                    )
-                    .first()
-                )
-                if blocking_interval is not None:
-                    raise AppointmentWorkflowConflictError(
-                        "Requested new time overlaps a provider blocked period."
-                    )
-
-                booking.status = BookingStatus.CONFIRMED
-                slot_allocation_service.reschedule_allocations_for_booking(
-                    db,
-                    booking=booking,
-                    new_start=new_start_utc,
-                    new_end=new_end_utc,
-                    buffer_before=0,
-                    buffer_after=0,
-                    operational_window_start=new_start_utc,
-                    operational_window_end=new_end_utc,
-                )
-                scheduling_service.release_resources(db, booking=booking, commit=False)
-                scheduling_service.allocate_resources(db, booking=booking, commit=False)
-
-                # Under apply_buffer_override=True (in_call ignore_buffers), slot allocations on
-                # new_local_date intentionally omit service buffers; running recalculate_provider_itinerary
-                # on new_local_date would re-expand buffers and collide with adjacent bookings.
-                # Only recalculate orig_local_date when the booking moved across local calendar days.
-                if orig_local_date != new_local_date:
-                    recalculate_provider_itinerary(
-                        db, provider_id=booking.provider_id, target_date=orig_local_date
-                    )
-
-                payload = {
-                    "id": booking.id,
-                    "client_id": booking.client_id,
-                    "provider_id": booking.provider_id,
-                    "service_id": booking.service_id,
-                    "start_time": booking.start_time.isoformat() if booking.start_time else None,
-                    "end_time": booking.end_time.isoformat() if booking.end_time else None,
-                    "status": booking.status.value,
-                    "operational_reschedule": True,
-                }
-                create_outbox_event(
-                    db, "booking.rescheduled", payload, tenant_id=tenant_id
-                )
-                db.flush()
+            mutation_result = BookingCommandService.reschedule_booking(
+                db,
+                tenant_id=tenant_id,
+                booking_id=booking_id,
+                new_start=new_start_utc,
+                new_end=new_end_utc,
+                scoped_provider_id=provider_id,
+                preserve_confirmed_or_pending=False,
+                target_status=BookingStatus.CONFIRMED,
+                check_blocked_time=True,
+                ignore_buffers=apply_buffer_override,
+                actor_user_id=actor_user_id,
+                source=f"workflow_{actor_type}",
+                return_result=True,
+                recalculate_itinerary_fn=recalculate_provider_itinerary,
+            )
+            booking = mutation_result.booking
     except BookingValidationError as exc:
         raise AppointmentWorkflowValidationError(str(exc)) from None
     except (BookingNotFoundError, BookingPermissionError) as exc:

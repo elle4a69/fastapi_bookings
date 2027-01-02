@@ -28,13 +28,15 @@ app/services/booking/
 ├── availability_service.py      # Backward-chaining availability search & out-call candidate evaluation
 ├── slot_allocation_service.py   # Discrete 15-minute slot generator, atomic DB locker, audit/repair
 ├── itinerary_service.py         # Dynamic itinerary recalculation engine & administrative conflict sentinel
+├── schedule_projection_service.py # Strictly read-only minute-level forecast projection & impact solver (R-10)
 ├── appointment_workflow_service.py # Autonomous appointment monitoring, ETA parsing, fail-closed SMS escalation & atomic reschedule
-├── booking_command_service.py   # Canonical flush-only booking command service (Phase 1A/1B)
+├── booking_command_service.py   # Canonical flush-only booking command service (Phase 1A/1B/3)
 └── README.md                    # Living architectural documentation
 ```
 
 ### Key Modules & Symbols:
-- [`recalculate_provider_itinerary`](file:///f:/Projects/fastapi_bookings/app/services/booking/itinerary_service.py): Core entry point for daily provider itinerary recomputation. Resolves the tenant's IANA timezone (`resolve_tenant_timezone`), parses provider shift hours and day query windows in tenant-local time (converted to UTC), resolves in-call/out-call buffers via `resolve_effective_buffers` (preserving `0`-minute buffers), formats conflict reasons in tenant-local time, atomically expands/synchronizes slot slices, and flags conflicts.
+- [`recalculate_provider_itinerary`](file:///f:/Projects/fastapi_bookings/app/services/booking/itinerary_service.py): Core entry point for daily provider itinerary recomputation. Resolves the tenant's IANA timezone (`resolve_tenant_timezone`, `resolve_tenant_local_date`), parses provider shift hours and day query windows in tenant-local time (converted to UTC), resolves in-call/out-call buffers via `resolve_effective_buffers` (preserving `(0, 0)` buffers when `booking.ignore_buffers` is `True` on `in_call` bookings), excludes `CANCELLED` and `NO_SHOW` bookings, wraps slot-allocation synchronization inside `db.begin_nested()` savepoints (never calling `db.rollback()`), and flags conflicts.
+- [`project_provider_schedule`](file:///f:/Projects/fastapi_bookings/app/services/booking/schedule_projection_service.py) & [`simulate_booking_impact`](file:///f:/Projects/fastapi_bookings/app/services/booking/schedule_projection_service.py): Strictly read-only minute-level forecast projection and in-memory impact solver (zero DB writes, zero SMS/outbox side effects).
 - [`get_provider_itinerary_conflicts`](file:///f:/Projects/fastapi_bookings/app/services/booking/itinerary_service.py): Retrieves active flagged itinerary conflicts across provider schedules.
 - [`OperationalWindow`](file:///f:/Projects/fastapi_bookings/app/services/booking/operational_window.py): Dataclass encapsulating the 5 chronological segments, operational boundaries, and JSON serialization.
 - [`OperationalWindowCalculator`](file:///f:/Projects/fastapi_bookings/app/services/booking/operational_window.py): Domain service calculating transit durations, buffer intervals, and canonical ownership.
@@ -55,7 +57,7 @@ app/services/booking/
 
 ### Database Tables:
 - `booking_slot_allocations`: Enforces `UniqueConstraint("provider_id", "slot_start", name="uq_provider_slot_allocation")`.
-- `bookings`: Stores appointment record with visible `start_time`, `end_time`, `service_mode`, `client_suburb`, `service_address`, `has_itinerary_conflict`, and `itinerary_conflict`.
+- `bookings`: Stores appointment record with visible `start_time`, `end_time`, `service_mode`, `client_suburb`, `service_address`, `has_itinerary_conflict`, `itinerary_conflict`, `ignore_buffers`, `forecast_arrival_time`, `forecast_start_time`, and `forecast_end_time` (Alembic `u6e7f8a9b026`).
 - `services`: Holds `duration`, `buffer_before`, `buffer_after`, `outcall_buffer_before`, `outcall_buffer_after`.
 - `providers`: Holds `in_call_address`, `out_call_radius_km`, `allow_in_call`, `allow_out_call`.
 - `provider_work_days` & `provider_special_days`: Provider working hours and override dates governing daily shift feasibility.
@@ -144,9 +146,9 @@ To evaluate candidate start $T_{start}$:
 
 ## 7. Verification & Testing Commands
 
-Run Phase 4 dynamic itinerary and conflict sentinel test suite:
+Run Phase 3 & Phase 4 schedule, itinerary, projection, and conflict sentinel test suites:
 ```bash
-.\.venv\Scripts\python.exe -m pytest tests/test_dynamic_itinerary_phase4.py tests/test_itinerary_incall_conflicts.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_phase3_schedule_itinerary.py tests/test_phase0_baseline_reproductions.py tests/test_dynamic_itinerary_phase4.py tests/test_itinerary_incall_conflicts.py -v
 ```
 
 Run full operational window, Batch B1 availability/calendar, Phase B overlap juggling, and routing regression suite:
