@@ -34,6 +34,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [PHASE5_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE5_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 5. |
 | [PHASE6_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE6_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 6: Alembic `x9b0c1d2e329`, `BookingLifecycleCorrection`, `R-07` `_effective_room_end` & alert suppression, and `OperatorScheduledAction` (`R-13`, `R-14`). |
 | [PHASE6_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE6_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 6. |
+| [PHASE7_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE7_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 7: Native Operator Settings (21-field policy), Disruptions & Scheduled Actions UI, and 5 Business Assistant `booking_operations` tools. |
+| [PHASE7_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE7_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 7. |
 | [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
 
 ## 3. Setup, Configuration & Dependencies
@@ -78,6 +80,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 ```powershell
 # Verify Rule 10 living documentation compliance for this module
 .\.venv\Scripts\python.exe scripts/verify_living_docs.py --path docs/booking_upgrade/README.md
+# Run Phase 7 operator tools & regression suite
+.\.venv\Scripts\python.exe -m pytest tests/test_phase7_operator_tools.py -v
 
 # Verify Alembic head and migration tree
 .\.venv\Scripts\python.exe -m alembic heads

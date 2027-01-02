@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from typing import Any, Optional
+
+from pydantic import ValidationError
 
 from .adapters import BusinessAssistantReadAdapters
 
@@ -755,6 +758,209 @@ DIAGNOSTIC_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 
+BOOKING_OPERATIONS_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "get_today_operations_snapshot",
+            "description": "Read-only snapshot of today's operations policy summary, working-day shift bounds, projected wait times, and scheduled appointments (no customer PII).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provider_id": {
+                        "type": "integer",
+                        "description": "Optional provider ID within the active tenant. If omitted, summarizes up to 20 active providers.",
+                    },
+                    "target_local_date": {
+                        "type": "string",
+                        "description": "Optional target local date in YYYY-MM-DD format. Defaults to today in the tenant's local timezone.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "strict": False,
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_active_disruptions",
+            "description": "List disruption cases for the active tenant, optionally filtered by state, provider_id, or target_local_date.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "description": "Optional case state filter (e.g. 'open', 'awaiting_consent', 'paused', 'escalated').",
+                    },
+                    "provider_id": {
+                        "type": "integer",
+                        "description": "Optional provider ID filter.",
+                    },
+                    "target_local_date": {
+                        "type": "string",
+                        "description": "Optional target local date filter in YYYY-MM-DD format.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of cases to return (1-50, default 20).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "strict": False,
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "preview_disruption_impact",
+            "description": "Strictly read-only simulation of disruption impact and ranked candidate plans for a provider and date.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provider_id": {
+                        "type": "integer",
+                        "description": "Provider ID within the active tenant.",
+                    },
+                    "target_local_date": {
+                        "type": "string",
+                        "description": "Target local date in YYYY-MM-DD format.",
+                    },
+                    "trigger_booking_id": {
+                        "type": "integer",
+                        "description": "Optional booking ID triggering the simulated delay.",
+                    },
+                    "simulated_delay_minutes": {
+                        "type": "integer",
+                        "description": "Optional simulated delay in minutes (0-240).",
+                    },
+                },
+                "required": ["provider_id", "target_local_date"],
+                "additionalProperties": False,
+            },
+            "strict": False,
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_operator_action",
+            "description": "Schedule a durable, precondition-gated operator action (owner/admin/manager RBAC required).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action_type": {
+                        "type": "string",
+                        "enum": [
+                            "send_eta_request",
+                            "send_booking_message",
+                            "reevaluate_disruption",
+                            "remind_operator",
+                            "cancel_booking",
+                            "reschedule_booking",
+                        ],
+                        "description": "Type of durable operator action to schedule.",
+                    },
+                    "due_at": {
+                        "type": "string",
+                        "description": "ISO-8601 datetime when the action becomes due.",
+                    },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Unique idempotency key (1-128 chars).",
+                    },
+                    "provider_id": {
+                        "type": "integer",
+                        "description": "Optional provider ID.",
+                    },
+                    "booking_id": {
+                        "type": "integer",
+                        "description": "Optional booking ID.",
+                    },
+                    "disruption_case_id": {
+                        "type": "integer",
+                        "description": "Optional disruption case ID.",
+                    },
+                    "expires_at": {
+                        "type": "string",
+                        "description": "Optional ISO-8601 expiration datetime.",
+                    },
+                    "preconditions": {
+                        "type": "object",
+                        "description": "Optional ScheduledActionPreconditions object.",
+                    },
+                    "payload": {
+                        "type": "object",
+                        "description": "Optional payload object for the scheduled action.",
+                    },
+                    "expected_booking_version": {
+                        "type": "integer",
+                        "description": "Optional optimistic lock version for the target booking.",
+                    },
+                },
+                "required": ["action_type", "due_at", "idempotency_key"],
+                "additionalProperties": False,
+            },
+            "strict": False,
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_lifecycle_correction",
+            "description": "Record a chronological, idempotent lifecycle timestamp correction on a booking (owner/admin/manager RBAC required).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "booking_id": {
+                        "type": "integer",
+                        "description": "Target booking ID within the active tenant.",
+                    },
+                    "field_name": {
+                        "type": "string",
+                        "enum": [
+                            "actual_arrival_time",
+                            "actual_start_time",
+                            "actual_end_time",
+                        ],
+                        "description": "Lifecycle timestamp field to correct.",
+                    },
+                    "corrected_value": {
+                        "type": "string",
+                        "description": "Corrected ISO-8601 datetime.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Operator reason for the correction (1-1000 chars).",
+                    },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Unique idempotency key (1-128 chars).",
+                    },
+                    "effective_at": {
+                        "type": "string",
+                        "description": "Optional ISO-8601 effective_at datetime.",
+                    },
+                    "expected_version": {
+                        "type": "integer",
+                        "description": "Optional optimistic lock version for the target booking.",
+                    },
+                },
+                "required": [
+                    "booking_id",
+                    "field_name",
+                    "corrected_value",
+                    "reason",
+                    "idempotency_key",
+                ],
+                "additionalProperties": False,
+            },
+            "strict": False,
+        },
+    },
+)
+
 from .onboarding.tools import ONBOARDING_AGENT_TOOLS, ONBOARDING_TOOL_NAMES
 
 ALL_BUSINESS_ASSISTANT_TOOLS: tuple[dict[str, Any], ...] = (
@@ -766,6 +972,7 @@ ALL_BUSINESS_ASSISTANT_TOOLS: tuple[dict[str, Any], ...] = (
     *WEBSITE_BUILDER_TOOLS,
     *DIAGNOSTIC_TOOLS,
     *ONBOARDING_AGENT_TOOLS,
+    *BOOKING_OPERATIONS_TOOLS,
 )
 
 # Canonical deduplicated tool set for voice conversations (~16 tools).
@@ -813,6 +1020,7 @@ ALL_TOOL_PACKS: tuple[str, ...] = (
     "website_builder",
     "diagnostic",
     "onboarding",
+    "booking_operations",
 )
 
 
@@ -918,7 +1126,63 @@ class BusinessAssistantToolRegistry:
             active.extend(DIAGNOSTIC_TOOLS)
         if "onboarding" in self._packs:
             active.extend(ONBOARDING_AGENT_TOOLS)
+        if "booking_operations" in self._packs:
+            active.extend(BOOKING_OPERATIONS_TOOLS)
         return tuple(active)
+
+    @staticmethod
+    def _is_strict_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @staticmethod
+    def _parse_iso_date(value: Any, field_name: str) -> date:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be a YYYY-MM-DD string.")
+        return date.fromisoformat(value.strip())
+
+    @staticmethod
+    def _parse_iso_datetime(value: Any, field_name: str) -> datetime:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be an ISO-8601 datetime string.")
+        return datetime.fromisoformat(value.strip())
+
+    def _resolve_authorized_operator(self) -> tuple[Optional[Any], Optional[dict[str, Any]]]:
+        """Resolve and RBAC-verify the calling operator (owner/admin/manager in active tenant)."""
+        from ...models.user import User
+
+        db = self._adapters._db
+        tenant_id = self._adapters._tenant_id
+        user_id = self._adapters._user_id
+        if user_id is None:
+            return None, {
+                "status": "rejected",
+                "reason": "Authenticated operator user is required for this action.",
+            }
+
+        query = db.query(User).filter(User.id == user_id, User.is_active.is_(True))
+        if hasattr(User, "deleted_at"):
+            query = query.filter(User.deleted_at.is_(None))
+        user = query.first()
+        if user is None:
+            return None, {
+                "status": "rejected",
+                "reason": "Authenticated operator user not found or inactive.",
+            }
+
+        if not getattr(user, "is_platform_owner", False) and getattr(user, "tenant_id", None) != tenant_id:
+            return None, {
+                "status": "rejected",
+                "reason": "Operator does not belong to the active tenant.",
+            }
+
+        role = (getattr(user, "role", None) or "").lower()
+        if role not in {"owner", "admin", "manager"}:
+            return None, {
+                "status": "rejected",
+                "reason": "Operator role must be owner, admin, or manager.",
+            }
+
+        return user, None
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Validate tool membership, arguments, and dispatch to server-authorised adapters."""
@@ -1685,6 +1949,428 @@ class BusinessAssistantToolRegistry:
                 }
             except Exception as exc:
                 return {"status": "rejected", "reason": str(exc)}
+
+        if name == "get_today_operations_snapshot":
+            from ...models.provider import Provider
+            from ...models.tenant import Tenant
+            from ..booking.operations_policy_service import get_effective_policy
+            from ..booking.schedule_projection_service import project_provider_schedule
+            from ..scheduling_utils import resolve_tenant_timezone
+
+            db = self._adapters._db
+            tenant_id = self._adapters._tenant_id
+
+            provider_id = arguments.get("provider_id")
+            if provider_id is not None and (not self._is_strict_int(provider_id) or provider_id < 1):
+                return {"status": "rejected", "reason": "provider_id must be a positive integer."}
+
+            target_local_date_raw = arguments.get("target_local_date")
+            if target_local_date_raw is not None:
+                try:
+                    resolved_date = self._parse_iso_date(target_local_date_raw, "target_local_date")
+                except ValueError as exc:
+                    return {"status": "rejected", "reason": str(exc)}
+            else:
+                tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+                tz = resolve_tenant_timezone(tenant)
+                resolved_date = datetime.now(tz).date()
+
+            if provider_id is not None:
+                provider = (
+                    db.query(Provider)
+                    .filter(
+                        Provider.id == provider_id,
+                        Provider.tenant_id == tenant_id,
+                        Provider.deleted_at.is_(None),
+                    )
+                    .first()
+                )
+                if provider is None:
+                    return {"status": "rejected", "reason": "Provider not found for active tenant."}
+                providers = [provider]
+            else:
+                providers = (
+                    db.query(Provider)
+                    .filter(
+                        Provider.tenant_id == tenant_id,
+                        Provider.deleted_at.is_(None),
+                        Provider.active.is_(True),
+                    )
+                    .order_by(Provider.id.asc())
+                    .limit(20)
+                    .all()
+                )
+
+            provider_snapshots: list[dict[str, Any]] = []
+            for prov in providers:
+                policy = get_effective_policy(db, tenant_id=tenant_id, provider_id=prov.id)
+                projection = project_provider_schedule(
+                    db,
+                    provider_id=prov.id,
+                    target_date=resolved_date,
+                )
+                provider_snapshots.append(
+                    {
+                        "provider_id": prov.id,
+                        "provider_name": prov.name,
+                        "policy": {
+                            "autonomy_level": policy.autonomy_level,
+                            "policy_version": policy.policy_version,
+                            "delay_intervention_threshold_minutes": policy.delay_intervention_threshold_minutes,
+                        },
+                        "is_working_day": projection.is_working_day,
+                        "shift_start": projection.shift_start.isoformat() if projection.shift_start else None,
+                        "shift_end": projection.shift_end.isoformat() if projection.shift_end else None,
+                        "total_predicted_wait_minutes": projection.total_predicted_wait_minutes,
+                        "forecast_overlaps": projection.forecast_overlaps,
+                        "appointments": [
+                            {
+                                "booking_id": appt.booking_id,
+                                "client_start": appt.client_start.isoformat(),
+                                "client_end": appt.client_end.isoformat(),
+                                "service_mode": appt.service_mode,
+                                "forecast_arrival": appt.forecast_arrival.isoformat(),
+                                "forecast_start": appt.forecast_start.isoformat(),
+                                "forecast_end": appt.forecast_end.isoformat(),
+                                "predicted_wait_minutes": appt.predicted_wait_minutes,
+                                "overlaps_previous": appt.overlaps_previous,
+                                "overlaps_shift": appt.overlaps_shift,
+                            }
+                            for appt in projection.appointments
+                        ],
+                    }
+                )
+
+            return {
+                "status": "ok",
+                "target_local_date": resolved_date.isoformat(),
+                "providers": provider_snapshots,
+            }
+
+        if name == "list_active_disruptions":
+            from ...models.disruption import DisruptionCase
+
+            db = self._adapters._db
+            tenant_id = self._adapters._tenant_id
+
+            state = arguments.get("state")
+            if state is not None and not isinstance(state, str):
+                return {"status": "rejected", "reason": "state must be a string."}
+
+            provider_id = arguments.get("provider_id")
+            if provider_id is not None and (not self._is_strict_int(provider_id) or provider_id < 1):
+                return {"status": "rejected", "reason": "provider_id must be a positive integer."}
+
+            target_local_date_raw = arguments.get("target_local_date")
+            parsed_date: Optional[date] = None
+            if target_local_date_raw is not None:
+                try:
+                    parsed_date = self._parse_iso_date(target_local_date_raw, "target_local_date")
+                except ValueError as exc:
+                    return {"status": "rejected", "reason": str(exc)}
+
+            limit = arguments.get("limit", 20)
+            if not self._is_strict_int(limit) or limit < 1 or limit > 50:
+                return {"status": "rejected", "reason": "limit must be an integer between 1 and 50."}
+
+            query = db.query(DisruptionCase).filter(DisruptionCase.tenant_id == tenant_id)
+            if state is not None:
+                query = query.filter(DisruptionCase.state == state.strip())
+            else:
+                query = query.filter(DisruptionCase.state.notin_(("closed", "resolved")))
+            if provider_id is not None:
+                query = query.filter(DisruptionCase.provider_id == provider_id)
+            if parsed_date is not None:
+                query = query.filter(DisruptionCase.target_local_date == parsed_date)
+
+            total = query.count()
+            cases = (
+                query.order_by(DisruptionCase.updated_at.desc(), DisruptionCase.id.desc())
+                .limit(limit)
+                .all()
+            )
+            return {
+                "status": "ok",
+                "total": total,
+                "disruptions": [
+                    {
+                        "id": case.id,
+                        "provider_id": case.provider_id,
+                        "target_local_date": case.target_local_date.isoformat(),
+                        "state": case.state,
+                        "trigger_source": case.trigger_source,
+                        "policy_version": case.policy_version,
+                        "escalation_reason": case.escalation_reason,
+                        "paused_at": case.paused_at.isoformat() if case.paused_at else None,
+                        "created_at": case.created_at.isoformat() if case.created_at else None,
+                        "updated_at": case.updated_at.isoformat() if case.updated_at else None,
+                    }
+                    for case in cases
+                ],
+            }
+
+        if name == "preview_disruption_impact":
+            from ..booking.disruption_engine import DisruptionError, preview_disruption_impact
+
+            db = self._adapters._db
+            tenant_id = self._adapters._tenant_id
+
+            provider_id = arguments.get("provider_id")
+            if not self._is_strict_int(provider_id) or provider_id < 1:
+                return {"status": "rejected", "reason": "provider_id must be a positive integer."}
+
+            try:
+                parsed_date = self._parse_iso_date(arguments.get("target_local_date"), "target_local_date")
+            except ValueError as exc:
+                return {"status": "rejected", "reason": str(exc)}
+
+            trigger_booking_id = arguments.get("trigger_booking_id")
+            if trigger_booking_id is not None and (
+                not self._is_strict_int(trigger_booking_id) or trigger_booking_id < 1
+            ):
+                return {"status": "rejected", "reason": "trigger_booking_id must be a positive integer."}
+
+            simulated_delay_minutes = arguments.get("simulated_delay_minutes")
+            if simulated_delay_minutes is not None and (
+                not self._is_strict_int(simulated_delay_minutes)
+                or simulated_delay_minutes < 0
+                or simulated_delay_minutes > 240
+            ):
+                return {
+                    "status": "rejected",
+                    "reason": "simulated_delay_minutes must be an integer between 0 and 240.",
+                }
+
+            try:
+                result = preview_disruption_impact(
+                    db,
+                    tenant_id=tenant_id,
+                    provider_id=provider_id,
+                    target_local_date=parsed_date,
+                    trigger_booking_id=trigger_booking_id,
+                    simulated_delay_minutes=simulated_delay_minutes,
+                )
+            except DisruptionError as exc:
+                return {"status": "rejected", "reason": str(exc)}
+
+            return {
+                "status": "ok",
+                "preview": {
+                    "provider_id": result["provider_id"],
+                    "target_local_date": result["target_local_date"].isoformat(),
+                    "policy_version": result["policy_version"],
+                    "autonomy_level": result["autonomy_level"],
+                    "is_working_day": result["is_working_day"],
+                    "shift_start": result["shift_start"].isoformat() if result["shift_start"] else None,
+                    "shift_end": result["shift_end"].isoformat() if result["shift_end"] else None,
+                    "total_predicted_wait_minutes": result["total_predicted_wait_minutes"],
+                    "disrupted_booking_ids": list(result["disrupted_booking_ids"]),
+                    "appointments": [
+                        {
+                            "booking_id": appt.booking_id,
+                            "client_start": appt.client_start.isoformat(),
+                            "client_end": appt.client_end.isoformat(),
+                            "service_mode": appt.service_mode,
+                            "ignore_buffers": appt.ignore_buffers,
+                            "pre_buffer_minutes": appt.pre_buffer_minutes,
+                            "post_buffer_minutes": appt.post_buffer_minutes,
+                            "inbound_travel_minutes": appt.inbound_travel_minutes,
+                            "onward_travel_minutes": appt.onward_travel_minutes,
+                            "forecast_arrival": appt.forecast_arrival.isoformat(),
+                            "forecast_start": appt.forecast_start.isoformat(),
+                            "forecast_end": appt.forecast_end.isoformat(),
+                            "predicted_wait_minutes": appt.predicted_wait_minutes,
+                            "overlaps_previous": appt.overlaps_previous,
+                            "overlaps_shift": appt.overlaps_shift,
+                        }
+                        for appt in result["appointments"]
+                    ],
+                    "candidate_plans": [
+                        {
+                            "plan_key": plan.plan_key,
+                            "feasible": plan.feasible,
+                            "hard_constraint_violations": list(plan.hard_constraint_violations),
+                            "score_tuple": list(plan.score_tuple),
+                            "rationale": plan.rationale,
+                            "steps": list(plan.steps),
+                        }
+                        for plan in result["candidate_plans"]
+                    ],
+                },
+            }
+
+        if name == "schedule_operator_action":
+            from ...schemas.booking_operations import ScheduledActionPreconditions
+            from ..booking.disruption_engine import DisruptionError
+            from ..booking.scheduled_action_service import create_scheduled_action
+
+            user, rejection = self._resolve_authorized_operator()
+            if rejection is not None:
+                return rejection
+
+            action_type = arguments.get("action_type")
+            if not isinstance(action_type, str) or not action_type.strip():
+                return {"status": "rejected", "reason": "action_type must be a non-empty string."}
+
+            idempotency_key = arguments.get("idempotency_key")
+            if not isinstance(idempotency_key, str) or not (1 <= len(idempotency_key.strip()) <= 128):
+                return {"status": "rejected", "reason": "idempotency_key must be 1-128 characters."}
+
+            for int_field in (
+                "provider_id",
+                "booking_id",
+                "disruption_case_id",
+                "expected_booking_version",
+            ):
+                val = arguments.get(int_field)
+                if val is not None and (not self._is_strict_int(val) or val < 1):
+                    return {"status": "rejected", "reason": f"{int_field} must be a positive integer."}
+
+            try:
+                due_at = self._parse_iso_datetime(arguments.get("due_at"), "due_at")
+                expires_at_raw = arguments.get("expires_at")
+                expires_at = (
+                    self._parse_iso_datetime(expires_at_raw, "expires_at")
+                    if expires_at_raw is not None
+                    else None
+                )
+            except ValueError as exc:
+                return {"status": "rejected", "reason": str(exc)}
+
+            preconditions_raw = arguments.get("preconditions")
+            if preconditions_raw is not None and not isinstance(preconditions_raw, dict):
+                return {"status": "rejected", "reason": "preconditions must be an object."}
+            payload_raw = arguments.get("payload")
+            if payload_raw is not None and not isinstance(payload_raw, dict):
+                return {"status": "rejected", "reason": "payload must be an object."}
+
+            db = self._adapters._db
+            tenant_id = self._adapters._tenant_id
+            try:
+                validated_preconditions = ScheduledActionPreconditions(
+                    **(preconditions_raw or {})
+                ).model_dump()
+                action = create_scheduled_action(
+                    db,
+                    tenant_id=tenant_id,
+                    action_type=action_type.strip(),
+                    due_at=due_at,
+                    idempotency_key=idempotency_key.strip(),
+                    provider_id=arguments.get("provider_id"),
+                    booking_id=arguments.get("booking_id"),
+                    disruption_case_id=arguments.get("disruption_case_id"),
+                    expires_at=expires_at,
+                    preconditions=validated_preconditions,
+                    payload=payload_raw or {},
+                    expected_booking_version=arguments.get("expected_booking_version"),
+                    created_by_user_id=user.id,
+                    actor_role=(getattr(user, "role", None) or "").lower(),
+                )
+                db.commit()
+                db.refresh(action)
+            except (DisruptionError, ValidationError, ValueError) as exc:
+                db.rollback()
+                return {"status": "rejected", "reason": str(exc)}
+
+            return {
+                "status": "ok",
+                "scheduled_action": {
+                    "id": action.id,
+                    "tenant_id": action.tenant_id,
+                    "provider_id": action.provider_id,
+                    "booking_id": action.booking_id,
+                    "disruption_case_id": action.disruption_case_id,
+                    "action_type": action.action_type,
+                    "status": action.status,
+                    "due_at": action.due_at.isoformat() if action.due_at else None,
+                    "expires_at": action.expires_at.isoformat() if action.expires_at else None,
+                    "idempotency_key": action.idempotency_key,
+                    "created_by_user_id": action.created_by_user_id,
+                },
+            }
+
+        if name == "record_lifecycle_correction":
+            from ..booking.disruption_engine import DisruptionError
+            from ..booking.lifecycle_correction_service import record_lifecycle_correction
+
+            user, rejection = self._resolve_authorized_operator()
+            if rejection is not None:
+                return rejection
+
+            booking_id = arguments.get("booking_id")
+            if not self._is_strict_int(booking_id) or booking_id < 1:
+                return {"status": "rejected", "reason": "booking_id must be a positive integer."}
+
+            field_name = arguments.get("field_name")
+            if not isinstance(field_name, str) or not field_name.strip():
+                return {"status": "rejected", "reason": "field_name must be a non-empty string."}
+
+            reason = arguments.get("reason")
+            if not isinstance(reason, str) or not (1 <= len(reason.strip()) <= 1000):
+                return {"status": "rejected", "reason": "reason must be 1-1000 characters."}
+
+            idempotency_key = arguments.get("idempotency_key")
+            if not isinstance(idempotency_key, str) or not (1 <= len(idempotency_key.strip()) <= 128):
+                return {"status": "rejected", "reason": "idempotency_key must be 1-128 characters."}
+
+            expected_version = arguments.get("expected_version")
+            if expected_version is not None and (
+                not self._is_strict_int(expected_version) or expected_version < 1
+            ):
+                return {"status": "rejected", "reason": "expected_version must be a positive integer."}
+
+            try:
+                corrected_value = self._parse_iso_datetime(
+                    arguments.get("corrected_value"), "corrected_value"
+                )
+                effective_at_raw = arguments.get("effective_at")
+                effective_at = (
+                    self._parse_iso_datetime(effective_at_raw, "effective_at")
+                    if effective_at_raw is not None
+                    else None
+                )
+            except ValueError as exc:
+                return {"status": "rejected", "reason": str(exc)}
+
+            db = self._adapters._db
+            tenant_id = self._adapters._tenant_id
+            try:
+                correction = record_lifecycle_correction(
+                    db,
+                    tenant_id=tenant_id,
+                    booking_id=booking_id,
+                    field_name=field_name.strip(),  # type: ignore[arg-type]
+                    corrected_value=corrected_value,
+                    reason=reason.strip(),
+                    idempotency_key=idempotency_key.strip(),
+                    effective_at=effective_at,
+                    actor_user_id=user.id,
+                    expected_version=expected_version,
+                )
+                db.commit()
+                db.refresh(correction)
+            except (DisruptionError, ValidationError, ValueError) as exc:
+                db.rollback()
+                return {"status": "rejected", "reason": str(exc)}
+
+            return {
+                "status": "ok",
+                "lifecycle_correction": {
+                    "id": correction.id,
+                    "tenant_id": correction.tenant_id,
+                    "booking_id": correction.booking_id,
+                    "field_name": correction.field_name,
+                    "previous_value": (
+                        correction.previous_value.isoformat() if correction.previous_value else None
+                    ),
+                    "corrected_value": correction.corrected_value.isoformat(),
+                    "effective_at": correction.effective_at.isoformat(),
+                    "recorded_at": correction.recorded_at.isoformat(),
+                    "actor_user_id": correction.actor_user_id,
+                    "reason": correction.reason,
+                    "idempotency_key": correction.idempotency_key,
+                },
+            }
 
         if name in ONBOARDING_TOOL_NAMES:
             try:

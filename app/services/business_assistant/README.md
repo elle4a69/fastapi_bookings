@@ -89,6 +89,7 @@ The assistant accesses modular server-authorised tool packs defined in `tool_reg
 6. **Website Builder Pack**: `inspect_website_state`, `propose_website_edit`, `preview_website_edit`, `request_website_publication`, `rollback_website_version`.
 7. **Diagnostic Pack**: `diagnostic_report` (evaluates 8-step live runbook, returning structured 5-part verdicts).
 8. **Onboarding Pack**: `stage_fields`, `validate_form`, `request_save_authorization`, `commit_save`, `ask_clarification`, `pause_takeover`, `get_onboarding_status`.
+9. **Booking Operations Pack (`booking_operations`, Phase 7)**: `get_today_operations_snapshot` (read-only), `list_active_disruptions` (read-only), `preview_disruption_impact` (read-only), `schedule_operator_action` (owner/admin/manager RBAC-gated write), `record_lifecycle_correction` (owner/admin/manager RBAC-gated write). Text-chat sessions enable `ALL_TOOL_PACKS` including `booking_operations`, while `VOICE_BUSINESS_ASSISTANT_TOOLS` remains strictly at 16 canonical voice tools.
 
 ### 4.2 Canonical 16-Tool Voice Schema (`VOICE_BUSINESS_ASSISTANT_TOOLS`)
 To eliminate model confusion, hallucinated navigations, and token bloat during real-time voice sessions (across OpenAI Realtime, GPT-Live delegation, and xAI Grok Voice), the assistant maintains a canonical deduplicated 16-tool voice schema:

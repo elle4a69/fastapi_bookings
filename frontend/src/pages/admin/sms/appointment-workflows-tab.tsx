@@ -136,6 +136,70 @@ interface WorkflowOperationalSettings {
   appointment_no_show_threshold_minutes: number;
 }
 
+interface DisruptionParticipantItem {
+  id: number;
+  case_id: number;
+  booking_id: number;
+  booking_version_snapshot: number;
+  role: string;
+  original_start_time: string;
+  original_end_time: string;
+  projected_start_time: string;
+  projected_end_time: string;
+  predicted_wait_minutes: number;
+  proposed_start_time: string | null;
+  proposed_end_time: string | null;
+  consent_status: string;
+}
+
+interface DisruptionPlanItem {
+  id: number;
+  case_id: number;
+  plan_version: number;
+  feasible: boolean;
+  hard_constraint_violations_json: string[];
+  score_tuple_json: number[];
+  rationale: string;
+  steps_json: Array<Record<string, unknown>>;
+  status: string;
+  created_at: string;
+}
+
+interface DisruptionCaseSummaryItem {
+  id: number;
+  tenant_id: number;
+  provider_id: number;
+  target_local_date: string;
+  state: string;
+  trigger_source: string;
+  policy_version: number;
+  escalation_reason: string | null;
+  paused_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DisruptionCaseDetailItem extends DisruptionCaseSummaryItem {
+  participants: DisruptionParticipantItem[];
+  plans: DisruptionPlanItem[];
+}
+
+interface ScheduledActionItem {
+  id: number;
+  tenant_id: number;
+  provider_id: number | null;
+  booking_id: number | null;
+  disruption_case_id: number | null;
+  action_type: string;
+  due_at: string;
+  expires_at: string | null;
+  status: string;
+  skip_or_error_reason: string | null;
+  created_at: string;
+}
+
+type DisruptionOperatorAction = "approve" | "pause" | "resume" | "escalate" | "close" | "replan";
+
 type CaseActionType =
   | "approve_reschedule"
   | "accept_slot"
@@ -267,6 +331,16 @@ export function AppointmentWorkflowsTab() {
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
 
+  // Disruptions & Scheduled Actions state (Phase 7)
+  const [disruptions, setDisruptions] = useState<DisruptionCaseSummaryItem[]>([]);
+  const [selectedDisruptionId, setSelectedDisruptionId] = useState<number | null>(null);
+  const [disruptionDetail, setDisruptionDetail] = useState<DisruptionCaseDetailItem | null>(null);
+  const [disruptionDetailLoading, setDisruptionDetailLoading] = useState(false);
+  const [disruptionActionBusy, setDisruptionActionBusy] = useState<string | null>(null);
+  const [scheduledActions, setScheduledActions] = useState<ScheduledActionItem[]>([]);
+  const [cancellingActionId, setCancellingActionId] = useState<number | null>(null);
+  const [opsSectionExpanded, setOpsSectionExpanded] = useState(false);
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const prevMessageCountRef = useRef(0);
 
@@ -292,6 +366,24 @@ export function AppointmentWorkflowsTab() {
         typeof threadData?.unacked_alert_count === "number" ? threadData.unacked_alert_count : 0,
       );
       setError(null);
+
+      // Load Disruptions & Scheduled Actions (Phase 7)
+      try {
+        const [disruptionResp, scheduledResp] = await Promise.all([
+          apiClient.get<{ items: DisruptionCaseSummaryItem[]; total: number }>(
+            "/api/admin/booking-operations/disruptions",
+          ),
+          apiClient.get<{ items: ScheduledActionItem[]; total: number }>(
+            "/api/admin/booking-operations/scheduled-actions?limit=50",
+          ),
+        ]);
+        setDisruptions(Array.isArray(disruptionResp?.items) ? disruptionResp.items : []);
+        setScheduledActions(Array.isArray(scheduledResp?.items) ? scheduledResp.items : []);
+      } catch (opsErr) {
+        if (!(opsErr instanceof ApiError && opsErr.status === 403)) {
+          setError(extractErrorMessage(opsErr, "Failed to load disruptions and scheduled actions."));
+        }
+      }
 
       // Fetch operational settings for status pill & policy thresholds (admin-scoped)
       if (isInitial) {
@@ -517,6 +609,71 @@ export function AppointmentWorkflowsTab() {
       setAuditError(extractErrorMessage(err, "Failed to load audit trail."));
     } finally {
       setAuditLoading(false);
+    }
+  };
+
+  const handleSelectDisruptionCase = async (caseId: number) => {
+    if (selectedDisruptionId === caseId) {
+      setSelectedDisruptionId(null);
+      setDisruptionDetail(null);
+      return;
+    }
+    setSelectedDisruptionId(caseId);
+    setDisruptionDetailLoading(true);
+    try {
+      const detail = await apiClient.get<DisruptionCaseDetailItem>(
+        `/api/admin/booking-operations/disruptions/${caseId}`,
+      );
+      setDisruptionDetail(detail);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Failed to load disruption case detail."));
+      setSelectedDisruptionId(null);
+      setDisruptionDetail(null);
+    } finally {
+      setDisruptionDetailLoading(false);
+    }
+  };
+
+  const handleDisruptionAction = async (
+    caseId: number,
+    action: DisruptionOperatorAction,
+    options?: { expectedPlanVersion?: number; planId?: number },
+  ) => {
+    const busyKey = `${caseId}:${action}:${options?.planId ?? ""}`;
+    setDisruptionActionBusy(busyKey);
+    try {
+      const updated = await apiClient.post<DisruptionCaseDetailItem>(
+        `/api/admin/booking-operations/disruptions/${caseId}/actions`,
+        {
+          action,
+          ...(options?.expectedPlanVersion !== undefined
+            ? { expected_plan_version: options.expectedPlanVersion }
+            : {}),
+          ...(options?.planId !== undefined ? { plan_id: options.planId } : {}),
+        },
+      );
+      setDisruptionDetail(updated);
+      toast.success(`Disruption #${caseId} action '${action}' completed.`);
+      await loadWorkspace(false);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, `Failed to execute '${action}' on disruption #${caseId}.`));
+    } finally {
+      setDisruptionActionBusy(null);
+    }
+  };
+
+  const handleCancelScheduledAction = async (actionId: number) => {
+    setCancellingActionId(actionId);
+    try {
+      await apiClient.delete<ScheduledActionItem>(
+        `/api/admin/booking-operations/scheduled-actions/${actionId}`,
+      );
+      toast.success(`Scheduled action #${actionId} cancelled.`);
+      await loadWorkspace(false);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, `Failed to cancel scheduled action #${actionId}.`));
+    } finally {
+      setCancellingActionId(null);
     }
   };
 
@@ -959,6 +1116,230 @@ export function AppointmentWorkflowsTab() {
           )}
         </section>
       )}
+
+      {/* Disruptions & Scheduled Actions Panel (Phase 7) */}
+      <section
+        aria-label="Disruptions and scheduled actions"
+        data-testid="disruptions-scheduled-actions-panel"
+        className="border-b border-border bg-muted/15 px-4 py-2.5 shrink-0"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setOpsSectionExpanded((prev) => !prev)}
+            className="flex items-center gap-2 text-left cursor-pointer"
+          >
+            <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+            <h3 className="text-[11px] font-extrabold uppercase tracking-wider text-foreground">
+              Disruptions &amp; Scheduled Actions
+            </h3>
+            <span className="rounded-full border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+              {disruptions.length} disruption{disruptions.length === 1 ? "" : "s"} ·{" "}
+              {scheduledActions.filter((a) => a.status === "pending").length} pending action
+              {scheduledActions.filter((a) => a.status === "pending").length === 1 ? "" : "s"}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setOpsSectionExpanded((prev) => !prev)}
+            className="rounded-md border border-border bg-background px-2.5 py-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+          >
+            {opsSectionExpanded ? "Collapse" : "Expand"}
+          </button>
+        </div>
+
+        {opsSectionExpanded && (
+          <div className="mt-3 grid grid-cols-1 lg:grid-cols-2 gap-4 max-h-96 overflow-y-auto pr-1">
+            {/* Disruption Cases */}
+            <div className="space-y-2">
+              <h4 className="text-[11px] font-bold text-foreground">
+                Disruption Cases ({disruptions.length})
+              </h4>
+              {disruptions.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-border bg-background/60 px-3 py-2 text-xs text-muted-foreground">
+                  No disruption cases recorded.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {disruptions.map((dCase) => {
+                    const isSelected = selectedDisruptionId === dCase.id;
+                    return (
+                      <div
+                        key={dCase.id}
+                        data-testid={`disruption-case-${dCase.id}`}
+                        className="rounded-lg border border-border bg-background p-2.5 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleSelectDisruptionCase(dCase.id)}
+                            className="font-semibold text-foreground hover:underline cursor-pointer"
+                          >
+                            Case #{dCase.id} · Provider #{dCase.provider_id} · {dCase.target_local_date}
+                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">
+                              {dCase.state}
+                            </span>
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              v{dCase.policy_version}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          Trigger: {dCase.trigger_source}
+                          {dCase.escalation_reason ? ` · ${dCase.escalation_reason}` : ""}
+                        </p>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {(dCase.state === "paused"
+                            ? (["resume", "replan", "escalate", "close"] as const)
+                            : (["pause", "replan", "escalate", "close"] as const)
+                          ).map((act) => (
+                            <button
+                              key={act}
+                              type="button"
+                              disabled={Boolean(disruptionActionBusy)}
+                              onClick={() => void handleDisruptionAction(dCase.id, act)}
+                              className="rounded border border-border bg-muted px-2 py-0.5 text-[10px] font-semibold capitalize hover:bg-accent disabled:opacity-50 cursor-pointer"
+                            >
+                              {disruptionActionBusy === `${dCase.id}:${act}:` ? "..." : act}
+                            </button>
+                          ))}
+                        </div>
+
+                        {isSelected && (
+                          <div className="mt-2 border-t border-border/70 pt-2 space-y-2">
+                            {disruptionDetailLoading || !disruptionDetail ? (
+                              <p className="text-[11px] text-muted-foreground">
+                                Loading participants &amp; ranked plans...
+                              </p>
+                            ) : (
+                              <>
+                                <div className="space-y-1">
+                                  <p className="text-[10px] font-bold uppercase text-muted-foreground">
+                                    Participants ({disruptionDetail.participants.length})
+                                  </p>
+                                  {disruptionDetail.participants.map((p) => (
+                                    <div
+                                      key={p.id}
+                                      className="rounded border border-border/60 bg-muted/20 px-2 py-1 text-[10px] flex flex-wrap justify-between gap-1"
+                                    >
+                                      <span>
+                                        Booking #{p.booking_id} ({p.role}) · wait {p.predicted_wait_minutes}m
+                                      </span>
+                                      <span className="font-mono text-muted-foreground">
+                                        {formatDateTime(p.original_start_time)} →{" "}
+                                        {formatDateTime(p.proposed_start_time ?? p.projected_start_time)} ·{" "}
+                                        {p.consent_status}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                <div className="space-y-1">
+                                  <p className="text-[10px] font-bold uppercase text-muted-foreground">
+                                    Candidate Plans ({disruptionDetail.plans.length})
+                                  </p>
+                                  {disruptionDetail.plans.map((plan) => (
+                                    <div
+                                      key={plan.id}
+                                      className="rounded border border-border/60 bg-muted/20 px-2 py-1.5 text-[10px] space-y-1"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-semibold">
+                                          Plan v{plan.plan_version} · {plan.status} ·{" "}
+                                          {plan.feasible ? "feasible" : "infeasible"}
+                                        </span>
+                                        {plan.feasible && (
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(disruptionActionBusy)}
+                                            onClick={() =>
+                                              void handleDisruptionAction(dCase.id, "approve", {
+                                                expectedPlanVersion: plan.plan_version,
+                                                planId: plan.id,
+                                              })
+                                            }
+                                            className="rounded bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
+                                          >
+                                            Approve Plan
+                                          </button>
+                                        )}
+                                      </div>
+                                      {plan.rationale && (
+                                        <p className="text-muted-foreground">{plan.rationale}</p>
+                                      )}
+                                      {plan.hard_constraint_violations_json.length > 0 && (
+                                        <p className="text-rose-600 dark:text-rose-300 font-mono">
+                                          Violations: {plan.hard_constraint_violations_json.join(", ")}
+                                        </p>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Durable Scheduled Actions */}
+            <div className="space-y-2">
+              <h4 className="text-[11px] font-bold text-foreground">
+                Durable Scheduled Actions ({scheduledActions.length})
+              </h4>
+              {scheduledActions.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-border bg-background/60 px-3 py-2 text-xs text-muted-foreground">
+                  No scheduled actions queued.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {scheduledActions.map((act) => (
+                    <div
+                      key={act.id}
+                      data-testid={`scheduled-action-${act.id}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-2.5 py-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-[11px] font-semibold">
+                            #{act.id} {act.action_type}
+                          </span>
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-bold uppercase">
+                            {act.status}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-muted-foreground">
+                          Due: {formatDateTime(act.due_at)}
+                          {act.booking_id ? ` · Booking #${act.booking_id}` : ""}
+                          {act.disruption_case_id ? ` · Case #${act.disruption_case_id}` : ""}
+                          {act.skip_or_error_reason ? ` · ${act.skip_or_error_reason}` : ""}
+                        </p>
+                      </div>
+                      {act.status === "pending" && (
+                        <button
+                          type="button"
+                          disabled={cancellingActionId === act.id}
+                          onClick={() => void handleCancelScheduledAction(act.id)}
+                          className="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-700 dark:text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer shrink-0"
+                        >
+                          {cancellingActionId === act.id ? "Cancelling..." : "Cancel"}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Persistent Continuous Chat Thread */}
       <div

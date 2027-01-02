@@ -110,6 +110,40 @@ interface UserPresenceDto {
   last_login_at?: string | null;
 }
 
+type BookingOperationsAutonomyLevel =
+  | "observe"
+  | "propose"
+  | "auto_notify"
+  | "auto_reschedule_with_consent";
+
+interface BookingOperationsPolicyDto {
+  tenant_id: number;
+  provider_id: number | null;
+  policy_version: number;
+  source: string;
+  autonomy_level: BookingOperationsAutonomyLevel;
+  delay_intervention_threshold_minutes: number;
+  delay_threshold_strict_gt: boolean;
+  max_auto_pushback_minutes: number;
+  max_affected_bookings: number;
+  planning_horizon_scope: "local_day";
+  require_explicit_client_consent: boolean;
+  allow_no_show_auto_cancel: boolean;
+  allow_shortened_service: boolean;
+  allow_provider_reassignment: boolean;
+  eta_cooldown_minutes: number;
+  checkin_window_before_minutes: number;
+  checkin_window_after_minutes: number;
+  no_show_threshold_minutes: number;
+  wait_initial_debounce_seconds: number;
+  wait_followup_debounce_seconds: number;
+  arrival_followup_minutes: number;
+  service_end_warning_minutes: number;
+  manual_takeover_minutes: number;
+  scheduled_action_min_seconds: number;
+  scheduled_action_max_days: number;
+}
+
 const AI_PHOTO_MAX_BYTES = 1_572_864;
 
 function AuthenticatedPhotoPreview({ url, alt }: { url: string; alt: string }) {
@@ -281,6 +315,11 @@ export function OperationalSettingsPanel() {
   // Bulk Operational Utilities
   const [bulkActionBusy, setBulkActionBusy] = useState<"drafts" | "review" | null>(null);
 
+  // Versioned Booking Operations Policy (Phase 7)
+  const [opsPolicy, setOpsPolicy] = useState<BookingOperationsPolicyDto | null>(null);
+  const [opsPolicySaving, setOpsPolicySaving] = useState(false);
+  const [opsPolicyError, setOpsPolicyError] = useState<string | null>(null);
+
   const loadPresence = useCallback(async () => {
     setPresenceLoading(true);
     try {
@@ -299,12 +338,13 @@ export function OperationalSettingsPanel() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [cfgResp, blockedResp, noteResp, photosResp, presenceResp] = await Promise.all([
+      const [cfgResp, blockedResp, noteResp, photosResp, presenceResp, opsPolicyResp] = await Promise.all([
         authenticatedAdminFetch("/api/admin/operational-settings"),
         authenticatedAdminFetch("/api/admin/operational-settings/blocked-contacts"),
         authenticatedAdminFetch("/api/admin/operational-settings/daily-agent-note").catch(() => null),
         authenticatedAdminFetch("/api/admin/operational-settings/ai-photos").catch(() => null),
         authenticatedAdminFetch("/api/admin/operational-settings/user-presence").catch(() => null),
+        authenticatedAdminFetch("/api/admin/booking-operations/policy").catch(() => null),
       ]);
 
       if (cfgResp.ok) {
@@ -349,6 +389,18 @@ export function OperationalSettingsPanel() {
       if (presenceResp && presenceResp.ok) {
         const presenceData = (await presenceResp.json()) as UserPresenceDto;
         setPresence(presenceData);
+      }
+      if (opsPolicyResp && opsPolicyResp.ok) {
+        const policyData = (await opsPolicyResp.json()) as BookingOperationsPolicyDto;
+        setOpsPolicy(policyData);
+        setOpsPolicyError(null);
+      } else if (opsPolicyResp && !opsPolicyResp.ok) {
+        const errBody = await opsPolicyResp.json().catch(() => ({}));
+        setOpsPolicyError(
+          typeof errBody?.detail === "string"
+            ? errBody.detail
+            : `Failed to load booking operations policy (HTTP ${opsPolicyResp.status}).`,
+        );
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load operational settings.");
@@ -445,6 +497,66 @@ export function OperationalSettingsPanel() {
       toast.error(err instanceof Error ? err.message : "Failed to save operational settings.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveOpsPolicy = async () => {
+    if (!opsPolicy) return;
+    setOpsPolicySaving(true);
+    setOpsPolicyError(null);
+    try {
+      // Exclude tenant_id, policy_version, and source (OperationsPolicyUpdateRequest has extra="forbid").
+      const payload = {
+        ...(opsPolicy.provider_id !== null ? { provider_id: opsPolicy.provider_id } : {}),
+        autonomy_level: opsPolicy.autonomy_level,
+        delay_intervention_threshold_minutes: opsPolicy.delay_intervention_threshold_minutes,
+        delay_threshold_strict_gt: opsPolicy.delay_threshold_strict_gt,
+        max_auto_pushback_minutes: opsPolicy.max_auto_pushback_minutes,
+        max_affected_bookings: opsPolicy.max_affected_bookings,
+        planning_horizon_scope: opsPolicy.planning_horizon_scope,
+        require_explicit_client_consent: opsPolicy.require_explicit_client_consent,
+        allow_no_show_auto_cancel: opsPolicy.allow_no_show_auto_cancel,
+        allow_shortened_service: opsPolicy.allow_shortened_service,
+        allow_provider_reassignment: opsPolicy.allow_provider_reassignment,
+        eta_cooldown_minutes: opsPolicy.eta_cooldown_minutes,
+        checkin_window_before_minutes: opsPolicy.checkin_window_before_minutes,
+        checkin_window_after_minutes: opsPolicy.checkin_window_after_minutes,
+        no_show_threshold_minutes: opsPolicy.no_show_threshold_minutes,
+        wait_initial_debounce_seconds: opsPolicy.wait_initial_debounce_seconds,
+        wait_followup_debounce_seconds: opsPolicy.wait_followup_debounce_seconds,
+        arrival_followup_minutes: opsPolicy.arrival_followup_minutes,
+        service_end_warning_minutes: opsPolicy.service_end_warning_minutes,
+        manual_takeover_minutes: opsPolicy.manual_takeover_minutes,
+        scheduled_action_min_seconds: opsPolicy.scheduled_action_min_seconds,
+        scheduled_action_max_days: opsPolicy.scheduled_action_max_days,
+      };
+
+      const resp = await authenticatedAdminFetch("/api/admin/booking-operations/policy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({}));
+        const msg =
+          typeof errBody?.detail === "string"
+            ? errBody.detail
+            : `Failed to save booking operations policy (HTTP ${resp.status}).`;
+        setOpsPolicyError(msg);
+        toast.error(msg);
+        return;
+      }
+
+      const updated = (await resp.json()) as BookingOperationsPolicyDto;
+      setOpsPolicy(updated);
+      toast.success(`Booking operations policy saved (v${updated.policy_version}).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save booking operations policy.";
+      setOpsPolicyError(msg);
+      toast.error(msg);
+    } finally {
+      setOpsPolicySaving(false);
     }
   };
 
@@ -2471,6 +2583,169 @@ export function OperationalSettingsPanel() {
                   </Button>
                 </div>
               ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+      {/* 10. Versioned Booking Operations Policy (Phase 7) */}
+      <Card data-testid="settings-booking-operations-policy-card">
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm flex items-center gap-2">
+                <CalendarClock className="h-4 w-4 text-primary" />
+                Booking Operations Policy
+                {opsPolicy && (
+                  <Badge variant="secondary" className="text-[10px] font-mono">
+                    v{opsPolicy.policy_version} · {opsPolicy.source}
+                  </Badge>
+                )}
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Versioned autonomy, disruption thresholds, negotiation bounds, and scheduled-action guardrails.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="save-booking-operations-policy-btn"
+              disabled={opsPolicySaving || !opsPolicy}
+              onClick={() => void handleSaveOpsPolicy()}
+              className="gap-1.5"
+            >
+              {opsPolicySaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              <span>{opsPolicySaving ? "Saving..." : "Save Policy"}</span>
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {opsPolicyError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {opsPolicyError}
+            </div>
+          )}
+          {!opsPolicy ? (
+            <p className="text-xs text-muted-foreground py-3">
+              {opsPolicyError ? "Policy unavailable." : "Loading booking operations policy..."}
+            </p>
+          ) : (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="ops-autonomy-level" className="text-xs">
+                    Autonomy Level
+                  </Label>
+                  <select
+                    id="ops-autonomy-level"
+                    value={opsPolicy.autonomy_level}
+                    onChange={(e) =>
+                      setOpsPolicy({
+                        ...opsPolicy,
+                        autonomy_level: e.target.value as BookingOperationsAutonomyLevel,
+                      })
+                    }
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="observe">observe</option>
+                    <option value="propose">propose</option>
+                    <option value="auto_notify">auto_notify</option>
+                    <option value="auto_reschedule_with_consent">auto_reschedule_with_consent</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="ops-planning-horizon" className="text-xs">
+                    Planning Horizon Scope
+                  </Label>
+                  <select
+                    id="ops-planning-horizon"
+                    value={opsPolicy.planning_horizon_scope}
+                    onChange={(e) =>
+                      setOpsPolicy({
+                        ...opsPolicy,
+                        planning_horizon_scope: e.target.value as "local_day",
+                      })
+                    }
+                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="local_day">local_day</option>
+                  </select>
+                </div>
+
+                {(
+                  [
+                    ["delay_intervention_threshold_minutes", "Delay Intervention Threshold (min)", 1, 180],
+                    ["max_auto_pushback_minutes", "Max Auto Pushback (min)", 0, 240],
+                    ["max_affected_bookings", "Max Affected Bookings", 1, 20],
+                    ["eta_cooldown_minutes", "ETA Cooldown (min)", 1, 240],
+                    ["checkin_window_before_minutes", "Check-in Window Before (min)", 0, 240],
+                    ["checkin_window_after_minutes", "Check-in Window After (min)", 0, 240],
+                    ["no_show_threshold_minutes", "No-Show Threshold (min)", 5, 240],
+                    ["wait_initial_debounce_seconds", "Wait Initial Debounce (sec)", 0, 600],
+                    ["wait_followup_debounce_seconds", "Wait Follow-up Debounce (sec)", 0, 600],
+                    ["arrival_followup_minutes", "Arrival Follow-up (min)", 0, 60],
+                    ["service_end_warning_minutes", "Service End Warning (min)", 0, 60],
+                    ["manual_takeover_minutes", "Manual Takeover (min)", 1, 480],
+                    ["scheduled_action_min_seconds", "Scheduled Action Min Lead (sec)", 5, 3600],
+                    ["scheduled_action_max_days", "Scheduled Action Max Horizon (days)", 1, 30],
+                  ] as const
+                ).map(([field, label, min, max]) => (
+                  <div key={field} className="space-y-1.5">
+                    <Label htmlFor={`ops-${field}`} className="text-xs">
+                      {label}
+                    </Label>
+                    <Input
+                      id={`ops-${field}`}
+                      type="number"
+                      min={min}
+                      max={max}
+                      value={opsPolicy[field]}
+                      onChange={(e) => {
+                        const parsed = Number.parseInt(e.target.value, 10);
+                        setOpsPolicy({
+                          ...opsPolicy,
+                          [field]: Number.isNaN(parsed) ? min : parsed,
+                        });
+                      }}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
+                {(
+                  [
+                    ["delay_threshold_strict_gt", "Delay Threshold Strict (>)" ],
+                    ["require_explicit_client_consent", "Require Explicit Client Consent"],
+                    ["allow_no_show_auto_cancel", "Allow No-Show Auto-Cancel"],
+                    ["allow_shortened_service", "Allow Shortened Service"],
+                    ["allow_provider_reassignment", "Allow Provider Reassignment"],
+                  ] as const
+                ).map(([field, label]) => (
+                  <div
+                    key={field}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-2.5"
+                  >
+                    <Label htmlFor={`ops-${field}`} className="text-xs font-medium cursor-pointer">
+                      {label}
+                    </Label>
+                    <Switch
+                      id={`ops-${field}`}
+                      checked={Boolean(opsPolicy[field])}
+                      onCheckedChange={(checked) =>
+                        setOpsPolicy({
+                          ...opsPolicy,
+                          [field]: checked,
+                        })
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </CardContent>
