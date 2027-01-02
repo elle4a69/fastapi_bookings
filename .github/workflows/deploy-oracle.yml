@@ -1,0 +1,126 @@
+name: Deploy to Oracle Cloud (OCI)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_migrations:
+        description: Run Alembic database migrations after deploy
+        type: boolean
+        required: false
+        default: true
+      rebuild_frontend:
+        description: Rebuild frontend assets on target host if npm is installed
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: deploy-oracle-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy production stack to OCI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate required deployment secrets
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${OCI_HOST:-}" ] || missing+=("OCI_HOST")
+          [ -n "${OCI_USER:-}" ] || missing+=("OCI_USER")
+          [ -n "${OCI_SSH_KEY:-}" ] || missing+=("OCI_SSH_KEY")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secrets: ${missing[*]}. Configure them under Settings -> Secrets and variables -> Actions." >&2
+            exit 1
+          fi
+
+      - name: Configure ephemeral SSH key and known_hosts
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          OCI_SSH_KNOWN_HOSTS: ${{ secrets.OCI_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/oci_deploy
+          chmod 600 ~/.ssh/oci_deploy
+
+          if [ -n "${OCI_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$OCI_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -H "$OCI_HOST" > ~/.ssh/known_hosts
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Stream repository archive to OCI host
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_DEPLOY_DIR: ${{ vars.OCI_DEPLOY_DIR }}
+        run: |
+          set -euo pipefail
+          DEPLOY_DIR="${OCI_DEPLOY_DIR:-/opt/fastapi-bookings}"
+          git archive --format=tar HEAD \
+            app alembic alembic.ini frontend requirements.txt Dockerfile docker-compose.prod.yml \
+            | ssh -i ~/.ssh/oci_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              "${OCI_USER}@${OCI_HOST}" \
+              "mkdir -p '${DEPLOY_DIR}' && tar -xf - -C '${DEPLOY_DIR}'"
+
+      - name: Build, migrate, and restart services on OCI host
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_DEPLOY_DIR: ${{ vars.OCI_DEPLOY_DIR }}
+          REBUILD_FRONTEND: ${{ inputs.rebuild_frontend }}
+          RUN_MIGRATIONS: ${{ inputs.run_migrations }}
+        run: |
+          set -euo pipefail
+          DEPLOY_DIR="${OCI_DEPLOY_DIR:-/opt/fastapi-bookings}"
+          ssh -i ~/.ssh/oci_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${OCI_USER}@${OCI_HOST}" \
+            bash -s -- "$DEPLOY_DIR" "${REBUILD_FRONTEND:-true}" "${RUN_MIGRATIONS:-true}" <<'EOF'
+          set -euo pipefail
+          DEPLOY_DIR="$1"
+          REBUILD_FRONTEND="$2"
+          RUN_MIGRATIONS="$3"
+
+          cd "$DEPLOY_DIR"
+
+          if [ "$REBUILD_FRONTEND" != "false" ] && command -v npm >/dev/null 2>&1; then
+            (cd frontend && npm ci && npm run build)
+          fi
+
+          docker compose -f docker-compose.prod.yml -f docker-compose.oci.yml up -d --build \
+            web sms-worker curator-worker arrival-stream-worker sms-usage-worker generic-outbox-worker
+
+          if [ "$RUN_MIGRATIONS" != "false" ]; then
+            docker compose -f docker-compose.prod.yml -f docker-compose.oci.yml exec -T web alembic upgrade head
+          fi
+
+          docker compose -f docker-compose.prod.yml -f docker-compose.oci.yml ps
+          EOF
+
+      - name: Remove ephemeral SSH key
+        if: always()
+        run: |
+          if [ -f ~/.ssh/oci_deploy ]; then
+            shred -u ~/.ssh/oci_deploy 2>/dev/null || rm -f ~/.ssh/oci_deploy
+          fi
