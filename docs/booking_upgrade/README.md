@@ -22,7 +22,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [README.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/README.md) | Rule 10 living-documentation entrypoint for the booking upgrade programme. |
 | [CURRENT_STATE_AND_CALL_GRAPH.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/CURRENT_STATE_AND_CALL_GRAPH.md) | Verified baseline (`main` @ `4a9682c4128f3fc559708bb02b50c957f690bdae`, Alembic `r3b4c5d6e723`), worker topology, 9 booking writers, and SMS/arrival/outbox call graphs. |
 | [RTM_AND_REMEDIATION_REGISTER.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/RTM_AND_REMEDIATION_REGISTER.md) | Traceability matrix mapping Spec Sections 2–13, `R-01`–`R-18`, and `T-01`–`T-60` to code, target phases (1–8), and verification methods. |
-| [POLICY_DECISION_LOG.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/POLICY_DECISION_LOG.md) | Register of the 10 owner policy decisions (Spec Section 18.1) currently `OPEN — AWAITING OWNER CONFIRMATION`. |
+| [POLICY_DECISION_LOG.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/POLICY_DECISION_LOG.md) | Register of the 10 owner policy decisions (Spec Section 18.1): `9 APPROVED` (`PD-01`, `PD-03`, `PD-04`–`PD-10`) and `PD-02 OPEN — AWAITING OWNER CONFIRMATION`. |
 | [PHASE1_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE1_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 1: additive Alembic migration, `BookingCommandService`, writer migration sequence, allowlist, and rollback plan. |
 | [PHASE2_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 2: Alembic `t5d6e7f8a925`, `communication_arbiter.py`, transactional confirmation SMS (`R-08`), delivery-aware alert closure (`R-12`), and outbox parity (`R-18`). |
 | [PHASE2_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE2_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 2. |
@@ -37,6 +37,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [PHASE7_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE7_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 7: Native Operator Settings (21-field policy), Disruptions & Scheduled Actions UI, and 5 Business Assistant `booking_operations` tools. |
 | [PHASE7_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE7_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 7. |
 | [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
+| [FINAL_HARD_GATE_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/FINAL_HARD_GATE_AUDIT.md) | Independent Final 13-Gate Hard-Gate Audit report (`0 FAIL`, `7 PASS`, `6 PASS WITH LIMITATIONS`), verification evidence, and follow-up items. |
 
 ## 3. Setup, Configuration & Dependencies
 
@@ -70,10 +71,10 @@ This module documents the architecture, baseline state, requirements traceabilit
 ## 6. Known Issues, Edge Cases & Outstanding Work
 
 - **9 Fragmented Booking Writers (Migrated in Phase 1B)**: All 9 booking writers (`app/services/sms/booking_facade.py`, `app/api/routers/bookings.py`, `app/api/routers/public_bookings.py`, `app/api/routers/booking_forms.py`, `app/api/routers/client_portal.py`, `app/api/routers/public_arrival.py`, `app/services/booking/appointment_workflow_service.py`, `app/services/booking/conversational_booking_service.py`, and `app/api/routers/checkout.py`) have been migrated to delegate core booking mutations to `BookingCommandService`, resolving `R-09` (no-show slot release and workflow/arrival reconciliation) and `checkout_commit` slot/outbox parity.
-- **Shared Resource Race**: `app/services/resource_service.py:allocate_resources` does not lock `Resource` rows (`FOR UPDATE`), allowing concurrent bookings across different providers to over-allocate shared rooms/equipment.
+- **Shared Resource Race (Resolved - `R-05`)**: `app/services/resource_service.py:lock_resources_for_service` locks `Resource` rows ascending (`FOR UPDATE`) inside `BookingCommandService`, verified under PostgreSQL 16 contention (`T-02`).
 - **Worker Topology Gaps (Resolved in Phase 3 - `R-14`)**: `docker-compose.prod.yml` now includes `generic-outbox-worker` (`python -m app.worker generic`), and `app/main.py` gates `start_arrival_alert_worker_loop` behind `settings.WEB_ARRIVAL_ALERT_LOOP_ENABLED` (default `False`).
-- **SQLite-Only Test Harness**: `tests/conftest.py` tests against SQLite only; PostgreSQL-specific `FOR UPDATE`, `NOWAIT`, `SKIP LOCKED`, and partial unique indexes require dedicated PostgreSQL CI/verification.
-- **Open Policy Decisions**: 10 owner decisions in `POLICY_DECISION_LOG.md` await confirmation before Phase 2+ behavioral defaults are locked.
+- **PostgreSQL Parity Suite (`R-17`, `R-18`)**: Default `tests/conftest.py` uses SQLite when `PHASE8_PG_DATABASE_URL` is unset; opt-in PostgreSQL 16 verification (`tests/test_phase8_postgres_concurrency_and_e2e.py`) exercises real `FOR UPDATE`, rollback, lease fencing, and full-day E2E against Alembic `head` (`x9b0c1d2e329`).
+- **Open Policy Decisions**: `9` of `10` owner decisions (`PD-01`, `PD-03`, `PD-04`–`PD-10`) in `POLICY_DECISION_LOG.md` are `APPROVED`; `PD-02` (mandatory vs optional `expected_version` enforcement) remains `OPEN — AWAITING OWNER CONFIRMATION`.
 
 ## 7. Verification & Testing Commands
 
@@ -97,4 +98,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 
 # Run Phase 6 lifecycle corrections & durable scheduled actions tests
 .\.venv\Scripts\python.exe -m pytest tests/test_phase6_lifecycle_and_scheduled_actions.py -v
+
+# Run Phase 8 PostgreSQL concurrency, rollback, lease-fencing & full-day E2E suite (requires PHASE8_PG_DATABASE_URL)
+$env:PHASE8_PG_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5434/fastapi_bookings_test_phase8"
+.\.venv\Scripts\python.exe -m pytest tests/test_phase8_postgres_concurrency_and_e2e.py -v
 ```
