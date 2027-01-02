@@ -52,6 +52,9 @@ from ...services.booking.booking_command_service import (
     BookingCommandService,
 )
 from ...services.booking.itinerary_service import recalculate_provider_itinerary
+from ...services.booking.negotiation_service import (
+    invalidate_pending_commitments_for_booking,
+)
 from ...services.outbox_service import create_outbox_event
 from ...services.sms.arrival_event_broker import arrival_event_broker
 from ...services.sms.arrival_service import (
@@ -247,7 +250,7 @@ async def public_mark_arrived(
 
     token = _extract_arrival_token(x_arrival_token=x_arrival_token, payload=payload)
     try:
-        mutation = mark_customer_arrived(db, token)
+        mutation = mark_customer_arrived(db, token, lock_for_update=True)
     except (ArrivalNotFoundError, ArrivalExpiredError):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -263,6 +266,15 @@ async def public_mark_arrived(
             status_code=status.HTTP_409_CONFLICT,
             detail="Arrival is not available for this booking.",
         ) from None
+
+    if mutation.changed:
+        invalidate_pending_commitments_for_booking(
+            db,
+            tenant_id=mutation.scoped.booking.tenant_id,
+            booking_id=mutation.scoped.booking.id,
+            reason="client_arrived",
+            now_utc=mutation.scoped.session.arrived_at,
+        )
 
     db.commit()
     return ArrivalCheckInResponse(

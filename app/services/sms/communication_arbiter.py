@@ -15,7 +15,13 @@ from ...models.sms_outbox import SmsOutboundJob
 
 TERMINAL_BOOKING_STATUSES = frozenset({"CANCELLED", "NO_SHOW", "COMPLETED"})
 MANUAL_TAKEOVER_STATES = frozenset({"taken-over", "human_takeover", "needs-review"})
-AI_AUTOMATED_INTENTS = frozenset({"ai_reply", "first_contact_autoresponder", "workflow_nudge"})
+AI_AUTOMATED_INTENTS = frozenset({
+    "ai_reply",
+    "first_contact_autoresponder",
+    "workflow_nudge",
+    "disruption_eta_request",
+    "disruption_pushback_offer",
+})
 AI_AUTOMATED_AUTHORS = frozenset({"ai", "fixed_autoresponder"})
 
 

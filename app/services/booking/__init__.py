@@ -80,6 +80,13 @@ from .disruption_engine import (
     preview_disruption_impact,
     resume_disruption_case,
 )
+from .negotiation_service import (
+    NegotiationResponseResult,
+    handle_no_show_threshold_breach,
+    invalidate_pending_commitments_for_booking,
+    record_client_negotiation_response,
+    request_downstream_eta_or_pushback,
+)
 
 __all__ = [
     "OperationalWindow",
@@ -140,4 +147,9 @@ __all__ = [
     "pause_disruption_case",
     "preview_disruption_impact",
     "resume_disruption_case",
+    "NegotiationResponseResult",
+    "handle_no_show_threshold_breach",
+    "invalidate_pending_commitments_for_booking",
+    "record_client_negotiation_response",
+    "request_downstream_eta_or_pushback",
 ]

@@ -6,19 +6,29 @@ from datetime import date, datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from ..deps import DatabaseId, get_current_tenant, get_db, require_role
-from ...models.disruption import DisruptionCase, DisruptionParticipant, DisruptionPlan
+from ...models.disruption import (
+    ClientCommitment,
+    DisruptionCase,
+    DisruptionParticipant,
+    DisruptionPlan,
+)
 from ...models.provider import Provider
 from ...models.tenant import Tenant
 from ...models.user import User
 from ...schemas.booking_operations import (
     CandidatePlanPreviewResponse,
+    ClientCommitmentListResponse,
+    ClientCommitmentResponse,
+    CommitmentRespondRequest,
     DisruptionCaseActionRequest,
     DisruptionCaseDetailResponse,
     DisruptionCaseListResponse,
     DisruptionCaseSummaryResponse,
+    DisruptionNegotiateRequest,
     DisruptionPreviewRequest,
     DisruptionPreviewResponse,
     OperationsPolicyResponse,
@@ -38,6 +48,10 @@ from ...services.booking.disruption_engine import (
     pause_disruption_case,
     preview_disruption_impact,
     resume_disruption_case,
+)
+from ...services.booking.negotiation_service import (
+    record_client_negotiation_response,
+    request_downstream_eta_or_pushback,
 )
 from ...services.booking.operations_policy_service import (
     PolicyNotFoundError,
@@ -431,6 +445,126 @@ def perform_disruption_case_action(
         db.commit()
         db.refresh(case)
         return DisruptionCaseDetailResponse.model_validate(case)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.get(
+    "/disruptions/{case_id}/commitments",
+    response_model=ClientCommitmentListResponse,
+    summary="List client negotiation commitments for a disruption case",
+)
+def list_disruption_commitments(
+    case_id: DatabaseId,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ClientCommitmentListResponse:
+    _assert_user_tenant(current_user, tenant)
+    case = (
+        db.query(DisruptionCase.id)
+        .filter(DisruptionCase.id == case_id, DisruptionCase.tenant_id == tenant.id)
+        .first()
+    )
+    if case is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Disruption case not found.",
+        )
+
+    items = (
+        db.query(ClientCommitment)
+        .filter(
+            ClientCommitment.disruption_case_id == case_id,
+            ClientCommitment.tenant_id == tenant.id,
+        )
+        .order_by(ClientCommitment.recorded_at.desc(), ClientCommitment.id.desc())
+        .all()
+    )
+    return ClientCommitmentListResponse(
+        items=[ClientCommitmentResponse.model_validate(item) for item in items],
+        total=len(items),
+    )
+
+
+@router.post(
+    "/disruptions/{case_id}/negotiate",
+    response_model=ClientCommitmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Dispatch a downstream ETA request or pushback offer for a disruption case",
+)
+def trigger_disruption_negotiation(
+    case_id: DatabaseId,
+    payload: DisruptionNegotiateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ClientCommitmentResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        commitment = request_downstream_eta_or_pushback(
+            db,
+            tenant_id=tenant.id,
+            case_id=case_id,
+            booking_id=payload.booking_id,
+            negotiation_type=payload.negotiation_type,
+            proposed_start=payload.proposed_start,
+            proposed_end=payload.proposed_end,
+            plan_version=payload.plan_version,
+            expires_at=payload.expires_at,
+            operator_triggered=True,
+            actor_user_id=current_user.id,
+        )
+        db.commit()
+        db.refresh(commitment)
+        return ClientCommitmentResponse.model_validate(commitment)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.post(
+    "/disruptions/{case_id}/commitments/{commitment_id}/respond",
+    response_model=ClientCommitmentResponse,
+    summary="Record a client negotiation response for a commitment",
+)
+def respond_to_disruption_commitment(
+    case_id: DatabaseId,
+    commitment_id: DatabaseId,
+    payload: CommitmentRespondRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+):
+    _assert_user_tenant(current_user, tenant)
+    try:
+        result = record_client_negotiation_response(
+            db,
+            tenant_id=tenant.id,
+            case_id=case_id,
+            commitment_id=commitment_id,
+            outcome=payload.outcome,
+            eta_minutes=payload.eta_minutes,
+            reported_eta_at=payload.reported_eta_at,
+            source_channel=payload.source_channel,
+            source_message_id=payload.source_message_id,
+            evidence_ref=payload.evidence_ref,
+        )
+        db.commit()
+        db.refresh(result.commitment)
+        if result.outcome == "stale_superseded":
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": result.detail,
+                    "outcome": result.outcome,
+                    "commitment": ClientCommitmentResponse.model_validate(
+                        result.commitment
+                    ).model_dump(mode="json"),
+                },
+            )
+        return ClientCommitmentResponse.model_validate(result.commitment)
     except DisruptionError as exc:
         db.rollback()
         raise _map_disruption_error(exc)

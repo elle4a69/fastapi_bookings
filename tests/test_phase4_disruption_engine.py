@@ -199,6 +199,7 @@ def test_alembic_v7f8a9b0c127_up_down_and_partial_unique_indexes(tmp_path, monke
         "disruption_cases",
         "disruption_participants",
         "disruption_plans",
+        "client_commitments",
     }
     Base.metadata.create_all(
         eng,

@@ -397,16 +397,18 @@ def resolve_arrival_token(
     token: str,
     *,
     now: Optional[datetime] = None,
+    lock_for_update: bool = False,
 ) -> ScopedArrival:
     """Resolve a digest-backed token, rejecting closed, expired, or non-confirmed sessions."""
 
     raw_token = (token or "").strip()
     digest = hash_arrival_token(raw_token)
-    row = (
-        _scoped_query(db)
-        .filter(or_(SmsArrivalSession.token == digest, SmsArrivalSession.token == raw_token))
-        .first()
+    query = _scoped_query(db).filter(
+        or_(SmsArrivalSession.token == digest, SmsArrivalSession.token == raw_token)
     )
+    if lock_for_update:
+        query = query.with_for_update(of=[SmsArrivalSession, Booking])
+    row = query.first()
     if row is None:
         raise ArrivalNotFoundError("arrival session is unavailable")
     scoped = _to_scoped(row)
@@ -642,11 +644,17 @@ def mark_customer_arrived(
     *,
     now: Optional[datetime] = None,
     enforce_window: bool = True,
+    lock_for_update: bool = False,
 ) -> ArrivalMutation:
     """Idempotently mark a valid customer arrival, enforcing check-in window and in-room collision."""
 
     current_time = _as_utc(now or datetime.now(timezone.utc))
-    scoped = resolve_arrival_token(db, token, now=current_time)
+    scoped = resolve_arrival_token(
+        db,
+        token,
+        now=current_time,
+        lock_for_update=lock_for_update,
+    )
     return _mark_scoped_customer_arrived(db, scoped, current_time, enforce_window=enforce_window)
 
 

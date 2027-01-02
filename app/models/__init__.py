@@ -181,6 +181,7 @@ from .simulation import (
 )
 from .disruption import (
     BookingOperationsPolicy,
+    ClientCommitment,
     DisruptionCase,
     DisruptionParticipant,
     DisruptionPlan,
@@ -339,6 +340,7 @@ __all__ = [
     "SimulationEvent",
     "SimulationCheckpoint",
     "BookingOperationsPolicy",
+    "ClientCommitment",
     "DisruptionCase",
     "DisruptionParticipant",
     "DisruptionPlan",

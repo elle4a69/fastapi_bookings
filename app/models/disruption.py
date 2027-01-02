@@ -213,6 +213,11 @@ class DisruptionCase(Base):
         cascade="all, delete-orphan",
         order_by="DisruptionPlan.plan_version.desc()",
     )
+    commitments = relationship(
+        "ClientCommitment",
+        back_populates="disruption_case",
+        order_by="ClientCommitment.recorded_at.desc()",
+    )
 
 
 class DisruptionParticipant(Base):
@@ -301,3 +306,83 @@ class DisruptionPlan(Base):
     )
 
     case = relationship("DisruptionCase", back_populates="plans")
+
+
+class ClientCommitment(Base):
+    """Durable ledger of client ETA requests, pushback offers, and responses."""
+
+    __tablename__ = "client_commitments"
+    __table_args__ = (
+        Index(
+            "ix_client_commitments_case_booking_status",
+            "disruption_case_id",
+            "booking_id",
+            "status",
+        ),
+        Index(
+            "ix_client_commitments_booking_type_recorded",
+            "booking_id",
+            "commitment_type",
+            "recorded_at",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider_id = Column(
+        Integer, ForeignKey("providers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    client_id = Column(
+        Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    booking_id = Column(
+        Integer, ForeignKey("bookings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    disruption_case_id = Column(
+        Integer,
+        ForeignKey("disruption_cases.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    commitment_type = Column(String(32), nullable=False, index=True)
+    proposed_value_json = Column(JSON, nullable=True)
+    agreed_value_json = Column(JSON, nullable=True)
+    status = Column(
+        String(32),
+        nullable=False,
+        default="pending",
+        server_default=text("'pending'"),
+        index=True,
+    )
+    booking_version = Column(Integer, nullable=False)
+    plan_version = Column(Integer, nullable=True)
+    source_channel = Column(
+        String(32),
+        nullable=False,
+        default="sms",
+        server_default=text("'sms'"),
+    )
+    source_message_id = Column(
+        Integer,
+        ForeignKey("sms_messages.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    recorded_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )
+
+    disruption_case = relationship("DisruptionCase", back_populates="commitments")

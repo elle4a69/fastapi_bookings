@@ -31,6 +31,8 @@ ConsentStatusType = Literal[
     "declined",
     "not_required",
 ]
+NegotiationType = Literal["eta_request", "pushback_offer"]
+NegotiationResponseOutcome = Literal["accept", "decline", "eta_report"]
 
 
 class OperationsPolicyResponse(BaseModel):
@@ -227,3 +229,48 @@ class DisruptionCaseActionRequest(BaseModel):
     plan_id: Optional[int] = Field(None, ge=1)
     reason: Optional[str] = Field(None, max_length=255)
     consent_updates: Optional[List[ConsentUpdateItem]] = None
+
+
+class ClientCommitmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tenant_id: int
+    provider_id: int
+    client_id: int
+    booking_id: int
+    disruption_case_id: Optional[int] = None
+    commitment_type: str
+    proposed_value_json: Optional[Dict[str, Any]] = None
+    agreed_value_json: Optional[Dict[str, Any]] = None
+    status: str
+    booking_version: int
+    plan_version: Optional[int] = None
+    source_channel: str
+    source_message_id: Optional[int] = None
+    expires_at: Optional[datetime] = None
+    recorded_at: datetime
+    updated_at: datetime
+
+
+class ClientCommitmentListResponse(BaseModel):
+    items: List[ClientCommitmentResponse] = Field(default_factory=list)
+    total: int = 0
+
+
+class DisruptionNegotiateRequest(BaseModel):
+    booking_id: int = Field(..., ge=1)
+    negotiation_type: NegotiationType
+    proposed_start: Optional[datetime] = None
+    proposed_end: Optional[datetime] = None
+    plan_version: Optional[int] = Field(None, ge=1)
+    expires_at: Optional[datetime] = None
+
+
+class CommitmentRespondRequest(BaseModel):
+    outcome: NegotiationResponseOutcome
+    eta_minutes: Optional[int] = Field(None, ge=0, le=240)
+    reported_eta_at: Optional[datetime] = None
+    source_channel: Literal["sms", "admin", "arrival_web", "system"] = "admin"
+    source_message_id: Optional[int] = Field(None, ge=1)
+    evidence_ref: Optional[str] = Field(None, max_length=255)
