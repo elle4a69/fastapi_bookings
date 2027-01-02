@@ -87,6 +87,18 @@ from .negotiation_service import (
     record_client_negotiation_response,
     request_downstream_eta_or_pushback,
 )
+from .lifecycle_correction_service import (
+    ALLOWED_LIFECYCLE_CORRECTION_FIELDS,
+    record_lifecycle_correction,
+)
+from .scheduled_action_service import (
+    ALLOWED_SCHEDULED_ACTION_TYPES,
+    TERMINAL_SCHEDULED_ACTION_STATUSES,
+    cancel_scheduled_action,
+    create_scheduled_action,
+    list_scheduled_actions,
+    process_due_scheduled_actions,
+)
 
 __all__ = [
     "OperationalWindow",
@@ -152,4 +164,12 @@ __all__ = [
     "invalidate_pending_commitments_for_booking",
     "record_client_negotiation_response",
     "request_downstream_eta_or_pushback",
+    "ALLOWED_LIFECYCLE_CORRECTION_FIELDS",
+    "record_lifecycle_correction",
+    "ALLOWED_SCHEDULED_ACTION_TYPES",
+    "TERMINAL_SCHEDULED_ACTION_STATUSES",
+    "cancel_scheduled_action",
+    "create_scheduled_action",
+    "list_scheduled_actions",
+    "process_due_scheduled_actions",
 ]

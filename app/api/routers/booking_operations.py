@@ -31,9 +31,14 @@ from ...schemas.booking_operations import (
     DisruptionNegotiateRequest,
     DisruptionPreviewRequest,
     DisruptionPreviewResponse,
+    LifecycleCorrectionCreateRequest,
+    LifecycleCorrectionResponse,
     OperationsPolicyResponse,
     OperationsPolicyUpdateRequest,
     ProjectedAppointmentPreviewResponse,
+    ScheduledActionCreateRequest,
+    ScheduledActionListResponse,
+    ScheduledActionResponse,
 )
 from ...services.booking.disruption_engine import (
     DisruptionAuthorityError,
@@ -58,6 +63,12 @@ from ...services.booking.operations_policy_service import (
     PolicyValidationError,
     get_effective_policy,
     upsert_policy,
+)
+from ...services.booking.lifecycle_correction_service import record_lifecycle_correction
+from ...services.booking.scheduled_action_service import (
+    cancel_scheduled_action,
+    create_scheduled_action,
+    list_scheduled_actions,
 )
 
 router = APIRouter(
@@ -450,6 +461,137 @@ def perform_disruption_case_action(
         raise _map_disruption_error(exc)
 
 
+@router.post(
+    "/bookings/{booking_id}/lifecycle-corrections",
+    response_model=LifecycleCorrectionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Record or correct a booking lifecycle timestamp",
+)
+def post_booking_lifecycle_correction(
+    booking_id: DatabaseId,
+    payload: LifecycleCorrectionCreateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> LifecycleCorrectionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        correction = record_lifecycle_correction(
+            db,
+            tenant_id=tenant.id,
+            booking_id=booking_id,
+            field_name=payload.field_name,
+            corrected_value=payload.corrected_value,
+            reason=payload.reason,
+            idempotency_key=payload.idempotency_key,
+            effective_at=payload.effective_at,
+            actor_user_id=current_user.id,
+            expected_version=payload.expected_version,
+        )
+        db.commit()
+        db.refresh(correction)
+        return LifecycleCorrectionResponse.model_validate(correction)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.get(
+    "/scheduled-actions",
+    response_model=ScheduledActionListResponse,
+    summary="List durable operator scheduled actions for the active tenant",
+)
+def get_scheduled_actions(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    booking_id: Optional[int] = Query(None, ge=1),
+    disruption_case_id: Optional[int] = Query(None, ge=1),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionListResponse:
+    _assert_user_tenant(current_user, tenant)
+    items, total = list_scheduled_actions(
+        db,
+        tenant_id=tenant.id,
+        status=status_filter,
+        booking_id=booking_id,
+        disruption_case_id=disruption_case_id,
+        limit=limit,
+        offset=offset,
+    )
+    return ScheduledActionListResponse(
+        items=[ScheduledActionResponse.model_validate(item) for item in items],
+        total=total,
+    )
+
+
+@router.post(
+    "/scheduled-actions",
+    response_model=ScheduledActionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a durable operator scheduled action",
+)
+def post_scheduled_action(
+    payload: ScheduledActionCreateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        action = create_scheduled_action(
+            db,
+            tenant_id=tenant.id,
+            action_type=payload.action_type,
+            due_at=payload.due_at,
+            idempotency_key=payload.idempotency_key,
+            provider_id=payload.provider_id,
+            booking_id=payload.booking_id,
+            disruption_case_id=payload.disruption_case_id,
+            expires_at=payload.expires_at,
+            preconditions=payload.preconditions.model_dump(),
+            payload=payload.payload,
+            expected_booking_version=payload.expected_booking_version,
+            created_by_user_id=current_user.id,
+            actor_role=current_user.role,
+        )
+        db.commit()
+        db.refresh(action)
+        return ScheduledActionResponse.model_validate(action)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.delete(
+    "/scheduled-actions/{action_id}",
+    response_model=ScheduledActionResponse,
+    summary="Cancel a pending durable operator scheduled action",
+)
+def delete_scheduled_action(
+    action_id: DatabaseId,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        action = cancel_scheduled_action(
+            db,
+            tenant_id=tenant.id,
+            action_id=action_id,
+            actor_user_id=current_user.id,
+        )
+        db.commit()
+        db.refresh(action)
+        return ScheduledActionResponse.model_validate(action)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
 @router.get(
     "/disruptions/{case_id}/commitments",
     response_model=ClientCommitmentListResponse,
@@ -525,6 +667,137 @@ def trigger_disruption_negotiation(
 
 
 @router.post(
+    "/bookings/{booking_id}/lifecycle-corrections",
+    response_model=LifecycleCorrectionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Record or correct a booking lifecycle timestamp",
+)
+def post_booking_lifecycle_correction(
+    booking_id: DatabaseId,
+    payload: LifecycleCorrectionCreateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> LifecycleCorrectionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        correction = record_lifecycle_correction(
+            db,
+            tenant_id=tenant.id,
+            booking_id=booking_id,
+            field_name=payload.field_name,
+            corrected_value=payload.corrected_value,
+            reason=payload.reason,
+            idempotency_key=payload.idempotency_key,
+            effective_at=payload.effective_at,
+            actor_user_id=current_user.id,
+            expected_version=payload.expected_version,
+        )
+        db.commit()
+        db.refresh(correction)
+        return LifecycleCorrectionResponse.model_validate(correction)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.get(
+    "/scheduled-actions",
+    response_model=ScheduledActionListResponse,
+    summary="List durable operator scheduled actions for the active tenant",
+)
+def get_scheduled_actions(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    booking_id: Optional[int] = Query(None, ge=1),
+    disruption_case_id: Optional[int] = Query(None, ge=1),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionListResponse:
+    _assert_user_tenant(current_user, tenant)
+    items, total = list_scheduled_actions(
+        db,
+        tenant_id=tenant.id,
+        status=status_filter,
+        booking_id=booking_id,
+        disruption_case_id=disruption_case_id,
+        limit=limit,
+        offset=offset,
+    )
+    return ScheduledActionListResponse(
+        items=[ScheduledActionResponse.model_validate(item) for item in items],
+        total=total,
+    )
+
+
+@router.post(
+    "/scheduled-actions",
+    response_model=ScheduledActionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a durable operator scheduled action",
+)
+def post_scheduled_action(
+    payload: ScheduledActionCreateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        action = create_scheduled_action(
+            db,
+            tenant_id=tenant.id,
+            action_type=payload.action_type,
+            due_at=payload.due_at,
+            idempotency_key=payload.idempotency_key,
+            provider_id=payload.provider_id,
+            booking_id=payload.booking_id,
+            disruption_case_id=payload.disruption_case_id,
+            expires_at=payload.expires_at,
+            preconditions=payload.preconditions.model_dump(),
+            payload=payload.payload,
+            expected_booking_version=payload.expected_booking_version,
+            created_by_user_id=current_user.id,
+            actor_role=current_user.role,
+        )
+        db.commit()
+        db.refresh(action)
+        return ScheduledActionResponse.model_validate(action)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.delete(
+    "/scheduled-actions/{action_id}",
+    response_model=ScheduledActionResponse,
+    summary="Cancel a pending durable operator scheduled action",
+)
+def delete_scheduled_action(
+    action_id: DatabaseId,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        action = cancel_scheduled_action(
+            db,
+            tenant_id=tenant.id,
+            action_id=action_id,
+            actor_user_id=current_user.id,
+        )
+        db.commit()
+        db.refresh(action)
+        return ScheduledActionResponse.model_validate(action)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.post(
     "/disruptions/{case_id}/commitments/{commitment_id}/respond",
     response_model=ClientCommitmentResponse,
     summary="Record a client negotiation response for a commitment",
@@ -565,6 +838,137 @@ def respond_to_disruption_commitment(
                 },
             )
         return ClientCommitmentResponse.model_validate(result.commitment)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.post(
+    "/bookings/{booking_id}/lifecycle-corrections",
+    response_model=LifecycleCorrectionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Record or correct a booking lifecycle timestamp",
+)
+def post_booking_lifecycle_correction(
+    booking_id: DatabaseId,
+    payload: LifecycleCorrectionCreateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> LifecycleCorrectionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        correction = record_lifecycle_correction(
+            db,
+            tenant_id=tenant.id,
+            booking_id=booking_id,
+            field_name=payload.field_name,
+            corrected_value=payload.corrected_value,
+            reason=payload.reason,
+            idempotency_key=payload.idempotency_key,
+            effective_at=payload.effective_at,
+            actor_user_id=current_user.id,
+            expected_version=payload.expected_version,
+        )
+        db.commit()
+        db.refresh(correction)
+        return LifecycleCorrectionResponse.model_validate(correction)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.get(
+    "/scheduled-actions",
+    response_model=ScheduledActionListResponse,
+    summary="List durable operator scheduled actions for the active tenant",
+)
+def get_scheduled_actions(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    booking_id: Optional[int] = Query(None, ge=1),
+    disruption_case_id: Optional[int] = Query(None, ge=1),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionListResponse:
+    _assert_user_tenant(current_user, tenant)
+    items, total = list_scheduled_actions(
+        db,
+        tenant_id=tenant.id,
+        status=status_filter,
+        booking_id=booking_id,
+        disruption_case_id=disruption_case_id,
+        limit=limit,
+        offset=offset,
+    )
+    return ScheduledActionListResponse(
+        items=[ScheduledActionResponse.model_validate(item) for item in items],
+        total=total,
+    )
+
+
+@router.post(
+    "/scheduled-actions",
+    response_model=ScheduledActionResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a durable operator scheduled action",
+)
+def post_scheduled_action(
+    payload: ScheduledActionCreateRequest,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        action = create_scheduled_action(
+            db,
+            tenant_id=tenant.id,
+            action_type=payload.action_type,
+            due_at=payload.due_at,
+            idempotency_key=payload.idempotency_key,
+            provider_id=payload.provider_id,
+            booking_id=payload.booking_id,
+            disruption_case_id=payload.disruption_case_id,
+            expires_at=payload.expires_at,
+            preconditions=payload.preconditions.model_dump(),
+            payload=payload.payload,
+            expected_booking_version=payload.expected_booking_version,
+            created_by_user_id=current_user.id,
+            actor_role=current_user.role,
+        )
+        db.commit()
+        db.refresh(action)
+        return ScheduledActionResponse.model_validate(action)
+    except DisruptionError as exc:
+        db.rollback()
+        raise _map_disruption_error(exc)
+
+
+@router.delete(
+    "/scheduled-actions/{action_id}",
+    response_model=ScheduledActionResponse,
+    summary="Cancel a pending durable operator scheduled action",
+)
+def delete_scheduled_action(
+    action_id: DatabaseId,
+    db: Session = Depends(get_db),
+    tenant: Tenant = Depends(get_current_tenant),
+    current_user: User = Depends(require_role(["owner", "admin", "manager"])),
+) -> ScheduledActionResponse:
+    _assert_user_tenant(current_user, tenant)
+    try:
+        action = cancel_scheduled_action(
+            db,
+            tenant_id=tenant.id,
+            action_id=action_id,
+            actor_user_id=current_user.id,
+        )
+        db.commit()
+        db.refresh(action)
+        return ScheduledActionResponse.model_validate(action)
     except DisruptionError as exc:
         db.rollback()
         raise _map_disruption_error(exc)

@@ -32,6 +32,8 @@ This module documents the architecture, baseline state, requirements traceabilit
 | [PHASE4_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE4_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 4. |
 | [PHASE5_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE5_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 5: Alembic `w8a9b0c1d228`, `ClientCommitment` ledger, autonomous/operator negotiation, `R-15` no-show escalation, and `R-17` arrival row-lock parity. |
 | [PHASE5_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE5_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 5. |
+| [PHASE6_IMPLEMENTATION_PLAN.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE6_IMPLEMENTATION_PLAN.md) | Engineer-ready blueprint for Phase 6: Alembic `x9b0c1d2e329`, `BookingLifecycleCorrection`, `R-07` `_effective_room_end` & alert suppression, and `OperatorScheduledAction` (`R-13`, `R-14`). |
+| [PHASE6_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE6_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts and incorporated findings for Phase 6. |
 | [PHASE0_PLAN_AUDIT.md](file:///f:/Projects/fastapi_bookings/docs/booking_upgrade/PHASE0_PLAN_AUDIT.md) | Level 1 & Level 2 plan audit verdicts, Phase 0 deliverable inspection, and pre-coding policy gates. |
 
 ## 3. Setup, Configuration & Dependencies
@@ -40,7 +42,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 - **Database Engines**:
   - Production (`docker-compose.prod.yml`): PostgreSQL 16 + `pgvector` (`pgvector/pgvector:pg16`) and Redis 7 (`redis:7-alpine`).
   - Local Test Harness (`tests/conftest.py`): Isolated per-process SQLite database (`sqlite:///.../application.db`).
-- **Alembic Baseline**: Head revision `w8a9b0c1d228` (`client_commitments` off `v7f8a9b0c127`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
+- **Alembic Baseline**: Head revision `x9b0c1d2e329` (`booking_lifecycle_corrections` and `operator_scheduled_actions` off `w8a9b0c1d228`). Empty-database bootstrap in `alembic/env.py` uses `Base.metadata.create_all()` plus legacy object revisions (`j1k2m3n4p5q6`, `i5f6a7b8c905`, `j6a7b8c9d006`, `k7b8c9d0e107`).
 - **Key Environment Variables**: `DATABASE_URL`, `ASYNC_DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `OUTBOX_MAX_RETRIES`, `OUTBOX_POLL_INTERVAL`, `OUTBOX_SHUTDOWN_GRACE_SECONDS`, `CURATOR_WORKER_ENABLED`, `WEB_ARRIVAL_ALERT_LOOP_ENABLED` (default `False`).
 
 ## 4. Core Workflows & Contracts
@@ -88,4 +90,7 @@ This module documents the architecture, baseline state, requirements traceabilit
 
 # Run Phase 5 negotiation & commitment ledger tests
 .\.venv\Scripts\python.exe -m pytest tests/test_phase5_client_negotiation.py tests/test_phase4_disruption_engine.py -v
+
+# Run Phase 6 lifecycle corrections & durable scheduled actions tests
+.\.venv\Scripts\python.exe -m pytest tests/test_phase6_lifecycle_and_scheduled_actions.py -v
 ```

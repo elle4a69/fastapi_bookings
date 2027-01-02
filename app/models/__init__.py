@@ -180,11 +180,13 @@ from .simulation import (
     SimulationCheckpoint,
 )
 from .disruption import (
+    BookingLifecycleCorrection,
     BookingOperationsPolicy,
     ClientCommitment,
     DisruptionCase,
     DisruptionParticipant,
     DisruptionPlan,
+    OperatorScheduledAction,
 )
 
 __all__ = [
@@ -339,11 +341,13 @@ __all__ = [
     "SimulationActor",
     "SimulationEvent",
     "SimulationCheckpoint",
+    "BookingLifecycleCorrection",
     "BookingOperationsPolicy",
     "ClientCommitment",
     "DisruptionCase",
     "DisruptionParticipant",
     "DisruptionPlan",
+    "OperatorScheduledAction",
 ]
 
 

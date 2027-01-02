@@ -386,3 +386,108 @@ class ClientCommitment(Base):
     )
 
     disruption_case = relationship("DisruptionCase", back_populates="commitments")
+
+
+class BookingLifecycleCorrection(Base):
+    """Durable audit log of operator/system corrections to booking lifecycle timestamps."""
+
+    __tablename__ = "booking_lifecycle_corrections"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "idempotency_key",
+            name="uq_lifecycle_correction_tenant_idempotency",
+        ),
+        Index(
+            "ix_booking_lifecycle_corrections_booking_recorded",
+            "booking_id",
+            "recorded_at",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    booking_id = Column(
+        Integer, ForeignKey("bookings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    field_name = Column(String(32), nullable=False, index=True)
+    previous_value = Column(DateTime(timezone=True), nullable=True)
+    corrected_value = Column(DateTime(timezone=True), nullable=False)
+    effective_at = Column(DateTime(timezone=True), nullable=False)
+    recorded_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )
+    actor_user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    reason = Column(Text, nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+
+
+class OperatorScheduledAction(Base):
+    """Durable scheduled action with lease-based worker claim and precondition checks."""
+
+    __tablename__ = "operator_scheduled_actions"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "idempotency_key",
+            name="uq_scheduled_action_tenant_idempotency",
+        ),
+        Index(
+            "ix_operator_scheduled_actions_due_claim",
+            "status",
+            "due_at",
+            "lease_expires_at",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(
+        Integer, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider_id = Column(
+        Integer, ForeignKey("providers.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    booking_id = Column(
+        Integer, ForeignKey("bookings.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    disruption_case_id = Column(
+        Integer,
+        ForeignKey("disruption_cases.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    action_type = Column(String(32), nullable=False, index=True)
+    due_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    preconditions_json = Column(JSON, nullable=False, default=dict)
+    payload_json = Column(JSON, nullable=False, default=dict)
+    status = Column(
+        String(32),
+        nullable=False,
+        default="pending",
+        server_default=text("'pending'"),
+        index=True,
+    )
+    expected_booking_version = Column(Integer, nullable=True)
+    lease_owner = Column(String(128), nullable=True)
+    lease_token = Column(String(64), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    idempotency_key = Column(String(128), nullable=False)
+    skip_or_error_reason = Column(Text, nullable=True)
+    created_by_user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )
+    executed_at = Column(DateTime(timezone=True), nullable=True)

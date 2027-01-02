@@ -200,6 +200,8 @@ def test_alembic_v7f8a9b0c127_up_down_and_partial_unique_indexes(tmp_path, monke
         "disruption_participants",
         "disruption_plans",
         "client_commitments",
+        "booking_lifecycle_corrections",
+        "operator_scheduled_actions",
     }
     Base.metadata.create_all(
         eng,
@@ -234,7 +236,7 @@ def test_alembic_v7f8a9b0c127_up_down_and_partial_unique_indexes(tmp_path, monke
     assert "disruption_participants" not in tables_after
     assert "disruption_plans" not in tables_after
 
-    alembic_command.upgrade(cfg, "head")
+    alembic_command.upgrade(cfg, "v7f8a9b0c127")
     eng.dispose()
 
 

@@ -552,8 +552,13 @@ def compute_arrival_window_info(
 
 
 def _effective_room_end(db: Session, session: SmsArrivalSession, booking: Booking) -> datetime:
+    if booking.actual_end_time is not None:
+        return _as_utc(booking.actual_end_time)
     duration_min = _booking_duration_minutes(db, booking)
     booking_end = _as_utc(booking.end_time)
+    if booking.actual_start_time is not None:
+        actual_end = _as_utc(booking.actual_start_time) + timedelta(minutes=duration_min)
+        return max(booking_end, actual_end)
     if session.room_details_sent_at is not None:
         sent_end = _as_utc(session.room_details_sent_at) + timedelta(minutes=duration_min)
         return max(booking_end, sent_end)
@@ -1154,6 +1159,11 @@ def process_repeated_arrival_alerts(
             continue
         if _booking_status(scoped.booking) != "confirmed":
             continue
+        if (
+            scoped.booking.actual_start_time is not None
+            or scoped.booking.actual_end_time is not None
+        ):
+            continue
         if arrival_expires_at(scoped.session, scoped.booking) <= current_time:
             continue
         if int(scoped.session.alert_count or 0) >= MAX_ARRIVAL_REPEAT_ALERTS:
@@ -1329,6 +1339,8 @@ async def process_arrival_lifecycle_tick(
                 sess.provider_manual_reply_at is None
                 and sess.acknowledged_at is None
                 and sess.room_details_sent_at is None
+                and booking.actual_start_time is None
+                and booking.actual_end_time is None
             ):
                 try:
                     if not scoped.account.is_enabled:
@@ -1442,6 +1454,14 @@ async def process_arrival_lifecycle_tick(
         if (
             sess.followup_alert_at is not None
             and _as_utc(sess.followup_alert_at) <= current_time
+            and (booking.actual_end_time is not None or booking.actual_start_time is not None)
+        ):
+            sess.followup_alert_at = None
+            sess.followup_alert_active = False
+            db.commit()
+        elif (
+            sess.followup_alert_at is not None
+            and _as_utc(sess.followup_alert_at) <= current_time
             and sess.room_details_sent_at is None
         ):
             reason = sess.followup_reason or "followup"
@@ -1546,7 +1566,11 @@ async def process_arrival_lifecycle_tick(
         ):
             room_end = _effective_room_end(db, sess, booking)
             if (
-                int(sess.booking_end_alarm_count or 0) >= MAX_BOOKING_END_ALARMS
+                (
+                    booking.actual_end_time is not None
+                    and _as_utc(booking.actual_end_time) <= current_time
+                )
+                or int(sess.booking_end_alarm_count or 0) >= MAX_BOOKING_END_ALARMS
                 or current_time >= room_end + timedelta(minutes=15)
             ):
                 sess.booking_end_alarm_at = None

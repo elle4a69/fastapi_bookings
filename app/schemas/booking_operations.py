@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..core.state_machine import BookingStatus
 
 
 AutonomyLevel = Literal[
@@ -274,3 +276,121 @@ class CommitmentRespondRequest(BaseModel):
     source_channel: Literal["sms", "admin", "arrival_web", "system"] = "admin"
     source_message_id: Optional[int] = Field(None, ge=1)
     evidence_ref: Optional[str] = Field(None, max_length=255)
+
+
+LifecycleCorrectionField = Literal[
+    "actual_arrival_time",
+    "actual_start_time",
+    "actual_end_time",
+]
+ScheduledActionType = Literal[
+    "send_eta_request",
+    "send_booking_message",
+    "reevaluate_disruption",
+    "remind_operator",
+    "cancel_booking",
+    "reschedule_booking",
+]
+ScheduledActionStatus = Literal[
+    "pending",
+    "processing",
+    "executed",
+    "skipped",
+    "cancelled",
+    "failed",
+]
+
+_VALID_BOOKING_STATUS_VALUES = frozenset(s.value for s in BookingStatus)
+
+
+class LifecycleCorrectionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_name: LifecycleCorrectionField
+    corrected_value: datetime
+    effective_at: Optional[datetime] = None
+    reason: str = Field(..., min_length=1, max_length=1000)
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    expected_version: Optional[int] = Field(None, ge=1)
+
+
+class LifecycleCorrectionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tenant_id: int
+    booking_id: int
+    field_name: str
+    previous_value: Optional[datetime] = None
+    corrected_value: datetime
+    effective_at: datetime
+    recorded_at: datetime
+    actor_user_id: Optional[int] = None
+    reason: str
+    idempotency_key: str
+
+
+class ScheduledActionPreconditions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    require_not_arrived: bool = False
+    require_no_fresh_eta: bool = False
+    require_no_active_negotiation: bool = False
+    require_booking_status_in: Optional[List[str]] = None
+    require_booking_version_match: bool = False
+
+    @field_validator("require_booking_status_in")
+    @classmethod
+    def _validate_booking_statuses(
+        cls, value: Optional[List[str]]
+    ) -> Optional[List[str]]:
+        if value is None:
+            return None
+        for status_val in value:
+            if status_val not in _VALID_BOOKING_STATUS_VALUES:
+                raise ValueError(f"Unsupported booking status '{status_val}'.")
+        return value
+
+
+class ScheduledActionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: ScheduledActionType
+    due_at: datetime
+    expires_at: Optional[datetime] = None
+    provider_id: Optional[int] = Field(None, ge=1)
+    booking_id: Optional[int] = Field(None, ge=1)
+    disruption_case_id: Optional[int] = Field(None, ge=1)
+    preconditions: ScheduledActionPreconditions = Field(
+        default_factory=ScheduledActionPreconditions
+    )
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    expected_booking_version: Optional[int] = Field(None, ge=1)
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+
+
+class ScheduledActionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tenant_id: int
+    provider_id: Optional[int] = None
+    booking_id: Optional[int] = None
+    disruption_case_id: Optional[int] = None
+    action_type: str
+    due_at: datetime
+    expires_at: Optional[datetime] = None
+    preconditions_json: Dict[str, Any] = Field(default_factory=dict)
+    payload_json: Dict[str, Any] = Field(default_factory=dict)
+    status: str
+    expected_booking_version: Optional[int] = None
+    idempotency_key: str
+    skip_or_error_reason: Optional[str] = None
+    created_by_user_id: Optional[int] = None
+    created_at: datetime
+    executed_at: Optional[datetime] = None
+
+
+class ScheduledActionListResponse(BaseModel):
+    items: List[ScheduledActionResponse] = Field(default_factory=list)
+    total: int = 0

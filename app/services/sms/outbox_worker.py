@@ -34,6 +34,8 @@ _BOOKING_REMINDER_POLL_INTERVAL_SECONDS = 30
 _last_booking_reminder_check_at: datetime | None = None
 _APPOINTMENT_WORKFLOW_POLL_INTERVAL_SECONDS = 15
 _last_appointment_workflow_check_at: datetime | None = None
+_SCHEDULED_ACTION_POLL_INTERVAL_SECONDS = 15
+_last_scheduled_action_check_at: datetime | None = None
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -814,6 +816,29 @@ async def process_pending_sms_outbound_jobs(
                 )
         except Exception as wf_ex:
             logger.error(f"Error in appointment workflow tick execution: {wf_ex}")
+
+        # Run Durable Scheduled Actions tick (throttled to ~15s)
+        try:
+            global _last_scheduled_action_check_at
+            sa_now = tenant_now(tenant_id, db)
+            if (
+                _last_scheduled_action_check_at is None
+                or (sa_now - _last_scheduled_action_check_at).total_seconds()
+                >= _SCHEDULED_ACTION_POLL_INTERVAL_SECONDS
+            ):
+                _last_scheduled_action_check_at = sa_now
+                from ..booking.scheduled_action_service import (
+                    process_due_scheduled_actions,
+                )
+                process_due_scheduled_actions(
+                    db,
+                    now=sa_now,
+                    worker_id=_WORKER_LEASE_OWNER,
+                    tenant_id=tenant_id,
+                    exclude_sandbox=effective_exclude_sandbox,
+                )
+        except Exception as sa_ex:
+            logger.error(f"Error in scheduled action tick execution: {sa_ex}")
 
     finally:
         if should_close:
